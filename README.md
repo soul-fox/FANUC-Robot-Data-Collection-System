@@ -39,7 +39,7 @@ FANUC-Robot-Data-Collection-System/
 │       ├── Options/
 │       │   └── CollectorOptions.cs
 │       └── Services/
-│           ├── IRobotDataCollector.cs
+│           ├── IDeviceCollector.cs
 │           └── RobotDataCollector.cs
 └── Logs/                    # 运行时自动生成
 ```
