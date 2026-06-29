@@ -10,15 +10,27 @@ namespace FanucDataCollector.Options
     {
         //配置类
         /// <summary>
+        /// 是否启用数据采集
+        /// </summary>
+        public bool EnableCollection { get; set; } = true;
+
+        /// <summary>
         /// 采集周期（毫秒）
         /// </summary>
         public int PollingIntervalMs { get; set; } = 500;
 
         /// <summary>
-        /// 是否启用数据采集
+        /// FANUC 机器人 IP 地址（后期可扩展为多台）
         /// </summary>
-        public bool EnableCollection { get; set; } = true;
+        public string RobotIp { get; set; } = "127.0.0.1";
 
-        // 后面可以继续扩展设备配置、信号列表等
+        /// <summary>
+        /// FANUC 机器人端口（默认 0 表示使用 FRRJIF 默认端口）
+        /// </summary>
+        public int RobotPort { get; set; } = 0;
+
+        // 后期可以继续扩展：
+        // public List<SignalConfig> Signals { get; set; } = new();
+        // public List<AlarmConfig> AlarmRules { get; set; } = new();
     }
 }

@@ -38,6 +38,13 @@ namespace FanucDataCollector.Services
                     continue;
                 }
 
+                // 记录当前使用的机器人配置（便于调试）
+                _logger.LogInformation(
+                    "FANUC 机器人配置 → IP: {Ip}, Port: {Port}, 采集周期: {Interval}ms",
+                    currentOptions.RobotIp,
+                    currentOptions.RobotPort,
+                    currentOptions.PollingIntervalMs);
+
                 // TODO: 后面在这里接入真实的数据采集逻辑（FRRJIF）
                 _logger.LogInformation("正在采集数据... 当前采集周期: {Interval}ms",
                     currentOptions.PollingIntervalMs);
