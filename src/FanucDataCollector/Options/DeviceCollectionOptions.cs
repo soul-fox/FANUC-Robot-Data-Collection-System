@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Text.Json.Serialization;
 using System.Threading.Tasks;
 
 namespace FanucDataCollector.Options
@@ -23,6 +24,9 @@ namespace FanucDataCollector.Options
         /// </summary>
         public List<DeviceConfig> Devices { get; set; } = new();
     }
+
+    // 设备配置基类
+    [JsonConverter(typeof(DeviceConfigJsonConverter))]
 
     public abstract class DeviceConfig
     {

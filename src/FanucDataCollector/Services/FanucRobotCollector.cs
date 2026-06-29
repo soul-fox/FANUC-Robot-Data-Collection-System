@@ -31,6 +31,16 @@ namespace FanucDataCollector.Services
             {
                 var config = _options.CurrentValue;
 
+                // ==================== 临时诊断代码 ====================
+                _logger.LogWarning("【诊断】Devices 数量: {Count}", config.Devices.Count);
+
+                foreach (var device in config.Devices)
+                {
+                    _logger.LogWarning("【诊断】DeviceType: {Type}, Enable: {Enable}",
+                        device.DeviceType, device.Enable);
+                }
+                // =====================================================
+
                 if (!config.EnableCollection)
                 {
                     await Task.Delay(1000, stoppingToken);
@@ -38,8 +48,7 @@ namespace FanucDataCollector.Services
                 }
 
                 // 查找 FANUC 配置
-                var fanucConfig = config.Devices
-                    .FirstOrDefault(x => x.DeviceType == "FANUC" && x.Enable) as FanucConfig;
+                var fanucConfig = config.Devices.OfType<FanucConfig>().FirstOrDefault(x => x.Enable);
 
                 if (fanucConfig == null)
                 {
