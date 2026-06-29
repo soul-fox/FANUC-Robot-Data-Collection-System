@@ -5,12 +5,12 @@ namespace FanucDataCollector;
 public class Worker : BackgroundService
 {
     private readonly ILogger<Worker> _logger;
-    private readonly IRobotDataCollector _dataCollector;
+    private readonly IDeviceCollector _deviceCollector;
 
-    public Worker(ILogger<Worker> logger, IRobotDataCollector dataCollector)
+    public Worker(ILogger<Worker> logger, IDeviceCollector deviceCollector)
     {
         _logger = logger;
-        _dataCollector = dataCollector;
+        _deviceCollector = deviceCollector;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -19,12 +19,10 @@ public class Worker : BackgroundService
 
         try
         {
-            // 调用数据采集服务
-            await _dataCollector.StartCollectingAsync(stoppingToken);
+            await _deviceCollector.StartAsync(stoppingToken);
         }
         catch (OperationCanceledException)
         {
-            // 服务正常停止时会抛出这个异常，属于正常情况
             _logger.LogInformation("Worker 服务正在停止...");
         }
         catch (Exception ex)
@@ -33,7 +31,7 @@ public class Worker : BackgroundService
         }
         finally
         {
-            await _dataCollector.StopCollectingAsync();
+            await _deviceCollector.StopAsync();
             _logger.LogInformation("Worker 服务已停止");
         }
     }
