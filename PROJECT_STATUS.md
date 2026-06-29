@@ -38,8 +38,9 @@
 - Worker 与数据采集逻辑已解耦
 - Serilog 日志系统已通过 appsettings.json 配置
 - 基础 Worker Service 已可正常运行
-- `CollectorOptions` 配置类已实现并攨入 FanucRobotCollector
-- **2026-06-,29 决策**：先完善 FANUC 机器人配置系统（阶段 A），再进行设备工厂设计（阶段 B），最后再开发各种 PLC 协议支持
+- `CollectorOptions` 已扩展并在 `FanucRobotCollector` 中使用（支持 RobotIp、RobotPort 等）
+- `appsettings.json` 中 Collector 配置已正确放在根节点
+- **2026-06-29 决策**：先完善 FANUC 机器人配置系统（阶段 A），再进行设备工厂设计（阶段 B），最后再开发各种 PLC 协议支持
 
 ## 5. 开放问题 / 待办
 - FRRJIF 正版授权是否已购买？
@@ -47,6 +48,9 @@
 - 工件批号-焊缝号获取方式需确认
 - **新增**：前端配置界面的技术选型（Web API / SignalR / Vue 3）
 - **新增**：配置数据是否需要存储到 MySQL（还是保留在 JSON 文件）
+- **代码小问题待后处理**（录入第8节）
+  - `CollectorOptions.cs` 有冗余注释
+  - `FanucRobotCollector.cs` 日志略冗余
 
 ## 6. 最近决策记录
 - 2026-06-28：重新整理项目结构，删除旧仓库后重建
@@ -55,12 +59,13 @@
 - 2026-06-29：新增需求 - 支持前端动态修改采集配置、系统需支持多种设备类型（FANUC + PLC）
 - 2026-06-29：完成重构 - 用 IDeviceCollector 统一替换 IRobotDataCollector，架构更清晰、更易扩展
 - **2026-06-29**：决策 - 先完善 FANUC 机器人配置系统（阶段 A），再进行设备工厂设计（阶段 B），最后再开发各种 PLC 协议支持
+- **2026-06-29**：FANUC 配置系统基础已实现并测试通过（`CollectorOptions` 已扩展并在 `FanucRobotCollector` 中使用）
 
 ## 7. 开发路线规划（新需求下）
 
 ### 阶段 1：配置系统与可扩展架构构建（当前）
 - **优先完善 FANUC 机器人配置**（当前主要工作）
-  - 扩展 `CollectorOptions` （支持采集周期、启用状态、信号列表等）
+  - 扩展 `CollectorOptions` （支持采集周期、启用状态、RobotIp、RobotPort 等）
   - 使 `FanucRobotCollector` 真正使用配置
   - 为后端配置界面做准备
 - 后续再进行设备工厂设计（阶段 B）
@@ -99,3 +104,7 @@
 - 设备采集逻辑采用统一接口 + 工厂模式
 - 阶段性开发，每个阶段结束后接送代码并更新文档
 - **当前阶段优先级**：FANUC 配置系统 > 设备工厂 > FRRJIF 集成 > PLC 协议支持
+
+## 9. 代码小问题待后处理
+- `CollectorOptions.cs` 中有冗余注释可删除
+- `FanucRobotCollector.cs` 日志输出略冗余，可优化
