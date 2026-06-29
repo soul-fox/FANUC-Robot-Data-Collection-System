@@ -11,11 +11,11 @@ namespace FanucDataCollector.Services
     public class FanucRobotCollector : IDeviceCollector
     {
         private readonly ILogger<FanucRobotCollector> _logger;
-        private readonly IOptionsMonitor<CollectorOptions> _options;
+        private readonly IOptionsMonitor<DeviceCollectionOptions> _options;
 
         public FanucRobotCollector(
             ILogger<FanucRobotCollector> logger,
-            IOptionsMonitor<CollectorOptions> options)
+            IOptionsMonitor<DeviceCollectionOptions> options)
         {
             _logger = logger;
             _options = options;
@@ -25,31 +25,37 @@ namespace FanucDataCollector.Services
 
         public async Task StartAsync(CancellationToken stoppingToken)
         {
-            _logger.LogInformation("数据采集服务已启动");
+            _logger.LogInformation("FANUC 数据采集服务已启动");
 
             while (!stoppingToken.IsCancellationRequested)
             {
-                var currentOptions = _options.CurrentValue;
+                var config = _options.CurrentValue;
 
-                if (!currentOptions.EnableCollection)
+                if (!config.EnableCollection)
                 {
-                    _logger.LogWarning("数据采集已禁用，暂停采集...");
                     await Task.Delay(1000, stoppingToken);
                     continue;
                 }
 
-                // 记录当前使用的机器人配置（便于调试）
+                // 查找 FANUC 配置
+                var fanucConfig = config.Devices
+                    .FirstOrDefault(x => x.DeviceType == "FANUC" && x.Enable) as FanucConfig;
+
+                if (fanucConfig == null)
+                {
+                    _logger.LogWarning("未找到启用的 FANUC 配置");
+                    await Task.Delay(2000, stoppingToken);
+                    continue;
+                }
+
                 _logger.LogInformation(
-                    "FANUC 机器人配置 → IP: {Ip}, Port: {Port}, 采集周期: {Interval}ms",
-                    currentOptions.RobotIp,
-                    currentOptions.RobotPort,
-                    currentOptions.PollingIntervalMs);
+                    "FANUC 配置 → IP: {Ip}, Port: {Port}, 周期: {Interval}ms",
+                    fanucConfig.Ip, fanucConfig.Port, fanucConfig.PollingIntervalMs);
 
-                // TODO: 后面在这里接入真实的数据采集逻辑（FRRJIF）
-                _logger.LogInformation("正在采集数据... 当前采集周期: {Interval}ms",
-                    currentOptions.PollingIntervalMs);
+                // TODO: 接入真实 FRRJIF 逻辑
+                _logger.LogInformation("正在采集数据...");
 
-                await Task.Delay(currentOptions.PollingIntervalMs, stoppingToken);
+                await Task.Delay(fanucConfig.PollingIntervalMs, stoppingToken);
             }
         }
 

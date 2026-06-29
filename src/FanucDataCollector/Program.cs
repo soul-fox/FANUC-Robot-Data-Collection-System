@@ -28,7 +28,7 @@ namespace FanucDataCollector
                 // ==================== 注册服务 ====================
 
                 // 注册 Collector 配置（支持热更新）
-                builder.Services.Configure<CollectorOptions>(builder.Configuration.GetSection("Collector"));
+                builder.Services.Configure<DeviceCollectionOptions>(builder.Configuration.GetSection("Collector"));
 
                 // 注册数据采集服务（单例模式）
                 builder.Services.AddSingleton<IDeviceCollector, FanucRobotCollector>();
