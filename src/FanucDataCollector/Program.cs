@@ -31,7 +31,7 @@ namespace FanucDataCollector
                 builder.Services.Configure<CollectorOptions>(builder.Configuration.GetSection("Collector"));
 
                 // 注册数据采集服务（单例模式）
-                builder.Services.AddSingleton<IDeviceCollector, RobotDataCollector>();
+                builder.Services.AddSingleton<IDeviceCollector, FanucRobotCollector>();
 
                 // 注册 Worker 服务
                 builder.Services.AddHostedService<Worker>();

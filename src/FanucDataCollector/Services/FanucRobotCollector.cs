@@ -8,13 +8,13 @@ using Microsoft.Extensions.Options;
 
 namespace FanucDataCollector.Services
 {
-    public class RobotDataCollector : IDeviceCollector
+    public class FanucRobotCollector : IDeviceCollector
     {
-        private readonly ILogger<RobotDataCollector> _logger;
+        private readonly ILogger<FanucRobotCollector> _logger;
         private readonly IOptionsMonitor<CollectorOptions> _options;
 
-        public RobotDataCollector(
-            ILogger<RobotDataCollector> logger,
+        public FanucRobotCollector(
+            ILogger<FanucRobotCollector> logger,
             IOptionsMonitor<CollectorOptions> options)
         {
             _logger = logger;
