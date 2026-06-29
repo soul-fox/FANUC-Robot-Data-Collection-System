@@ -1,3 +1,4 @@
+using FanucDataCollector.Options;
 using FanucDataCollector.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -25,6 +26,10 @@ namespace FanucDataCollector
                 Log.Information("=== FanucDataCollector 服务启动 ===");
 
                 // ==================== 注册服务 ====================
+
+                // 注册 Collector 配置（支持热更新）
+                builder.Services.Configure<CollectorOptions>(builder.Configuration.GetSection("Collector"));
+
                 // 注册数据采集服务（单例模式）
                 builder.Services.AddSingleton<IRobotDataCollector, RobotDataCollector>();
 
