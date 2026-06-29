@@ -38,7 +38,8 @@
 - Worker 与数据采集逻辑已解耦
 - Serilog 日志系统已通过 appsettings.json 配置
 - 基础 Worker Service 已可正常运行
-- `CollectorOptions` 配置类已实现并攨入 RobotDataCollector
+- `CollectorOptions` 配置类已实现并攨入 FanucRobotCollector
+- **2026-06-,29 决策**：先完善 FANUC 机器人配置系统（阶段 A），再进行设备工厂设计（阶段 B），最后再开发各种 PLC 协议支持
 
 ## 5. 开放问题 / 待办
 - FRRJIF 正版授权是否已购买？
@@ -52,4 +53,49 @@
 - 2026-06-28：完成代码结构优化（引入 IRobotDataCollector 和 RobotDataCollector），Worker 职责更清晰
 - 2026-06-29：完成 Serilog 配置迁移到 appsettings.json，日志路径调整为解决方案根目录
 - 2026-06-29：新增需求 - 支持前端动态修改采集配置、系统需支持多种设备类型（FANUC + PLC）
-- **2026-06-29**：完成重构 - 用 IDeviceCollector 统一替换 IRobotDataCollector，架构更清晰、更易扩展
+- 2026-06-29：完成重构 - 用 IDeviceCollector 统一替换 IRobotDataCollector，架构更清晰、更易扩展
+- **2026-06-29**：决策 - 先完善 FANUC 机器人配置系统（阶段 A），再进行设备工厂设计（阶段 B），最后再开发各种 PLC 协议支持
+
+## 7. 开发路线规划（新需求下）
+
+### 阶段 1：配置系统与可扩展架构构建（当前）
+- **优先完善 FANUC 机器人配置**（当前主要工作）
+  - 扩展 `CollectorOptions` （支持采集周期、启用状态、信号列表等）
+  - 使 `FanucRobotCollector` 真正使用配置
+  - 为后端配置界面做准备
+- 后续再进行设备工厂设计（阶段 B）
+
+### 阶段 2：设备工厂设计（多设备支持）
+- 创建 `IDeviceCollectorFactory` 或通过依赖注入支持多种设备
+- 支持动态注册不同的采集器实现
+
+### 阶段 3：FANUC 机器人采集实现
+- FRRJIF.DLL 引用与 STA 线程处理
+- 实现 FANUC 机器人连接、数据读取、状态监控
+- 将采集逻辑集成到 `FanucRobotCollector`
+
+### 阶段 4：PLC 采集模块开发
+- 实现各种 PLC 协议支持（Siemens S7、Mitsubishi MC、Modbus TCP、OPC UA 等）
+- 支持多种 PLC 类型扩展
+
+### 阶段 5：前端配置界面开发
+- 开发 Web API 接口（支持配置查询与修改）
+- 开发 Vue 3 前端配置页面
+- 实现配置动态生效（不需重启服务）
+
+### 阶段 6：业务逻辑完善
+- 报警引擎开发
+- 工件批号-焊缝号关联逻辑
+- MySQL 数据存储与聚合查询
+
+### 阶段 7：部署与稳定性
+- Windows Service 部署脚本
+- Kiosk 模式自动启动
+- 健康检查与自动恢复
+
+## 8. 开发原则
+- 优先保证代码结构清晰、扩展性好
+- 配置优先支持动态修改
+- 设备采集逻辑采用统一接口 + 工厂模式
+- 阶段性开发，每个阶段结束后接送代码并更新文档
+- **当前阶段优先级**：FANUC 配置系统 > 设备工厂 > FRRJIF 集成 > PLC 协议支持
