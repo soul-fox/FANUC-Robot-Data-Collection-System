@@ -13,7 +13,7 @@ namespace FanucDataCollector
                 .MinimumLevel.Debug()                    // 日志最低级别
                 .Enrich.FromLogContext()
                 .WriteTo.Console()                       // 输出到控制台
-                .WriteTo.File("Logs/log-.txt",           // 输出到文件，每天一个文件
+                .WriteTo.File("../../Logs/log-.txt",           // 输出到文件，每天一个文件
                     rollingInterval: RollingInterval.Day,
                     retainedFileCountLimit: 7)           // 保留最近7天日志
                 .CreateLogger();
