@@ -37,10 +37,15 @@ FANUC-Robot-Data-Collection-System/
 │       ├── appsettings.Development.json
 │       ├── Properties/
 │       ├── Options/
-│       │   └── CollectorOptions.cs
+│       │   ├── DeviceCollectionOptions.cs
+│       │   ├── DeviceConfigDto.cs
+│       │   └── Fanuc/
+│       │       └── FanucConfig.cs
 │       └── Services/
 │           ├── IDeviceCollector.cs
-│           └── RobotDataCollector.cs
+│           ├── DeviceCollectorFactory.cs
+│           └── Fanuc/
+│               └── FanucCollector.cs
 └── Logs/                    # 运行时自动生成
 ```
 
