@@ -23,8 +23,8 @@
 
 ## 3. 模块拆分计划
 1. 项目基础 + Windows Service 骨架 + 代码结构优化（已完成）
-2. 配置系统设计（采用 DeviceConfigDto + 工厂模式，支持多设备扩展）
-3. 可扩展设备采集架构设计（IDeviceCollector 统一接口 + DeviceCollectorFactory）
+2. ~~配置系统设计（Options 模式 + JSON 配置）~~
+3. ~~可扩展设备采集架构设计~~
 4. FRRJIF 集成 + STA 线程 + FANUC 机器人采集
 5. PLC 采集模块开发
 6. MySQL 数据库 Schema + 数据访问层
@@ -34,11 +34,16 @@
 10. 测试与健壮性
 
 ## 4. 当前状态（2026-06-30）
-- 数据库配置已完成（`device_configs` + `signal XXX configs`）
+- ~~代码结构优化已完成（引入 IDeviceCollector 和 RobotDataCollector）~~
+- Worker 与数据采集逻辑已解耦
+- Serilog 日志系统已通过 appsettings.json 配置
+- 基础 Worker Service 已可正常运行
+- ~~`CollectorOptions` 已扩展并在 `FanucRobotCollector` 中使用~~
+- ~~`appsettings.json` 中 Collector 配置已正确放在根节点~~
+- 数据库配置已完成（`device_configs` + 设备独立信号表 `signal_fanucconfigs`）
 - `DeviceCollectionDbContext` + Entity Type Configuration 方式已实施
 - `IDeviceConfigurationService` + `DeviceConfigurationService` 已完成
 - `Worker` 通过 `IServiceScopeFactory` 使用 Scoped 服务
-- 架构已支持按设备类型扩展
 
 ## 5. 开放问题 / 待办
 - FRRJIF 正版授权是否已购买？
@@ -46,14 +51,19 @@
 - 工件批号-焊缝号获取方式需确认
 
 ## 6. 最近决策记录
-- 2026-06-30：完成数据库设计（按设备独立信号表）
-- 2026-06-30：完成 `DeviceCollectionDbContext` + Configuration 类重构
-- 2026-06-30：完成 `IDeviceConfigurationService` 和 `DeviceConfigurationService`
-- 2026-06-30：`Worker` 改为使用 `IServiceScopeFactory` 模式
+- 2026-06-28：重新整理项目结构，删除旧仓库后重建
+- 2026-06-28：完成代码结构优化（引入 IDeviceCollector 和 RobotDataCollector）
+- 2026-06-29：完成 Serilog 配置迁移到 appsettings.json
+- 2026-06-29：新增需求 - 支持前端动态修改采集配置、系统需支持多种设备类型
+- **2026-06-30**：完成数据库设计（按设备独立信号表 `signal_fanucconfigs`）
+- **2026-06-30**：完成 `DeviceCollectionDbContext` + Configuration 类重构
+- **2026-06-30**：完成 `IDeviceConfigurationService` 和 `DeviceConfigurationService`
+- **2026-06-30**：`Worker` 改为使用 `IServiceScopeFactory` 模式
 
 ## 7. 开发路线规划
 
 ### 阶段 1：配置系统与可扩展架构（已完成）
+- ~~采用 `CollectorOptions` + JSON 配置~~
 - 采用 `DeviceConfigDto` + 设备独立信号表
 - `DeviceCollectionDbContext` + `IEntityTypeConfiguration<T>` 方式
 - `IDeviceConfigurationService` 支持按设备获取配置
@@ -65,7 +75,7 @@
 ### 阶段 3：新设备扩展支持
 - 按下面指南添加 Siemens / Modbus 等设备
 
-## 8. 如何添加新设备（强烈建议阅读）
+## 8. 如何添加新设备（强烈建读）
 
 以添加 **Siemens S7** 为例，步骤如下：
 
