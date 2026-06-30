@@ -2,7 +2,7 @@
 
 本系统用于稳定高可靠地采集发那科机器人生产数据，支持工件批号-型号-焊缝号关联、前端动态配置、多设备类型扩展以及长期数据存储。
 
-## 核心需求
+## 核心需汉
 
 - 高可靠采集发那科机器人数据
 - 支持前端界面动态修改采集配置
@@ -23,42 +23,38 @@
 ## 项目结构
 
 ```text
-FANUC-Robot-Data-Collection-System/
-├── .gitignore
-├── README.md
-├── PROJECT_STATUS.md
-├── FANUC-Robot-Data-Collection-System.sln
-├── src/
-│   └── FanucDataCollector/
-│       ├── FanucDataCollector.csproj
-│       ├── Program.cs
-│       ├── Worker.cs
-│       ├── appsettings.json
-│       ├── appsettings.Development.json
-│       ├── Properties/
-│       ├── Options/
-│       │   ├── DeviceCollectionOptions.cs
-│       │   ├── DeviceConfigDto.cs
-│       │   └── Fanuc/
-│       │       └── FanucConfig.cs
-│       └── Services/
-│           ├── IDeviceCollector.cs
-│           ├── DeviceCollectorFactory.cs
-│           └── Fanuc/
-│               └── FanucCollector.cs
-└── Logs/                    # 运行时自动生成
+src/FanucDataCollector/
+├── Data/
+│   ├── DeviceCollectionDbContext.cs
+│   └── Configurations/
+│       ├── DeviceConfigDtoConfiguration.cs
+│       └── FanucSignalConfigConfiguration.cs
+├── Options/
+│   ├── DeviceConfigDto.cs
+│   └── Fanuc/
+│       ├── FanucConfig.cs
+│       └── FanucSignalConfig.cs
+├── Services/
+│   ├── IDeviceCollector.cs
+│   ├── DeviceCollectorFactory.cs
+│   ├── IDeviceConfigurationService.cs
+│   ├── DeviceConfigurationService.cs
+│   └── Fanuc/
+│       └── FanucCollector.cs
+├── Worker.cs
+└── Program.cs
 ```
 
-## 开发路线
+## 新设备扩展指南
 
-详细开发路线请参看 [`PROJECT_STATUS.md`](PROJECT_STATUS.md) 中的「开发路线规划」章节。
+详细的新设备扩展流程（Siemens、Modbus 等）请参看 [`PROJECT_STATUS.md`](PROJECT_STATUS.md) 中的「如何添加新设备」章节。
 
 ## 如何运行
 
 1. 使用 Visual Studio 2022 打开解决方案
 2. 确保已安装 .NET 8 SDK
-3. 按 F5 运行 Worker Service
-4. 查看 `Logs` 文件夹中的日志输出
+3. 确保已配置正确的 MySQL 连接字符串
+4. 按 F5 运行 Worker Service
 
 ## 许可
 
