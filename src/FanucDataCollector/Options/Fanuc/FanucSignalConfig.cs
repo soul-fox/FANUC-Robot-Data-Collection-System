@@ -8,6 +8,10 @@ namespace FanucDataCollector.Options.Fanuc
 {
     public  class FanucSignalConfig
     {
+        public long Id { get; set; }
+
+        public long DeviceConfigId { get; set; }
+
         /// <summary>
         /// 信号名称，用于标识和映射到数据库字段
         /// 如焊接电流，焊缝位置
@@ -28,7 +32,7 @@ namespace FanucDataCollector.Options.Fanuc
         /// <summary>
         /// 数据类型，表示信号的数据类型，如整数、浮点数、布尔值等
         /// </summary>
-        public string DataType { get; set; } // Data type of the signal (e.g., INT, FLOAT, BOOL)
+        public string DataType { get; set; } = string.Empty; // Data type of the signal (e.g., INT, FLOAT, BOOL)
 
         /// <summary>
         /// 安全范围的最小值，用于验证信号值是否在合理范围内

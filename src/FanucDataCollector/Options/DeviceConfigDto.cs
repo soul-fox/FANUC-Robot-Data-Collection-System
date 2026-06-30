@@ -8,6 +8,8 @@ namespace FanucDataCollector.Options
 {
     public class DeviceConfigDto
     {
+        public long Id { get; set; }
+
         public string DeviceType { get; set; } = string.Empty;   // FANUC / SIEMENS_S7 / MODBUS_TCP
         public string DeviceName { get; set; } = string.Empty;
 

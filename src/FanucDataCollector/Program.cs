@@ -1,6 +1,8 @@
+using FanucDataCollector.Data;
 using FanucDataCollector.Options;
 using FanucDataCollector.Services;
 using FanucDataCollector.Services.Fanuc;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Serilog;
@@ -28,8 +30,15 @@ namespace FanucDataCollector
 
                 // ==================== 注册服务 ====================
 
-                // 注册 Collector 配置（支持热更新）
-                builder.Services.Configure<DeviceCollectionOptions>(builder.Configuration.GetSection("DeviceCollection"));
+                // ==================== 数据库配置 ====================
+                var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
+
+                builder.Services.AddDbContext<DeviceCollectionDbContext>(options =>
+                    options.UseMySql(connectionString,
+                        ServerVersion.AutoDetect(connectionString)));
+
+                // ==================== 注册服务 ====================
+                builder.Services.AddScoped<IDeviceConfigurationService, DeviceConfigurationService>();
 
                 // 注册数据采集服务（单例模式）
                 builder.Services.AddSingleton<DeviceCollectorFactory>();

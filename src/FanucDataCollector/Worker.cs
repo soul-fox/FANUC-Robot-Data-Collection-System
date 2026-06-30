@@ -7,15 +7,15 @@ namespace FanucDataCollector;
 public class Worker : BackgroundService
 {
     private readonly ILogger<Worker> _logger;
-    private readonly DeviceCollectionOptions _options;
+    private readonly IServiceScopeFactory _scopeFactory;
     private readonly DeviceCollectorFactory _factory;
 
     public Worker(
-        IOptions<DeviceCollectionOptions> options,
+        IServiceScopeFactory scopeFactory,
         DeviceCollectorFactory factory,
         ILogger<Worker> logger)
     {
-        _options = options.Value;
+        _scopeFactory = scopeFactory;
         _factory = factory;
         _logger = logger;
     }
@@ -24,9 +24,12 @@ public class Worker : BackgroundService
     {
         _logger.LogInformation("=== work服务启动 ===");
 
-        var enabledDevices = _options.Devices?
-            .Where(x => x.Enable)
-            .ToList() ?? new List<DeviceConfigDto>();
+        // 从数据库获取所有启用的设备
+        // 通过作用域获取配置服务
+        using var scope = _scopeFactory.CreateScope();
+        var configService = scope.ServiceProvider.GetRequiredService<IDeviceConfigurationService>();
+
+        var enabledDevices = await configService.GetAllEnabledDevicesAsync();
 
         _logger.LogInformation("启用的设备数量: {Count}", enabledDevices.Count);
 
@@ -42,8 +45,27 @@ public class Worker : BackgroundService
         {
             try
             {
+                DeviceConfigDto configToUse = null;
+
+                if (device.DeviceType == "FANUC")
+                {
+                    configToUse = await configService.GetFanucConfigAsync(device.DeviceName);
+                }
+                // 后面加西门子时可以继续扩展：
+                // else if (device.DeviceType == "SIEMENS_S7")
+                // {
+                //     configToUse = await configService.GetSiemensConfigAsync(device.DeviceName);
+                // }
+
+                if (configToUse == null)
+                {
+                    _logger.LogWarning("未找到设备配置: {DeviceType} - {DeviceName}",
+                        device.DeviceType, device.DeviceName);
+                    continue;
+                }
+
                 var collector = _factory.Create(device.DeviceType);
-                tasks.Add(collector.StartAsync(device, stoppingToken));
+                tasks.Add(collector.StartAsync(configToUse, stoppingToken));
             }
             catch (Exception ex)
             {
