@@ -33,6 +33,17 @@ namespace FanucDataCollector.Services.Fanuc
             _logger.LogInformation("启动 FANUC 采集器: {DeviceName}", config.DeviceName);
             _logger.LogInformation("信号数量: {Count}", fanucConfig.Signals?.Count ?? 0);
 
+
+            // 打印当前要采集的信号列表（验证数据库配置是否正确）
+            if (fanucConfig.Signals != null && fanucConfig.Signals.Any())
+            {
+                foreach (var signal in fanucConfig.Signals)
+                {
+                    _logger.LogInformation("待采集信号 → {SignalName} | {AddressType}[{Address}] | {DataType}",
+                        signal.SignalName, signal.AddressType, signal.Address, signal.DataType);
+                }
+            }
+
             while (!stoppingToken.IsCancellationRequested)
             {
                 if (!config.Enable)
