@@ -1,5 +1,6 @@
 using FanucDataCollector.Options;
 using FanucDataCollector.Services;
+using FanucDataCollector.Services.Fanuc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Serilog;
@@ -31,7 +32,8 @@ namespace FanucDataCollector
                 builder.Services.Configure<DeviceCollectionOptions>(builder.Configuration.GetSection("DeviceCollection"));
 
                 // 注册数据采集服务（单例模式）
-                builder.Services.AddSingleton<IDeviceCollector, FanucRobotCollector>();
+                builder.Services.AddSingleton<DeviceCollectorFactory>();
+                builder.Services.AddSingleton<FanucCollector>();
 
                 // 注册 Worker 服务
                 builder.Services.AddHostedService<Worker>();

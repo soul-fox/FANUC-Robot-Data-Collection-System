@@ -1,38 +1,57 @@
+using FanucDataCollector.Options;
 using FanucDataCollector.Services;
+using Microsoft.Extensions.Options;
 
 namespace FanucDataCollector;
 
 public class Worker : BackgroundService
 {
     private readonly ILogger<Worker> _logger;
-    private readonly IDeviceCollector _deviceCollector;
+    private readonly DeviceCollectionOptions _options;
+    private readonly DeviceCollectorFactory _factory;
 
-    public Worker(ILogger<Worker> logger, IDeviceCollector deviceCollector)
+    public Worker(
+        IOptions<DeviceCollectionOptions> options,
+        DeviceCollectorFactory factory,
+        ILogger<Worker> logger)
     {
+        _options = options.Value;
+        _factory = factory;
         _logger = logger;
-        _deviceCollector = deviceCollector;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _logger.LogInformation("Worker 服务已启动");
+        _logger.LogInformation("=== work服务启动 ===");
 
-        try
+        var enabledDevices = _options.Devices?
+            .Where(x => x.Enable)
+            .ToList() ?? new List<DeviceConfigDto>();
+
+        _logger.LogInformation("启用的设备数量: {Count}", enabledDevices.Count);
+
+        if (!enabledDevices.Any())
         {
-            await _deviceCollector.StartAsync(stoppingToken);
+            _logger.LogWarning("没有启用的设备，服务退出");
+            return;
         }
-        catch (OperationCanceledException)
+
+        var tasks = new List<Task>();
+
+        foreach (var device in enabledDevices)
         {
-            _logger.LogInformation("Worker 服务正在停止...");
+            try
+            {
+                var collector = _factory.Create(device.DeviceType);
+                tasks.Add(collector.StartAsync(device, stoppingToken));
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "创建设备采集器失败: {DeviceType} - {DeviceName}",
+                    device.DeviceType, device.DeviceName);
+            }
         }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Worker 服务运行时发生异常");
-        }
-        finally
-        {
-            await _deviceCollector.StopAsync();
-            _logger.LogInformation("Worker 服务已停止");
-        }
+
+        await Task.WhenAll(tasks);
     }
 }
