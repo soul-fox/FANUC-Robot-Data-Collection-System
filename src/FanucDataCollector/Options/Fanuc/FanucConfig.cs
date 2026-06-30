@@ -10,5 +10,6 @@ namespace FanucDataCollector.Options.Fanuc
     {
         // 发那科特有配置可在这里扩展
         // public List<FanucSignalConfig> Signals { get; set; } = new();
+        public List<FanucSignalConfig> Signals { get; set; } = new();
     }
 }

@@ -1,10 +1,11 @@
 ﻿using FanucDataCollector.Options;
+using FanucDataCollector.Options.Fanuc;
+using FanucDataCollector.Services;
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
-using FanucDataCollector.Services;
 
 namespace FanucDataCollector.Services.Fanuc
 {
@@ -19,7 +20,18 @@ namespace FanucDataCollector.Services.Fanuc
 
         public async Task StartAsync(DeviceConfigDto config, CancellationToken stoppingToken)
         {
+
+            // 尝试转换为 FanucConfig
+            var fanucConfig = config as FanucConfig;
+
+            if (fanucConfig == null)
+            {
+                _logger.LogError("配置类型错误，期望 FanucConfig");
+                return;
+            }
+
             _logger.LogInformation("启动 FANUC 采集器: {DeviceName}", config.DeviceName);
+            _logger.LogInformation("信号数量: {Count}", fanucConfig.Signals?.Count ?? 0);
 
             while (!stoppingToken.IsCancellationRequested)
             {
