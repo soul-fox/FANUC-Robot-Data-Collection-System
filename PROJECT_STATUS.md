@@ -13,7 +13,9 @@
 
 ## 2. 核心功能
 - 两台 FANUC 机器人数据采集（PR、R、DO、DI 等）
-- 工件批号-型号-焊缝号全流程关联
+- ~~工件批号-型号-焊缝号全流程关联~~
+- **新增**：设计产品管理模块，支持批号、型号、焊缝号的管理
+- **新增**：支持按「批号 + 型号 + 焊缝号」维度，为每条焊缝独立配置采集参数的安全范围（Min/Max值）
 - 每类信号安全范围超限报警 + 归档
 - 数据保存半年以上
 - 本地 Web Dashboard（实时趋势、报警、工件历史）
@@ -23,8 +25,8 @@
 
 ## 3. 模块拆分计划
 1. 项目基础 + Windows Service 骨架 + 代码结构优化（已完成）
-2. 配置系统设计（采用 DeviceConfigDto + 工厂模式，支持多设备扩展）
-3. 可扩展设备采集架构设计（IDeviceCollector 统一接口 + DeviceCollectorFactory）
+2. ~~配置系统设计（Options 模式 + JSON 配置）~~
+3. ~~可扩展设备采集架构设计~~
 4. FRRJIF 集成 + STA 线程 + FANUC 机器人采集
 5. PLC 采集模块开发
 6. MySQL 数据库 Schema + 数据访问层
@@ -33,55 +35,113 @@
 9. 部署、Kiosk 自启动、健康检查
 10. 测试与健壮性
 
-## 4. 当前状态（2026-06-29）
-- 代码结构优化已完成
+## 4. 当前状态（2026-06-30）
+- ~~代码结构优化已完成（引入 IDeviceCollector 和 RobotDataCollector）~~
 - Worker 与数据采集逻辑已解耦
 - Serilog 日志系统已通过 appsettings.json 配置
 - 基础 Worker Service 已可正常运行
-- 采用 **DeviceConfigDto + DeviceCollectorFactory** 架构（放弃复杂多态模型）
-- 目录结构按设备分类（Options/、Services/ 下按设备建子文件夹）
-- `IDeviceCollector` 接口已稳定，接口方法为 `StartAsync(DeviceConfigDto config, CancellationToken)`
-- **2026-06-29 决策**：采用简化的 DeviceConfigDto + 工厂模式架构，保持核心接口稳定性，为后续多设备扩展做准备
+- ~~`CollectorOptions` 已扩展并在 `FanucRobotCollector` 中使用~~
+- ~~`appsettings.json` 中 Collector 配置已正确放在根节点~~
+- 数据库配置已完成（`device_configs` + 设备独立信号表 `signal_fanucconfigs`）
+- `DeviceCollectionDbContext` + Entity Type Configuration 方式已实施
+- `IDeviceConfigurationService` + `DeviceConfigurationService` 已完成
+- `Worker` 通过 `IServiceScopeFactory` 使用 Scoped 服务
 
 ## 5. 开放问题 / 待办
 - FRRJIF 正版授权是否已购买？
-- 具体要采集的信号清单（地址 + 安全范围）还未提供
+- 具体要采集的信号清单还未提供
 - 工件批号-焊缝号获取方式需确认
-- 配置数据是否需要存储到 MySQL（还是保留在 JSON 文件）
-- 前端配置界面的技术选型
 
 ## 6. 最近决策记录
 - 2026-06-28：重新整理项目结构，删除旧仓库后重建
 - 2026-06-28：完成代码结构优化（引入 IDeviceCollector 和 RobotDataCollector）
 - 2026-06-29：完成 Serilog 配置迁移到 appsettings.json
 - 2026-06-29：新增需求 - 支持前端动态修改采集配置、系统需支持多种设备类型
-- **2026-06-29**：采用简化架构 - 放弃复杂多态模型，改为 DeviceConfigDto + DeviceCollectorFactory
-- **2026-06-29**：目录结构调整为按设备分类（Options/ 和 Services/ 下按设备建子文件夹）
-- **2026-06-29**：架构基础已完成并测试通过，准备进入 FRRJIF 集成阶段
+- **2026-06-30**：完成数据库设计（按设备独立信号表 `signal_fanucconfigs`）
+- **2026-06-30**：完成 `DeviceCollectionDbContext` + Configuration 类重构
+- **2026-06-30**：完成 `IDeviceConfigurationService` 和 `DeviceConfigurationService`
+- **2026-06-30**：`Worker` 改为使用 `IServiceScopeFactory` 模式
 
 ## 7. 开发路线规划
 
-### 阶段 1：配置系统与可扩展架构构建（已基本完成）
-- 采用 `DeviceConfigDto` + `DeviceCollectorFactory` 架构
-- `IDeviceCollector` 接口已稳定（`StartAsync(DeviceConfigDto config, CancellationToken)`）
-- 目录结构按设备分类（Options/Fanuc/ 、 Services/Fanuc/ 等）
+### 阶段 1：配置系统与可扩展架构（已完成）
+- ~~采用 `CollectorOptions` + JSON 配置~~
+- 采用 `DeviceConfigDto` + 设备独立信号表
+- `DeviceCollectionDbContext` + `IEntityTypeConfiguration<T>` 方式
+- `IDeviceConfigurationService` 支持按设备获取配置
 
-### 阶段 2：FANUC 机器人采集实现（当前推荐）
-- FRRJIF.DLL 引用与 STA 线程处理
-- 实现 FANUC 机器人连接、数据读取、状态监控
-- 将采集逻辑集成到 `FanucCollector`
+### 阶段 2：FANUC 机器人采集实现（当前主要工作）
+- FRRJIF.DLL 集成
+- 实现真实数据采集逻辑
 
-### 阶段 3：PLC 采集模块开发
-- 实现各种 PLC 协议支持
+### 阶段 2.1：FRRJIF 集成分阶段计划（新增）
 
-### 阶段 4：前端配置界面开发
-- 开发 Web API 和前端配置页面
+针对系统稳定性和零丢包的高要求，FRRJIF 集成采用分阶段实施：
 
-### 阶段 5：业务逻辑完善
-- 报警引擎、工件关联等
+| 阶段 | 内容 | 目标 | 优先级 |
+|--------|----------|----------|----------|
+| **A1** | FRRJIF 基础集成 | 添加引用、处理 STA 线程、实现机器人连接/断开/重连 | 高 |
+| **A2** | 基于信号列表的读取 | 根据数据库 Signals 动态读取 PR/R/DI/DO | 高 |
+| **A3** | 数据处理与报警 | 安全范围判断、报警记录、入库 | 中 |
+| **A4** | 稳定性优化 | 心跳保活、异常恢复、采集周期控制 | 高 |
 
-## 8. 开发原则
+### 阶段 3：新设备扩展支持
+- 按下面指南添加 Siemens / Modbus 等设备
+
+## 8. 如何添加新设备（强烈建读）
+
+以添加 **Siemens S7** 为例，步骤如下：
+
+### 步骤 1：新建配置模型
+- `Options/Siemens/SiemensConfig.cs` （继承 `DeviceConfigDto`）
+- `Options/Siemens/SiemensSignalConfig.cs`
+
+### 步骤 2：新建 Entity Framework Configuration
+- `Data/Configurations/SiemensSignalConfigConfiguration.cs`
+
+### 步骤 3：更新 DbContext
+```csharp
+public DbSet<SiemensSignalConfig> SignalSiemensConfigs { get; set; }
+```
+
+### 步骤 4：扩展配置服务
+```csharp
+Task<SiemensConfig?> GetSiemensConfigAsync(string deviceName);
+```
+
+### 步骤 5：新建采集器
+- `Services/Siemens/SiemensCollector.cs` （实现 `IDeviceCollector`）
+
+### 步骤 6：注册到工厂
+```csharp
+"SIEMENS_S7" => _serviceProvider.GetRequiredService<SiemensCollector>(),
+```
+
+### 步骤 7：在 Worker 中处理
+```csharp
+else if (device.DeviceType == "SIEMENS_S7")
+{
+    configToUse = await configService.GetSiemensConfigAsync(device.DeviceName);
+}
+```
+
+**Modbus TCP** 等其他设备参照此流程即可。
+
+## 9. 开发原则
 - 优先保证核心接口稳定性
-- 采用简化的 DTO + 工厂模式，避免过度设计
-- 目录结构按设备分类，便于扩展
+- 按设备类型独立信号表和 Configuration 类
 - 阶段性开发，每个阶段结束后更新文档
+
+## 10. 安全范围设计决策（新增）
+
+经讨论后，安全范围采用「双层机制」设计：
+
+- **设备级安全范围**：存储在 `signal_fanucconfigs` 表中，作为该设备该信号的默认安全范围
+- **工件级安全范围**：按「批号 + 型号 + 焊缝号」维度独立配置（后续新增表支持，如 `weld_seam_signal_configs`）
+- **优先级规则**：工件级 > 设备级（有工件级配置时优先使用，否则回退到设备级）
+
+这种设计的优点：
+- 兼容现有设备级配置
+- 支持大部分信号使用设备级默认范围，关键焊缝可单独精细配置
+- 扩展性好，可以先实现设备级，后续再加工件级
+- 更符合实际生产中的使用场景
