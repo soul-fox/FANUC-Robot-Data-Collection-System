@@ -185,3 +185,73 @@ else if (device.DeviceType == "SIEMENS_S7")
 - 配置表设计支持前端动态配置
 
 注：此功能将在 FRRJIF 集成完成、能获取真实机器人数据后再开始实施。
+
+## 13. 2026-07-01 最新进展（A阶段核心完成）
+
+### 已稳定实现功能
+- FRRJIF 真实连接 + STA 线程管理
+- 基于 `RunOnStaThreadAsync` 的所有读取方法（DI/DO/GI/GO/UI/UO）
+- **指数退避自动重连机制**（初始5秒，失败后翻倍，最高60秒）
+- 读取失败时自动将 `IsConnected` 置为 false（状态管理强化）
+- **批量写入 InfluxDB**（每采集周期统一批量写入，显著降低写入压力）
+- `FanucRobotManager` 重构（新增 `EnsureConnectedAsync` 方法，连接逻辑更封装）
+- 启动时主动连接 + 运行时自动恢复双重保障机制
+
+### 重要决策记录
+- **连接策略决策**：启动时使用 `EnsureConnectedAsync` 主动连接，运行中通过带指数退避的 `ReconnectAsync` 进行恢复，职责更清晰。
+- **状态管理决策**：所有 ReadXXXAsync 方法在 FRRJIF 调用失败或异常时主动将 `_isConnected = false`，彻底解决标志位陈旧问题。
+- **重连策略决策**：采用指数退避 + 最大60秒上限，避免机器人长时间不可达时频繁重试，提升系统稳定性。
+
+### 当前文件结构（2026-07-01 更新）
+
+```text
+src/FanucDataCollector/
+├── Data/
+│   ├── DeviceCollectionDbContext.cs
+│   └── Configurations/
+│       ├── DeviceConfigDtoConfiguration.cs
+│       └── FanucSignalConfigConfiguration.cs
+├── Options/
+│   ├── DeviceConfigDto.cs
+│   └── Fanuc/
+│       ├── FanucConfig.cs
+│       └── FanucSignalConfig.cs
+├── Services/
+│   ├── IDeviceCollector.cs
+│   ├── DeviceCollectorFactory.cs
+│   ├── IDeviceConfigurationService.cs
+│   ├── DeviceConfigurationService.cs
+│   └── Fanuc/
+│       ├── FanucCommunication.cs          ← 新增：STA线程 + RunOnStaThreadAsync + 指数退避
+│       ├── FanucRobotManager.cs           ← 重构：新增 EnsureConnectedAsync
+│       └── FanucCollector.cs              ← 重构：批量写入 + 重连逻辑 + 状态检查
+├── Worker.cs
+└── Program.cs
+```
+
+### 当前阶段状态
+- **A阶段（I/O信号稳定阶段）** 已基本完成
+- 真实FRRJIF连接、指数退避重连、批量InfluxDB写入、状态可靠管理均已稳定
+- 系统在机器人掉线后可自动恢复，满足“长时间在线、零丢包”核心要求
+
+### 下一阶段规划
+
+#### 剩余 A 阶段（1-2天内完成）
+- 添加周期性健康检查日志（每30秒输出系统状态汇总）
+- 重连成功后的采集恢复日志优化
+- 小范围代码清理与注释完善
+
+#### B阶段（R + PR 实现）
+- 实现 DataTable + AddNumReg / AddPosReg
+- 实现 ReadR、ReadPR_Joint、ReadPR_World
+- 将 R/PR 信号纳入 signal_fanucconfigs 配置管理
+
+#### C阶段（工件关联 + 前端）
+- 产品管理模块（批号-型号-焊缝号）
+- 工件级安全范围配置表
+- Web Dashboard + 实时趋势 + 报警展示
+
+#### D阶段（扩展与部署）
+- 新设备扩展（Siemens、Modbus等）
+- 正版授权处理与正式部署方案
+- Kiosk 模式 + 自启动 + 健康检查
