@@ -114,9 +114,185 @@ namespace FanucDataCollector.Services.Fanuc
             _staThread?.Join(3000);
         }
 
-        // ==================== 后续扩展真实读取方法 ====================
-        // public double ReadPR(int index) { ... }
-        // public bool ReadDI(int index) { ... }
-        // public void WriteDO(int index, bool value) { ... }
+
+        /// <summary>
+        /// 在 STA 线程上执行操作（解决 FRRJIF 多线程限制）
+        /// </summary>
+        private async Task<T> RunOnStaThreadAsync<T>(Func<T> func)
+        {
+            var tcs = new TaskCompletionSource<T>();
+
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    var result = func();
+                    tcs.SetResult(result);
+                }
+                catch (Exception ex)
+                {
+                    tcs.SetException(ex);
+                }
+            });
+
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.IsBackground = true;
+            thread.Start();
+
+            return await tcs.Task;
+        }
+
+
+
+        // ==================== 真实读取方法 ====================
+        /// <summary>
+        /// 读取 DI (Digital Input)
+        /// </summary>
+        public async Task<bool> ReadDIAsync(int index)
+        {
+            return await RunOnStaThreadAsync(() =>
+            {
+                if (!_isConnected || _core == null) return false;
+
+                try
+                {
+                    System.Array buffer = new int[1];
+                    bool result = _core.ReadSDI(index, ref buffer, 1);   // 注意：用 ReadDI
+                    if (!result) return false;
+
+                    return Convert.ToInt32(buffer.GetValue(0)) != 0;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "读取 DI[{Index}] 失败", index);
+                    return false;
+                }
+            });
+        }
+
+        /// <summary>
+        /// 读取 DO (Digital Output)
+        /// </summary>
+        public async Task<bool> ReadDOAsync(int index)
+        {
+            return await RunOnStaThreadAsync(() =>
+            {
+                if (!_isConnected || _core == null) return false;
+
+                try
+                {
+                    System.Array buffer = new int[1];
+                    bool result = _core.ReadSDO(index, ref buffer, 1);   // 注意：用 ReadDO
+                    if (!result) return false;
+
+                    return Convert.ToInt32(buffer.GetValue(0)) != 0;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "读取 DO[{Index}] 失败", index);
+                    return false;
+                }
+            });
+        }
+
+        /// <summary>
+        /// 读取 GI (Group Input)
+        /// </summary>
+        public async Task<int> ReadGIAsync(int index)
+        {
+            return await RunOnStaThreadAsync(() =>
+            {
+                if (!_isConnected || _core == null) return 0;
+
+                try
+                {
+                    System.Array buffer = new int[1];
+                    bool result = _core.ReadGI(index, ref buffer, 1);
+                    if (!result) return 0;
+
+                    return Convert.ToInt32(buffer.GetValue(0));
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "读取 GI[{Index}] 失败", index);
+                    return 0;
+                }
+            });
+        }
+
+        /// <summary>
+        /// 读取 GO (Group Output)
+        /// </summary>
+        public async Task<int> ReadGOAsync(int index)
+        {
+            return await RunOnStaThreadAsync(() =>
+            {
+                if (!_isConnected || _core == null) return 0;
+
+                try
+                {
+                    System.Array buffer = new int[1];
+                    bool result = _core.ReadGO(index, ref buffer, 1);
+                    if (!result) return 0;
+
+                    return Convert.ToInt32(buffer.GetValue(0));
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "读取 GO[{Index}] 失败", index);
+                    return 0;
+                }
+            });
+        }
+
+        /// <summary>
+        /// 读取 UI (User Input)
+        /// </summary>
+        public async Task<bool> ReadUIAsync(int index)
+        {
+            return await RunOnStaThreadAsync(() =>
+            {
+                if (!_isConnected || _core == null) return false;
+
+                try
+                {
+                    System.Array buffer = new int[1];
+                    bool result = _core.ReadUI(index, ref buffer, 1);
+                    if (!result) return false;
+
+                    return Convert.ToInt32(buffer.GetValue(0)) != 0;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "读取 UI[{Index}] 失败", index);
+                    return false;
+                }
+            });
+        }
+
+        /// <summary>
+        /// 读取 UO (User Output)
+        /// </summary>
+        public async Task<bool> ReadUOAsync(int index)
+        {
+            return await RunOnStaThreadAsync(() =>
+            {
+                if (!_isConnected || _core == null) return false;
+
+                try
+                {
+                    System.Array buffer = new int[1];
+                    bool result = _core.ReadUO(index, ref buffer, 1);
+                    if (!result) return false;
+
+                    return Convert.ToInt32(buffer.GetValue(0)) != 0;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "读取 UO[{Index}] 失败", index);
+                    return false;
+                }
+            });
+        }
     }
 }

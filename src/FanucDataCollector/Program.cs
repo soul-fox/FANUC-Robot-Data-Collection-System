@@ -51,8 +51,6 @@ namespace FanucDataCollector
                 // 注册发那科机器人管理器（单例模式，确保长期持有连接）
                 builder.Services.AddSingleton<FanucRobotManager>();
 
-                builder.Services.AddSingleton<FanucCommunication>();
-
                 // 注册数据采集服务（单例模式）
                 builder.Services.AddSingleton<DeviceCollectorFactory>();
                 builder.Services.AddSingleton<FanucCollector>();
