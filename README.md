@@ -2,7 +2,7 @@
 
 本系统用于稳定高可靠地采集发那科机器人生产数据，支持工件批号-型号-焊缝号关联、前端动态配置、多设备类型扩展以及长期数据存储。
 
-## 核心需汉
+## 核心需求
 
 - 高可靠采集发那科机器人数据
 - 支持前端界面动态修改采集配置
@@ -10,6 +10,7 @@
 - 工件数据与批号-型号-焊缝号关联
 - 安全范围超限报警与归档
 - 数据保存半年以上
+- 系统长时间在线、零丢包
 
 ## 技术栈
 
@@ -17,10 +18,20 @@
 - **FRRJIF.DLL** 发那科机器人官方接口
 - **MySQL 8.0**
 - **Serilog** 日志
+- **InfluxDB** 时序数据库（混合存储策略）
 - **Vue 3** 前端（本地 Kiosk 模式）
 - **SignalR** 实时通信
 
-## 项目结构
+## 当前状态（2026-07-01）
+
+**A阶段（I/O信号稳定阶段）已基本完成**：
+- FRRJIF 真实连接 + STA 线程
+- 指数退避自动重连（5s→60s）
+- 批量写入 InfluxDB
+- 数据库驱动信号配置 + 状态可靠管理
+- 系统在机器人掉线后可自动恢复
+
+## 项目结构（2026-07-01 更新）
 
 ```text
 src/FanucDataCollector/
@@ -40,7 +51,9 @@ src/FanucDataCollector/
 │   ├── IDeviceConfigurationService.cs
 │   ├── DeviceConfigurationService.cs
 │   └── Fanuc/
-│       └── FanucCollector.cs
+│       ├── FanucCommunication.cs          # STA线程 + RunOnStaThreadAsync + 指数退避重连
+│       ├── FanucRobotManager.cs           # 重构后，新增 EnsureConnectedAsync
+│       └── FanucCollector.cs              # 批量写入 + 重连逻辑
 ├── Worker.cs
 └── Program.cs
 ```
