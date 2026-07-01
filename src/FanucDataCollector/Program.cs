@@ -2,6 +2,7 @@ using FanucDataCollector.Data;
 using FanucDataCollector.Options;
 using FanucDataCollector.Services;
 using FanucDataCollector.Services.Fanuc;
+using FanucDataCollector.Services.TimeSeries;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -30,6 +31,13 @@ namespace FanucDataCollector
 
                 // ==================== 注册服务 ====================
 
+                // ==================== InfluxDB 配置 ====================
+                builder.Services.Configure<InfluxDBOptions>(
+                    builder.Configuration.GetSection("InfluxDB"));
+
+                // 注册时序数据写入服务（单例，InfluxDB Client 建议长期持有）
+                builder.Services.AddSingleton<ITimeSeriesWriter, InfluxDbWriter>();
+
                 // ==================== 数据库配置 ====================
                 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
 
@@ -39,6 +47,11 @@ namespace FanucDataCollector
 
                 // ==================== 注册服务 ====================
                 builder.Services.AddScoped<IDeviceConfigurationService, DeviceConfigurationService>();
+
+                // 注册发那科机器人管理器（单例模式，确保长期持有连接）
+                builder.Services.AddSingleton<FanucRobotManager>();
+
+                builder.Services.AddSingleton<FanucCommunication>();
 
                 // 注册数据采集服务（单例模式）
                 builder.Services.AddSingleton<DeviceCollectorFactory>();
