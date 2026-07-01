@@ -29,11 +29,8 @@ namespace FanucDataCollector.Services.Fanuc
             return _robots.GetOrAdd(config.DeviceName, name =>
             {
                 var communication = new FanucCommunication(
-                    Microsoft.Extensions.Logging.LoggerFactory.Create(builder =>
-                        builder.AddConsole()).CreateLogger<FanucCommunication>());
-
-                // 异步连接（这里简化处理，实际可在采集时再连接）
-                _ = communication.ConnectAsync(config.Ip);
+                    Microsoft.Extensions.Logging.LoggerFactory.Create(b => b.AddConsole())
+                        .CreateLogger<FanucCommunication>());
 
                 _logger.LogInformation("已创建机器人通信对象 → {DeviceName} ({IP})", config.DeviceName, config.Ip);
                 return communication;
@@ -50,6 +47,31 @@ namespace FanucDataCollector.Services.Fanuc
         }
 
         /// <summary>
+        /// 确保机器人已连接（推荐在采集启动时调用一次）
+        /// </summary>
+        public async Task<bool> EnsureConnectedAsync(FanucConfig config)
+        {
+            var communication = GetOrCreate(config);
+
+            if (communication.IsConnected)
+                return true;
+
+            _logger.LogInformation("正在连接机器人 → {DeviceName} ({IP})", config.DeviceName, config.Ip);
+            bool connected = await communication.ConnectAsync(config.Ip);
+
+            if (connected)
+            {
+                _logger.LogInformation("机器人连接成功 → {DeviceName}", config.DeviceName);
+            }
+            else
+            {
+                _logger.LogWarning("机器人连接失败 → {DeviceName} ({IP})", config.DeviceName, config.Ip);
+            }
+
+            return connected;
+        }
+
+        /// <summary>
         /// 断开所有机器人连接
         /// </summary>
         public void DisconnectAll()
@@ -59,6 +81,7 @@ namespace FanucDataCollector.Services.Fanuc
                 robot.Disconnect();
             }
             _robots.Clear();
+            _logger.LogInformation("已断开所有机器人连接");
         }
     }
 }

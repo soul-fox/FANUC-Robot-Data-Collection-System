@@ -152,18 +152,27 @@ namespace FanucDataCollector.Services.Fanuc
         {
             return await RunOnStaThreadAsync(() =>
             {
-                if (!_isConnected || _core == null) return false;
+                if (!_isConnected || _core == null)
+                {
+                    _isConnected = false;
+                    return false;
+                }
 
                 try
                 {
                     System.Array buffer = new int[1];
                     bool result = _core.ReadSDI(index, ref buffer, 1);   // 注意：用 ReadDI
-                    if (!result) return false;
+                    if (!result)
+                    {
+                        _isConnected = false;
+                        return false;
+                    }
 
                     return Convert.ToInt32(buffer.GetValue(0)) != 0;
                 }
                 catch (Exception ex)
                 {
+                    _isConnected = false;
                     _logger.LogError(ex, "读取 DI[{Index}] 失败", index);
                     return false;
                 }
@@ -177,18 +186,27 @@ namespace FanucDataCollector.Services.Fanuc
         {
             return await RunOnStaThreadAsync(() =>
             {
-                if (!_isConnected || _core == null) return false;
+                if (!_isConnected || _core == null)
+                {
+                    _isConnected = false;
+                    return false;
+                }
 
                 try
                 {
                     System.Array buffer = new int[1];
                     bool result = _core.ReadSDO(index, ref buffer, 1);   // 注意：用 ReadDO
-                    if (!result) return false;
+                    if (!result)
+                    {
+                        _isConnected = false;
+                        return false;
+                    }
 
                     return Convert.ToInt32(buffer.GetValue(0)) != 0;
                 }
                 catch (Exception ex)
                 {
+                    _isConnected = false;
                     _logger.LogError(ex, "读取 DO[{Index}] 失败", index);
                     return false;
                 }
@@ -202,18 +220,27 @@ namespace FanucDataCollector.Services.Fanuc
         {
             return await RunOnStaThreadAsync(() =>
             {
-                if (!_isConnected || _core == null) return 0;
+                if (!_isConnected || _core == null)
+                {
+                    _isConnected = false;
+                    return 0;
+                }
 
                 try
                 {
                     System.Array buffer = new int[1];
                     bool result = _core.ReadGI(index, ref buffer, 1);
-                    if (!result) return 0;
+                    if (!result)
+                    {
+                        _isConnected = false;
+                        return 0;
+                    }
 
                     return Convert.ToInt32(buffer.GetValue(0));
                 }
                 catch (Exception ex)
                 {
+                    _isConnected = false;
                     _logger.LogError(ex, "读取 GI[{Index}] 失败", index);
                     return 0;
                 }
@@ -227,18 +254,27 @@ namespace FanucDataCollector.Services.Fanuc
         {
             return await RunOnStaThreadAsync(() =>
             {
-                if (!_isConnected || _core == null) return 0;
+                if (!_isConnected || _core == null)
+                {
+                    _isConnected = false;
+                    return 0;
+                }
 
                 try
                 {
                     System.Array buffer = new int[1];
                     bool result = _core.ReadGO(index, ref buffer, 1);
-                    if (!result) return 0;
+                    if (!result)
+                    {
+                        _isConnected = false;
+                        return 0;
+                    }
 
                     return Convert.ToInt32(buffer.GetValue(0));
                 }
                 catch (Exception ex)
                 {
+                    _isConnected = false;
                     _logger.LogError(ex, "读取 GO[{Index}] 失败", index);
                     return 0;
                 }
@@ -252,18 +288,27 @@ namespace FanucDataCollector.Services.Fanuc
         {
             return await RunOnStaThreadAsync(() =>
             {
-                if (!_isConnected || _core == null) return false;
+                if (!_isConnected || _core == null)
+                {
+                    _isConnected = false;
+                    return false;
+                }
 
                 try
                 {
                     System.Array buffer = new int[1];
                     bool result = _core.ReadUI(index, ref buffer, 1);
-                    if (!result) return false;
+                    if (!result)
+                    {
+                        _isConnected = false;
+                        return false;
+                    }
 
                     return Convert.ToInt32(buffer.GetValue(0)) != 0;
                 }
                 catch (Exception ex)
                 {
+                    _isConnected = false;
                     _logger.LogError(ex, "读取 UI[{Index}] 失败", index);
                     return false;
                 }
@@ -277,18 +322,27 @@ namespace FanucDataCollector.Services.Fanuc
         {
             return await RunOnStaThreadAsync(() =>
             {
-                if (!_isConnected || _core == null) return false;
+                if (!_isConnected || _core == null)
+                {
+                    _isConnected = false;
+                    return false;
+                }
 
                 try
                 {
                     System.Array buffer = new int[1];
                     bool result = _core.ReadUO(index, ref buffer, 1);
-                    if (!result) return false;
+                    if (!result)
+                    {
+                        _isConnected = false;
+                        return false;
+                    }
 
                     return Convert.ToInt32(buffer.GetValue(0)) != 0;
                 }
                 catch (Exception ex)
                 {
+                    _isConnected = false;
                     _logger.LogError(ex, "读取 UO[{Index}] 失败", index);
                     return false;
                 }

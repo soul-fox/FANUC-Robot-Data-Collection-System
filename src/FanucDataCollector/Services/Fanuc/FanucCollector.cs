@@ -42,28 +42,80 @@ namespace FanucDataCollector.Services.Fanuc
             // ==================== 获取或创建机器人通信对象 ====================
             var communication = _robotManager.GetOrCreate(fanucConfig);
 
-            // 确保机器人已连接（由 FanucRobotManager 管理）
-            //if (!communication.IsConnected)
-            //{
-            //    _logger.LogWarning("机器人未连接，尝试重新连接 → {DeviceName}", fanucConfig.DeviceName);
-            //    bool connected = await communication.ConnectAsync(fanucConfig.Ip);
-            //    if (!connected)
-            //    {
-            //        _logger.LogError("无法连接到机器人: {DeviceName} ({IP})", fanucConfig.DeviceName, fanucConfig.Ip);
-            //        return;
-            //    }
-            //}
+            // 启动时确保连接（封装在 Manager 里）
+            bool connected = await _robotManager.EnsureConnectedAsync(fanucConfig);
+            if (!connected)
+            {
+                _logger.LogWarning("启动时连接失败，将进入自动重连流程 → {DeviceName}", fanucConfig.DeviceName);
+            }
 
             _logger.LogInformation("FANUC 采集器已就绪，开始采集 → {DeviceName}", fanucConfig.DeviceName);
 
 
+            //// ==================== 启动时主动连接 ====================
+            //if (!communication.IsConnected)
+            //{
+            //    _logger.LogInformation("启动时尝试连接机器人 → {DeviceName} ({IP})", fanucConfig.DeviceName, fanucConfig.Ip);
+            //    bool connected = await communication.ConnectAsync(fanucConfig.Ip);
+
+            //    if (!connected)
+            //    {
+            //        _logger.LogWarning("启动时连接失败，将进入重连流程 → {DeviceName}", fanucConfig.DeviceName);
+            //    }
+            //    else
+            //    {
+            //        _logger.LogInformation("启动时连接成功 → {DeviceName}", fanucConfig.DeviceName);
+            //    }
+            //}
+
+
+            // ==================== 重连策略相关 ====================
+            DateTime lastReconnectAttempt = DateTime.MinValue;
+            int reconnectDelaySeconds = 5;                    // 初始重连等待时间
+            const int MaxReconnectDelaySeconds = 60;          // 最大重连等待时间
+            int reconnectAttemptCount = 0;                    // 连续重连次数
+
             while (!stoppingToken.IsCancellationRequested)
             {
-                if (!config.Enable)
+                // ==================== 自动重连逻辑（指数退避） ====================
+                if (!communication.IsConnected)
                 {
+                    TimeSpan timeSinceLastAttempt = DateTime.Now - lastReconnectAttempt;
+
+                    if (timeSinceLastAttempt.TotalSeconds >= reconnectDelaySeconds)
+                    {
+                        reconnectAttemptCount++;
+                        _logger.LogWarning("检测到机器人断开连接，第 {Attempt} 次尝试重连 → {DeviceName}",
+                            reconnectAttemptCount, fanucConfig.DeviceName);
+
+                        lastReconnectAttempt = DateTime.Now;
+
+                        bool reconnected = await communication.ReconnectAsync();
+
+                        if (reconnected)
+                        {
+                            _logger.LogInformation("机器人重连成功 → {DeviceName}（共尝试 {Attempt} 次）",
+                                fanucConfig.DeviceName, reconnectAttemptCount);
+
+                            // 重置重连参数
+                            reconnectAttemptCount = 0;
+                            reconnectDelaySeconds = 5;
+                        }
+                        else
+                        {
+                            // 指数退避
+                            reconnectDelaySeconds = Math.Min(reconnectDelaySeconds * 2, MaxReconnectDelaySeconds);
+                            _logger.LogWarning("机器人重连失败，将在 {Delay} 秒后重试 → {DeviceName}",
+                                reconnectDelaySeconds, fanucConfig.DeviceName);
+                        }
+                    }
+
                     await Task.Delay(1000, stoppingToken);
                     continue;
                 }
+
+                // ==================== 正常采集逻辑 ====================
+                var pointsToWrite = new List<TimeSeriesPoint>();
 
                 try
                 {
@@ -75,37 +127,22 @@ namespace FanucDataCollector.Services.Fanuc
 
                     foreach (var signal in fanucConfig.Signals)
                     {
-                        if (!signal.EnableAlarm) continue; // 只采集启用了报警的信号（可根据需求调整）
+                        if (!signal.EnableAlarm) continue;
 
                         object value = null;
                         bool isAlarm = false;
 
                         switch (signal.AddressType?.ToUpper())
                         {
-                            case "DI":
-                                value = await communication.ReadDIAsync(signal.Address);
-                                break;
-                            case "DO":
-                                value = await communication.ReadDOAsync(signal.Address);
-                                break;
-                            case "GI":
-                                value = await communication.ReadGIAsync(signal.Address);
-                                break;
-                            case "GO":
-                                value = await communication.ReadGOAsync(signal.Address);
-                                break;
-                            case "UI":
-                                value = await communication.ReadUIAsync(signal.Address);
-                                break;
-                            case "UO":
-                                value = await communication.ReadUOAsync(signal.Address);
-                                break;
-                            // R 和 PR 后续再实现（需要 DataTable）
-                            default:
-                                continue;
+                            case "DI": value = await communication.ReadDIAsync(signal.Address); break;
+                            case "DO": value = await communication.ReadDOAsync(signal.Address); break;
+                            case "GI": value = await communication.ReadGIAsync(signal.Address); break;
+                            case "GO": value = await communication.ReadGOAsync(signal.Address); break;
+                            case "UI": value = await communication.ReadUIAsync(signal.Address); break;
+                            case "UO": value = await communication.ReadUOAsync(signal.Address); break;
+                            default: continue;
                         }
 
-                        // 判断是否超出安全范围
                         if (value is IConvertible convertible)
                         {
                             double numericValue = convertible.ToDouble(null);
@@ -126,14 +163,17 @@ namespace FanucDataCollector.Services.Fanuc
                                 ["address"] = signal.Address.ToString(),
                                 ["is_alarm"] = isAlarm.ToString().ToLower()
                             },
-                            Fields = new Dictionary<string, object>
-                            {
-                                ["value"] = value ?? 0
-                            },
+                            Fields = new Dictionary<string, object> { ["value"] = value ?? 0 },
                             Timestamp = DateTime.UtcNow
                         };
 
-                        await _timeSeriesWriter.WritePointAsync(point, stoppingToken);
+                        pointsToWrite.Add(point);
+                    }
+
+                    if (pointsToWrite.Any())
+                    {
+                        await _timeSeriesWriter.WritePointsAsync(pointsToWrite, stoppingToken);
+                        _logger.LogInformation("批量写入 InfluxDB 成功 → 本次共 {Count} 条数据", pointsToWrite.Count);
                     }
                 }
                 catch (Exception ex)
