@@ -22,16 +22,18 @@
 - **Vue 3** 前端（本地 Kiosk 模式）
 - **SignalR** 实时通信
 
-## 当前状态（2026-07-01）
+## 当前状态（2026-07-02）
 
-**A阶段（I/O信号稳定阶段）已基本完成**：
+**A阶段 + B阶段核心已完成**：
 - FRRJIF 真实连接 + STA 线程
-- 指数退避自动重连（5s→60s）
-- 批量写入 InfluxDB
+- 指数退避自动重连（稳定，不再频繁触发）
+- **R + PR_Joint + PR_World 完整采集**（支持从 MySQL 动态配置）
+- 批量写入 InfluxDB（当前稳定 5 条/周期）
 - 数据库驱动信号配置 + 状态可靠管理
+- 周期性健康检查日志正常工作
 - 系统在机器人掉线后可自动恢复
 
-## 项目结构（2026-07-01 更新）
+## 项目结构（2026-07-02 更新）
 
 ```text
 src/FanucDataCollector/
@@ -51,9 +53,9 @@ src/FanucDataCollector/
 │   ├── IDeviceConfigurationService.cs
 │   ├── DeviceConfigurationService.cs
 │   └── Fanuc/
-│       ├── FanucCommunication.cs          # STA线程 + RunOnStaThreadAsync + 指数退避重连
-│       ├── FanucRobotManager.cs           # 重构后，新增 EnsureConnectedAsync
-│       └── FanucCollector.cs              # 批量写入 + 重连逻辑
+│       ├── FanucCommunication.cs          # 支持 R/PR 动态注册与读取
+│       ├── FanucRobotManager.cs
+│       └── FanucCollector.cs              # 支持 DI/DO/GI/GO/UI/UO/R/PR_JOINT/PR_WORLD
 ├── Worker.cs
 └── Program.cs
 ```
