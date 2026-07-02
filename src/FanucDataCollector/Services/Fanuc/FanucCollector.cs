@@ -49,24 +49,21 @@ namespace FanucDataCollector.Services.Fanuc
                 _logger.LogWarning("启动时连接失败，将进入自动重连流程 → {DeviceName}", fanucConfig.DeviceName);
             }
 
+            // ==================== 注册 R 和 PR（根据 MySQL 配置动态注册） ====================
+            if (connected)
+            {
+                bool registered = await communication.RegisterSignalsAsync(fanucConfig.Signals);
+                if (registered)
+                {
+                    _logger.LogInformation("R/PR 信号注册成功 → {DeviceName}", fanucConfig.DeviceName);
+                }
+                else
+                {
+                    _logger.LogWarning("R/PR 信号注册失败 → {DeviceName}", fanucConfig.DeviceName);
+                }
+            }
+
             _logger.LogInformation("FANUC 采集器已就绪，开始采集 → {DeviceName}", fanucConfig.DeviceName);
-
-
-            //// ==================== 启动时主动连接 ====================
-            //if (!communication.IsConnected)
-            //{
-            //    _logger.LogInformation("启动时尝试连接机器人 → {DeviceName} ({IP})", fanucConfig.DeviceName, fanucConfig.Ip);
-            //    bool connected = await communication.ConnectAsync(fanucConfig.Ip);
-
-            //    if (!connected)
-            //    {
-            //        _logger.LogWarning("启动时连接失败，将进入重连流程 → {DeviceName}", fanucConfig.DeviceName);
-            //    }
-            //    else
-            //    {
-            //        _logger.LogInformation("启动时连接成功 → {DeviceName}", fanucConfig.DeviceName);
-            //    }
-            //}
 
 
             // ==================== 重连策略相关 ====================
@@ -75,8 +72,32 @@ namespace FanucDataCollector.Services.Fanuc
             const int MaxReconnectDelaySeconds = 60;          // 最大重连等待时间
             int reconnectAttemptCount = 0;                    // 连续重连次数
 
+            // ==================== 周期性健康检查日志 ====================
+            DateTime lastHealthLogTime = DateTime.MinValue;
+            const int HealthLogIntervalSeconds = 30;     // 每30秒输出一次健康状态
+            int pointsWrittenThisPeriod = 0;             // 本周期写入的数据条数
+
             while (!stoppingToken.IsCancellationRequested)
             {
+
+                // ==================== 周期性健康检查日志 ====================
+                if ((DateTime.Now - lastHealthLogTime).TotalSeconds >= HealthLogIntervalSeconds)
+                {
+                    string status = communication.IsConnected
+                        ? "已连接"
+                        : $"断开中（重连等待 {reconnectDelaySeconds}s）";
+
+                    _logger.LogInformation(
+                        "【健康检查】状态: {Status} | 本周期写入: {Count} 条 | 重连次数: {ReconnectCount}",
+                        status, pointsWrittenThisPeriod, reconnectAttemptCount);
+
+                    // 重置计数
+                    lastHealthLogTime = DateTime.Now;
+                    pointsWrittenThisPeriod = 0;
+                }
+
+
+
                 // ==================== 自动重连逻辑（指数退避） ====================
                 if (!communication.IsConnected)
                 {
@@ -140,6 +161,20 @@ namespace FanucDataCollector.Services.Fanuc
                             case "GO": value = await communication.ReadGOAsync(signal.Address); break;
                             case "UI": value = await communication.ReadUIAsync(signal.Address); break;
                             case "UO": value = await communication.ReadUOAsync(signal.Address); break;
+                            // ==================== 新增：R ====================
+                            case "R": value = await communication.ReadRAsync(signal.Address); break;
+                            // ==================== 新增：PR Joint ====================
+                            case "PR_JOINT":
+                                var prJoint = await communication.ReadPR_JointAsync(signal.Address);
+                                // 将数组转为字符串存储（便于 InfluxDB 查询）
+                                value = string.Join(",", prJoint);
+                                break;
+
+                            // ==================== 新增：PR World ====================
+                            case "PR_WORLD":
+                                var prWorld = await communication.ReadPR_WorldAsync(signal.Address);
+                                value = string.Join(",", prWorld);
+                                break;
                             default: continue;
                         }
 
@@ -174,6 +209,8 @@ namespace FanucDataCollector.Services.Fanuc
                     {
                         await _timeSeriesWriter.WritePointsAsync(pointsToWrite, stoppingToken);
                         _logger.LogInformation("批量写入 InfluxDB 成功 → 本次共 {Count} 条数据", pointsToWrite.Count);
+
+                        pointsWrittenThisPeriod += pointsToWrite.Count;
                     }
                 }
                 catch (Exception ex)
