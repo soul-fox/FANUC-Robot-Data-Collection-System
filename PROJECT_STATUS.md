@@ -255,3 +255,68 @@ src/FanucDataCollector/
 - 新设备扩展（Siemens、Modbus等）
 - 正版授权处理与正式部署方案
 - Kiosk 模式 + 自启动 + 健康检查
+
+## 14. 2026-07-02 最新进展（B阶段 R+PR 完整打通 + 系统稳定）
+
+### 已完成工作
+- **R 寄存器采集完整打通**：支持从 `signal_fanucconfigs` 表动态读取配置的 R 地址并采集
+- **PR_Joint 和 PR_World 采集完整打通**：支持从 MySQL 配置动态注册和读取 PR 坐标
+- 系统连接状态大幅优化：不再因单次读取失败频繁触发重连，连接保持稳定
+- 批量写入 InfluxDB 稳定（当前周期稳定写入 5 条数据）
+- 周期性健康检查日志已优化并正常工作（每 30 秒输出状态、写入数量、重连次数）
+- `ReadRAsync`、`ReadPR_JointAsync`、`ReadPR_WorldAsync` 方法已实现并验证可用
+
+### 重要决策与调整
+- **状态管理优化决策**：降低 R/PR 读取失败对 `_isConnected` 标志位的影响，避免误触发重连，提升系统稳定性
+- **PR 数据存储方式**：暂时采用 `string.Join` 将坐标数组转为字符串存入 InfluxDB，后续可根据需要改为多字段结构
+- **注册与采集解耦**：`RegisterSignalsAsync` 仅负责注册，采集逻辑统一在 `FanucCollector` 的 switch 中处理，结构更清晰
+
+### 当前系统状态
+- **A阶段**：已全部完成（I/O + R + PR 采集稳定）
+- **B阶段**：R + PR 核心功能已打通
+- 系统满足“长时间在线、零丢包”的核心稳定性要求
+- 当前在 ROBOGUIDE 仿真环境下运行稳定
+
+### 更新后的文件结构（2026-07-02）
+
+```text
+src/FanucDataCollector/
+├── Data/
+│   ├── DeviceCollectionDbContext.cs
+│   └── Configurations/
+│       ├── DeviceConfigDtoConfiguration.cs
+│       └── FanucSignalConfigConfiguration.cs
+├── Options/
+│   ├── DeviceConfigDto.cs
+│   └── Fanuc/
+│       ├── FanucConfig.cs
+│       └── FanucSignalConfig.cs
+├── Services/
+│   ├── IDeviceCollector.cs
+│   ├── DeviceCollectorFactory.cs
+│   ├── IDeviceConfigurationService.cs
+│   ├── DeviceConfigurationService.cs
+│   └── Fanuc/
+│       ├── FanucCommunication.cs          ← 完整支持 R/PR 动态注册与读取
+│       ├── FanucRobotManager.cs
+│       └── FanucCollector.cs              ← 支持 DI/DO/GI/GO/UI/UO/R/PR_JOINT/PR_WORLD
+├── Worker.cs
+└── Program.cs
+```
+
+### 下一阶段规划（更新）
+
+#### 剩余工作（短期）
+- 事件触发 + 过程数据快照机制实现（布尔值变化触发过程数据记录）
+- 健康检查日志进一步完善（增加更多指标）
+- 小范围代码优化与注释补充
+
+#### 中期规划
+- 工件批号-型号-焊缝号关联（产品管理模块）
+- 工件级安全范围配置
+- Web Dashboard 实时展示（趋势、报警、历史）
+
+#### 长期规划
+- 多设备扩展（Siemens、Modbus 等）
+- 正版 FRRJIF 授权处理与正式部署
+- Kiosk 模式自启动与系统健康监控
