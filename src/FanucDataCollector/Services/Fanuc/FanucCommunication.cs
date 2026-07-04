@@ -1,6 +1,7 @@
 using FanucDataCollector.Options.Fanuc;
 using FRRJIf;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -24,6 +25,11 @@ namespace FanucDataCollector.Services.Fanuc
 
         public bool IsConnected => _isConnected;
         public string Ip => _ip;
+
+
+        private Thread? _workerThread;
+        private BlockingCollection<Action> _workQueue = new BlockingCollection<Action>();
+        private CancellationTokenSource? _workerCts;
 
 
         // ==================== DataTable 相关（用于 R 和 PR） ====================
@@ -79,7 +85,7 @@ namespace FanucDataCollector.Services.Fanuc
                         _dataPosReg_World = _dataTable.AddPosReg(
                             FRRJIf.FRIF_DATA_TYPE.POSREG, 1, 1, 100);
 
-                        _logger.LogInformation("R 和 PR 寄存器范围注册成功（参考示例代码）");
+                        StartWorkerThread();
 
                         tcs.SetResult(true);
                     }
@@ -100,7 +106,29 @@ namespace FanucDataCollector.Services.Fanuc
             _staThread.IsBackground = true;
             _staThread.Start();
 
+
             return await tcs.Task;
+        }
+
+        private void StartWorkerThread()
+        {
+            _workerCts = new CancellationTokenSource();
+
+            _workerThread = new Thread(() =>
+            {
+                try
+                {
+                    foreach (var work in _workQueue.GetConsumingEnumerable(_workerCts.Token))
+                    {
+                        try { work(); } catch (Exception ex) { _logger.LogError(ex, "STA工作项执行异常"); }
+                    }
+                }
+                catch (OperationCanceledException) { }
+            });
+
+            _workerThread.SetApartmentState(ApartmentState.STA);
+            _workerThread.IsBackground = true;
+            _workerThread.Start();
         }
 
         /// <summary>
@@ -150,7 +178,7 @@ namespace FanucDataCollector.Services.Fanuc
         {
             var tcs = new TaskCompletionSource<T>();
 
-            var thread = new Thread(() =>
+            _workQueue.Add(() =>
             {
                 try
                 {
@@ -162,10 +190,6 @@ namespace FanucDataCollector.Services.Fanuc
                     tcs.SetException(ex);
                 }
             });
-
-            thread.SetApartmentState(ApartmentState.STA);
-            thread.IsBackground = true;
-            thread.Start();
 
             return await tcs.Task;
         }
@@ -385,34 +409,21 @@ namespace FanucDataCollector.Services.Fanuc
         {
             return await RunOnStaThreadAsync(() =>
             {
-                if (!_isConnected || _core == null || _dataTable == null)
+                if (!_isConnected || _dataTable == null || _dataNumReg == null)
                 {
                     return 0.0;
                 }
 
                 try
                 {
-                    // 临时重新获取 DataNumReg 对象（诊断用）
-                    var tempDataNumReg = _dataTable.AddNumReg(
-                        FRRJIf.FRIF_DATA_TYPE.NUMREG_REAL,
-                        1, 200);
-
-                    if (tempDataNumReg == null)
-                    {
-                        _logger.LogWarning("临时 DataNumReg 创建失败");
-                        return 0.0;
-                    }
-
                     _dataTable.Refresh();
 
                     object buff = new float();
-                    bool ret = tempDataNumReg.GetValue(index, ref buff);
+                    bool ret = _dataNumReg.GetValue(index, ref buff);
 
                     if (ret)
                     {
-                        float value = Convert.ToSingle(buff);
-                        _logger.LogInformation("【临时对象读取成功】index={Index}, value={Value}", index, value);
-                        return value;
+                        return Convert.ToSingle(buff);
                     }
                     else
                     {
@@ -421,7 +432,7 @@ namespace FanucDataCollector.Services.Fanuc
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "读取 R[{Index}] 异常", index);
+                    _logger.LogError(ex, "读取 R[{Index}] 失败", index);
                     return 0.0;
                 }
             });
