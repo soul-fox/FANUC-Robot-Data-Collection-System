@@ -42,9 +42,12 @@ namespace FanucDataCollector.Services.Fanuc
         private readonly Dictionary<int, FRRJIf.DataNumReg> _numRegs = new();
         private readonly Dictionary<int, FRRJIf.DataPosReg> _posRegs = new();
 
-        public FanucCommunication(ILogger<FanucCommunication> logger)
+        private readonly IConfiguration _configuration;
+
+        public FanucCommunication(ILogger<FanucCommunication> logger, IConfiguration configuration)
         {
             _logger = logger;
+            _configuration = configuration;
         }
 
         /// <summary>
@@ -66,6 +69,28 @@ namespace FanucDataCollector.Services.Fanuc
                     // 先获取 DataTable（必须在注册前做）
                     _dataTable = _core.get_DataTable();
 
+                    // ==================== 按照示例代码注册范围 ====================
+                    int rStart = _configuration.GetValue<int>("FanucRegistration:R_Start", 1);
+                    int rCount = _configuration.GetValue<int>("FanucRegistration:R_Count", 200);
+
+                    int prJointStart = _configuration.GetValue<int>("FanucRegistration:PR_Joint_Start", 1);
+                    int prJointCount = _configuration.GetValue<int>("FanucRegistration:PR_Joint_Count", 100);
+
+                    int prWorldStart = _configuration.GetValue<int>("FanucRegistration:PR_World_Start", 1);
+                    int prWorldCount = _configuration.GetValue<int>("FanucRegistration:PR_World_Count", 100);
+
+                    _dataNumReg = _dataTable.AddNumReg(
+                        FRRJIf.FRIF_DATA_TYPE.NUMREG_REAL,
+                        rStart, rCount);
+
+                    _dataPosReg_Joint = _dataTable.AddPosReg(
+                        FRRJIf.FRIF_DATA_TYPE.POSREG,
+                        prJointStart, 1, prJointCount);
+
+                    _dataPosReg_World = _dataTable.AddPosReg(
+                        FRRJIf.FRIF_DATA_TYPE.POSREG,
+                        prWorldStart, 1, prWorldCount);
+
                     // ==================== 官方真实连接代码 ====================
                     bool connected = _core.Connect(ip);
 
@@ -74,16 +99,7 @@ namespace FanucDataCollector.Services.Fanuc
                         _isConnected = true;
                         _logger.LogInformation("【真实连接成功】机器人已连接 → IP: {IP}", ip);
 
-                        // ==================== 按照示例代码注册范围 ====================
-                        _dataNumReg = _dataTable.AddNumReg(
-                            FRRJIf.FRIF_DATA_TYPE.NUMREG_REAL,
-                            1, 200);                    // R 1~200
-
-                        _dataPosReg_Joint = _dataTable.AddPosReg(
-                            FRRJIf.FRIF_DATA_TYPE.POSREG, 1, 1, 100);
-
-                        _dataPosReg_World = _dataTable.AddPosReg(
-                            FRRJIf.FRIF_DATA_TYPE.POSREG, 1, 1, 100);
+                        
 
                         StartWorkerThread();
 
@@ -416,19 +432,17 @@ namespace FanucDataCollector.Services.Fanuc
 
                 try
                 {
-                    _dataTable.Refresh();
+                    _dataTable.Refresh();           // 先刷新
+                    _dataTable.Refresh();           // 再刷新一次（加强）
 
                     object buff = new float();
                     bool ret = _dataNumReg.GetValue(index, ref buff);
 
                     if (ret)
                     {
-                        return Convert.ToSingle(buff);
+                        return Math.Round(Convert.ToSingle(buff), 3,MidpointRounding.AwayFromZero);  // 保留四位小数
                     }
-                    else
-                    {
-                        return 0.0;
-                    }
+                    return 0.0;
                 }
                 catch (Exception ex)
                 {
@@ -445,7 +459,7 @@ namespace FanucDataCollector.Services.Fanuc
         {
             return await RunOnStaThreadAsync(() =>
             {
-                if (!_isConnected || _dataTable == null || !_posRegs.ContainsKey(index))
+                if (!_isConnected || _dataTable == null || _dataPosReg_Joint == null)
                 {
                     return new double[6];
                 }
@@ -457,7 +471,7 @@ namespace FanucDataCollector.Services.Fanuc
                     Array joints = new float[9];
                     short ut = 0, validJ = 0;
 
-                    bool ret = _posRegs[index].GetValueJoint(index, ref joints, ref ut, ref validJ);
+                    bool ret = _dataPosReg_Joint.GetValueJoint(index, ref joints, ref ut, ref validJ);
 
                     if (ret)
                     {
@@ -465,17 +479,14 @@ namespace FanucDataCollector.Services.Fanuc
                         for (int i = 0; i < 6; i++)
                         {
                             result[i] = Convert.ToDouble(joints.GetValue(i));
+                            result[i] = Math.Round(result[i], 3, MidpointRounding.AwayFromZero);  // 保留三位小数
                         }
                         return result;
                     }
-                    else
-                    {
-                        return new double[6];
-                    }
+                    return new double[6];
                 }
                 catch (Exception ex)
                 {
-                    _isConnected = false;
                     _logger.LogError(ex, "读取 PR_Joint[{Index}] 失败", index);
                     return new double[6];
                 }
@@ -489,7 +500,7 @@ namespace FanucDataCollector.Services.Fanuc
         {
             return await RunOnStaThreadAsync(() =>
             {
-                if (!_isConnected || _dataTable == null || !_posRegs.ContainsKey(index))
+                if (!_isConnected || _dataTable == null || _dataPosReg_World == null)
                 {
                     return new double[6];
                 }
@@ -502,7 +513,7 @@ namespace FanucDataCollector.Services.Fanuc
                     Array config = new short[7];
                     short ut = 0, uf = 0, validC = 0;
 
-                    bool ret = _posRegs[index].GetValueXyzwpr(index, ref world, ref config, ref uf, ref ut, ref validC);
+                    bool ret = _dataPosReg_World.GetValueXyzwpr(index, ref world, ref config, ref uf, ref ut, ref validC);
 
                     if (ret)
                     {
@@ -510,17 +521,14 @@ namespace FanucDataCollector.Services.Fanuc
                         for (int i = 0; i < 6; i++)
                         {
                             result[i] = Convert.ToDouble(world.GetValue(i));
+                            result[i] = Math.Round(result[i], 3, MidpointRounding.AwayFromZero);  // 保留三位小数
                         }
                         return result;
                     }
-                    else
-                    {
-                        return new double[6];
-                    }
+                    return new double[6];
                 }
                 catch (Exception ex)
                 {
-                    _isConnected = false;
                     _logger.LogError(ex, "读取 PR_World[{Index}] 失败", index);
                     return new double[6];
                 }

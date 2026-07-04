@@ -15,10 +15,12 @@ namespace FanucDataCollector.Services.Fanuc
     {
         private readonly ILogger<FanucRobotManager> _logger;
         private readonly ConcurrentDictionary<string, FanucCommunication> _robots = new();
+        private readonly IConfiguration _configuration;   // 新增
 
-        public FanucRobotManager(ILogger<FanucRobotManager> logger)
+        public FanucRobotManager(ILogger<FanucRobotManager> logger, IConfiguration configuration)
         {
             _logger = logger;
+            _configuration = configuration;
         }
 
         /// <summary>
@@ -30,7 +32,8 @@ namespace FanucDataCollector.Services.Fanuc
             {
                 var communication = new FanucCommunication(
                     Microsoft.Extensions.Logging.LoggerFactory.Create(b => b.AddConsole())
-                        .CreateLogger<FanucCommunication>());
+                        .CreateLogger<FanucCommunication>(),
+                    _configuration);                    // 传入配置
 
                 _logger.LogInformation("已创建机器人通信对象 → {DeviceName} ({IP})", config.DeviceName, config.Ip);
                 return communication;

@@ -170,19 +170,22 @@ namespace FanucDataCollector.Services.Fanuc
                             // ==================== 新增：PR Joint ====================
                             case "PR_JOINT":
                                 var prJoint = await communication.ReadPR_JointAsync(signal.Address);
-                                // 将数组转为字符串存储（便于 InfluxDB 查询）
                                 value = string.Join(",", prJoint);
+                                // PR 不做简单数值报警（是6个值）
                                 break;
-
-                            // ==================== 新增：PR World ====================
+                            // ==================== 新增：PR Joint ====================
                             case "PR_WORLD":
                                 var prWorld = await communication.ReadPR_WorldAsync(signal.Address);
                                 value = string.Join(",", prWorld);
+                                // PR 不做简单数值报警
                                 break;
                             default: continue;
                         }
 
-                        if (value is IConvertible convertible)
+                        // ==================== 只有单个数值类型的信号才做报警判断 ====================
+                        if (value is IConvertible convertible &&
+                            signal.AddressType?.ToUpper() != "PR_JOINT" &&
+                            signal.AddressType?.ToUpper() != "PR_WORLD")
                         {
                             double numericValue = convertible.ToDouble(null);
                             if (numericValue < signal.MinValue || numericValue > signal.MaxValue)
