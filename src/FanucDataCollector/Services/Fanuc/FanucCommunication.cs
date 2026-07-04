@@ -47,7 +47,6 @@ namespace FanucDataCollector.Services.Fanuc
         public async Task<bool> ConnectAsync(string ip)
         {
             if (_isConnected) return true;
-
             _ip = ip;
 
             var tcs = new TaskCompletionSource<bool>();
@@ -58,6 +57,9 @@ namespace FanucDataCollector.Services.Fanuc
                 {
                     _core = new FRRJIf.Core();
 
+                    // 先获取 DataTable（必须在注册前做）
+                    _dataTable = _core.get_DataTable();
+
                     // ==================== 官方真实连接代码 ====================
                     bool connected = _core.Connect(ip);
 
@@ -65,6 +67,20 @@ namespace FanucDataCollector.Services.Fanuc
                     {
                         _isConnected = true;
                         _logger.LogInformation("【真实连接成功】机器人已连接 → IP: {IP}", ip);
+
+                        // ==================== 按照示例代码注册范围 ====================
+                        _dataNumReg = _dataTable.AddNumReg(
+                            FRRJIf.FRIF_DATA_TYPE.NUMREG_REAL,
+                            1, 200);                    // R 1~200
+
+                        _dataPosReg_Joint = _dataTable.AddPosReg(
+                            FRRJIf.FRIF_DATA_TYPE.POSREG, 1, 1, 100);
+
+                        _dataPosReg_World = _dataTable.AddPosReg(
+                            FRRJIf.FRIF_DATA_TYPE.POSREG, 1, 1, 100);
+
+                        _logger.LogInformation("R 和 PR 寄存器范围注册成功（参考示例代码）");
+
                         tcs.SetResult(true);
                     }
                     else
@@ -369,21 +385,34 @@ namespace FanucDataCollector.Services.Fanuc
         {
             return await RunOnStaThreadAsync(() =>
             {
-                if (!_isConnected || _dataTable == null || !_numRegs.ContainsKey(index))
+                if (!_isConnected || _core == null || _dataTable == null)
                 {
                     return 0.0;
                 }
 
                 try
                 {
-                    _dataTable.Refresh();   // 必须先刷新
+                    // 临时重新获取 DataNumReg 对象（诊断用）
+                    var tempDataNumReg = _dataTable.AddNumReg(
+                        FRRJIf.FRIF_DATA_TYPE.NUMREG_REAL,
+                        1, 200);
+
+                    if (tempDataNumReg == null)
+                    {
+                        _logger.LogWarning("临时 DataNumReg 创建失败");
+                        return 0.0;
+                    }
+
+                    _dataTable.Refresh();
 
                     object buff = new float();
-                    bool ret = _numRegs[index].GetValue(index, ref buff);
+                    bool ret = tempDataNumReg.GetValue(index, ref buff);
 
                     if (ret)
                     {
-                        return Convert.ToDouble(buff);
+                        float value = Convert.ToSingle(buff);
+                        _logger.LogInformation("【临时对象读取成功】index={Index}, value={Value}", index, value);
+                        return value;
                     }
                     else
                     {
@@ -392,8 +421,7 @@ namespace FanucDataCollector.Services.Fanuc
                 }
                 catch (Exception ex)
                 {
-                    _isConnected = false;
-                    _logger.LogError(ex, "读取 R[{Index}] 失败", index);
+                    _logger.LogError(ex, "读取 R[{Index}] 异常", index);
                     return 0.0;
                 }
             });
@@ -496,83 +524,40 @@ namespace FanucDataCollector.Services.Fanuc
         {
             if (!_isConnected || _core == null)
             {
-                _logger.LogWarning("机器人尚未连接，无法注册 R/PR 信号");
                 return false;
             }
 
-            if (signals == null || !signals.Any())
-            {
-                _logger.LogInformation("没有需要注册的 R 或 PR 信号");
-                return true;
-            }
-
+            // R 已经在 ConnectAsync 里注册了，这里只注册 PR（按需）
             try
             {
-                _dataTable = _core.get_DataTable();
-
-                // 清空之前注册的缓存
-                _numRegs.Clear();
                 _posRegs.Clear();
-
-                int registeredR = 0;
                 int registeredPR = 0;
 
                 foreach (var signal in signals)
                 {
-                    if (signal == null) continue;
-
                     var type = signal.AddressType?.ToUpperInvariant();
-
-                    try
+                    if (type == "PR_JOINT" || type == "PR_WORLD")
                     {
-                        switch (type)
+                        var posReg = _dataTable.AddPosReg(
+                            FRRJIf.FRIF_DATA_TYPE.POSREG,
+                            signal.Address, 1, 0);
+
+                        if (posReg != null)
                         {
-                            case "R":
-                                // 注册单个 R 寄存器
-                                var numReg = _dataTable.AddNumReg(
-                                    FRRJIf.FRIF_DATA_TYPE.NUMREG_REAL,
-                                    signal.Address,
-                                    signal.Address);   // StartIndex 使用相同值
-
-                                if (numReg != null)
-                                {
-                                    _numRegs[signal.Address] = numReg;
-                                    registeredR++;
-                                }
-                                break;
-
-                            case "PR_JOINT":
-                            case "PR_WORLD":
-                                // 注册单个 PR
-                                var posReg = _dataTable.AddPosReg(
-                                    FRRJIf.FRIF_DATA_TYPE.POSREG,
-                                    signal.Address,
-                                    1,
-                                    0);
-
-                                if (posReg != null)
-                                {
-                                    _posRegs[signal.Address] = posReg;
-                                    registeredPR++;
-                                }
-                                break;
-
-                            default:
-                                break;
+                            _posRegs[signal.Address] = posReg;
+                            registeredPR++;
                         }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "注册信号失败: {Type}[{Address}]", type, signal.Address);
                     }
                 }
 
-                _logger.LogInformation("动态注册完成 → R: {RCount} 个, PR: {PRCount} 个", registeredR, registeredPR);
+                if (registeredPR > 0)
+                    _logger.LogInformation("额外 PR 注册完成: {Count} 个", registeredPR);
+
                 return true;
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "注册 R/PR 信号时发生异常");
+                _logger.LogError(ex, "RegisterSignalsAsync 异常");
                 return false;
             }
         }

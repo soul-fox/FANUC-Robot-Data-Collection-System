@@ -1,12 +1,13 @@
 ﻿using FanucDataCollector.Options;
 using FanucDataCollector.Options.Fanuc;
 using FanucDataCollector.Services;
+using FanucDataCollector.Services.Events;
+using FanucDataCollector.Services.TimeSeries;
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
-using FanucDataCollector.Services.TimeSeries;
 
 namespace FanucDataCollector.Services.Fanuc
 {
@@ -15,14 +16,17 @@ namespace FanucDataCollector.Services.Fanuc
         private readonly ILogger<FanucCollector> _logger;
         private readonly FanucRobotManager _robotManager;
         private readonly ITimeSeriesWriter _timeSeriesWriter;
+        private readonly IEventPublisher _eventPublisher;
 
         public FanucCollector(ILogger<FanucCollector> logger,
             FanucRobotManager robotManager,
-            ITimeSeriesWriter timeSeriesWriter)
+            ITimeSeriesWriter timeSeriesWriter,
+            IEventPublisher eventPublisher)
         {
             _logger = logger;
             _robotManager = robotManager;
             _timeSeriesWriter = timeSeriesWriter;
+            _eventPublisher = eventPublisher;
         }
 
         public async Task StartAsync(DeviceConfigDto config, CancellationToken stoppingToken)
@@ -201,6 +205,20 @@ namespace FanucDataCollector.Services.Fanuc
                             Fields = new Dictionary<string, object> { ["value"] = value ?? 0 },
                             Timestamp = DateTime.UtcNow
                         };
+
+                        // ==================== 发布信号变化事件 ====================
+                        var signalEvent = new SignalChangedEvent
+                        {
+                            DeviceName = fanucConfig.DeviceName,
+                            SignalName = signal.SignalName,
+                            AddressType = signal.AddressType,
+                            Address = signal.Address,
+                            Value = value,
+                            Timestamp = DateTime.UtcNow
+                        };
+
+                        await _eventPublisher.PublishAsync(signalEvent, stoppingToken);
+                        //=============================================================
 
                         pointsToWrite.Add(point);
                     }

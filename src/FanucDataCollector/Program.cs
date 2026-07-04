@@ -1,6 +1,7 @@
 using FanucDataCollector.Data;
 using FanucDataCollector.Options;
 using FanucDataCollector.Services;
+using FanucDataCollector.Services.Events;
 using FanucDataCollector.Services.Fanuc;
 using FanucDataCollector.Services.TimeSeries;
 using Microsoft.EntityFrameworkCore;
@@ -31,9 +32,12 @@ namespace FanucDataCollector
 
                 // ==================== 注册服务 ====================
 
+                // ==================== 事件总线注册 ====================
+                builder.Services.AddSingleton<IEventPublisher, InMemoryEventPublisher>();
+                builder.Services.AddSingleton<EventTriggerEngine>();
+
                 // ==================== InfluxDB 配置 ====================
-                builder.Services.Configure<InfluxDBOptions>(
-                    builder.Configuration.GetSection("InfluxDB"));
+                builder.Services.Configure<InfluxDBOptions>(builder.Configuration.GetSection("InfluxDB"));
 
                 // 注册时序数据写入服务（单例，InfluxDB Client 建议长期持有）
                 builder.Services.AddSingleton<ITimeSeriesWriter, InfluxDbWriter>();
@@ -59,6 +63,11 @@ namespace FanucDataCollector
                 builder.Services.AddHostedService<Worker>();
 
                 var host = builder.Build();
+
+                // ==================== 启动事件触发引擎 ====================
+                var triggerEngine = host.Services.GetRequiredService<EventTriggerEngine>();
+                var lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
+                _ = triggerEngine.StartAsync(lifetime.ApplicationStopping);
                 host.Run();
             }
             catch (Exception ex)
