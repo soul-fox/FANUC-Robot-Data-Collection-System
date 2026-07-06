@@ -16,10 +16,13 @@ namespace FanucDataCollector.Data
         public string SessionId { get; set; } = string.Empty;
 
         [Column("device_type")]
-        public string? DeviceType { get; set; }              // 新增
+        public string? DeviceType { get; set; }
 
         [Column("signal_config_id")]
         public long? SignalConfigId { get; set; }
+
+        [Column("snapshot_type")]
+        public string SnapshotType { get; set; } = "Instant";   // Instant / RecordingWindow
 
         [Column("event_type")]
         public string EventType { get; set; } = string.Empty;
@@ -27,8 +30,14 @@ namespace FanucDataCollector.Data
         [Column("trigger_signal_name")]
         public string? TriggerSignalName { get; set; }
 
-        [Column("timestamp")]
-        public DateTime Timestamp { get; set; }
+        [Column("start_timestamp")]
+        public DateTime StartTimestamp { get; set; }
+
+        [Column("end_timestamp")]
+        public DateTime? EndTimestamp { get; set; }
+
+        [Column("duration_seconds")]
+        public int? DurationSeconds { get; set; }
 
         [Column("snapshot_data")]
         public string? SnapshotData { get; set; }   // JSON 字符串

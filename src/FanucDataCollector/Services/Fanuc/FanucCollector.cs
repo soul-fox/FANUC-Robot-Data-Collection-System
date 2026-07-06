@@ -17,16 +17,19 @@ namespace FanucDataCollector.Services.Fanuc
         private readonly FanucRobotManager _robotManager;
         private readonly ITimeSeriesWriter _timeSeriesWriter;
         private readonly IEventPublisher _eventPublisher;
+        private readonly EventTriggerEngine _eventTriggerEngine;
 
         public FanucCollector(ILogger<FanucCollector> logger,
             FanucRobotManager robotManager,
             ITimeSeriesWriter timeSeriesWriter,
-            IEventPublisher eventPublisher)
+            IEventPublisher eventPublisher,
+            EventTriggerEngine eventTriggerEngine)
         {
             _logger = logger;
             _robotManager = robotManager;
             _timeSeriesWriter = timeSeriesWriter;
             _eventPublisher = eventPublisher;
+            _eventTriggerEngine = eventTriggerEngine;
         }
 
         public async Task StartAsync(DeviceConfigDto config, CancellationToken stoppingToken)
@@ -194,6 +197,36 @@ namespace FanucDataCollector.Services.Fanuc
                             }
                         }
 
+
+                        /// ==================== 构建 InfluxDB 写入值 ====================
+                        string fieldName;
+                        object fieldValue;
+
+                        if (signal.AddressType?.ToUpper() is "PR_JOINT" or "PR_WORLD")
+                        {
+                            // PR 使用独立字段，避免类型冲突
+                            fieldName = "value_str";
+                            fieldValue = value?.ToString() ?? "";
+                        }
+                        else if (value is bool b)
+                        {
+                            fieldName = "value";
+                            fieldValue = b ? 1.0 : 0.0;
+                        }
+                        else
+                        {
+                            fieldName = "value";
+                            try
+                            {
+                                fieldValue = Convert.ToDouble(value ?? 0);
+                            }
+                            catch
+                            {
+                                fieldValue = 0.0;
+                            }
+                        }
+
+                        // ==================== 构建 TimeSeriesPoint ====================
                         var point = new TimeSeriesPoint
                         {
                             Measurement = "robot_signal",
@@ -205,9 +238,17 @@ namespace FanucDataCollector.Services.Fanuc
                                 ["address"] = signal.Address.ToString(),
                                 ["is_alarm"] = isAlarm.ToString().ToLower()
                             },
-                            Fields = new Dictionary<string, object> { ["value"] = value ?? 0 },
+                            Fields = new Dictionary<string, object> { [fieldName] = fieldValue },
                             Timestamp = DateTime.UtcNow
                         };
+
+                        // ==================== 关键：附加 session_id ====================
+                        var activeSession = _eventTriggerEngine.GetActiveSession(fanucConfig.DeviceName);
+                        if (activeSession != null)
+                        {
+                            point.Tags["session_id"] = activeSession.SessionId;
+                        }
+
 
                         // ==================== 发布信号变化事件 ====================
                         var signalEvent = new SignalChangedEvent
@@ -219,7 +260,6 @@ namespace FanucDataCollector.Services.Fanuc
                             Value = value,
                             Timestamp = DateTime.UtcNow
                         };
-
                         await _eventPublisher.PublishAsync(signalEvent, stoppingToken);
                         //=============================================================
 

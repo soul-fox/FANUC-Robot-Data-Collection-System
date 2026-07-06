@@ -17,7 +17,20 @@ namespace FanucDataCollector.Services.Events
         public string SignalName { get; set; } = string.Empty;
         public string AddressType { get; set; } = string.Empty;
         public int Address { get; set; }
+        /// <summary>
+        /// 规则用途：MainSession（启动主会话） / RecordingWindow（过程记录窗口） / InstantEvent（瞬时事件）
+        /// </summary>
+        public string RulePurpose { get; set; } = "MainSession";
         public string TriggerCondition { get; set; } = "RisingEdge";
+        /// <summary>
+        /// 触发操作符：RisingEdge、FallingEdge、GreaterThan、LessThan、Equals 等
+        /// </summary>
+        public string? TriggerOperator { get; set; }
+
+        /// <summary>
+        /// 触发阈值（配合 TriggerOperator 使用）
+        /// </summary>
+        public string? TriggerThreshold { get; set; }
         public string? TriggerValue { get; set; }
         public int SessionTimeoutSeconds { get; set; } = 300;
     }

@@ -44,5 +44,14 @@ namespace FanucDataCollector.Data
 
         [Column("updated_at")]
         public DateTime UpdatedAt { get; set; }
+
+        [Column("rule_purpose")]
+        public string RulePurpose { get; set; } = "MainSession";   // MainSession / RecordingWindow / InstantEvent
+
+        [Column("trigger_operator")]
+        public string? TriggerOperator { get; set; }   // GreaterThan, LessThan, Equals, Between, RisingEdge, FallingEdge 等
+
+        [Column("trigger_threshold")]
+        public string? TriggerThreshold { get; set; }  // 触发阈值（配合 TriggerOperator 使用）
     }
 }

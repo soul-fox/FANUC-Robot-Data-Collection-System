@@ -151,23 +151,47 @@ CREATE TABLE `event_snapshots` (
   
   `session_id` VARCHAR(64) NOT NULL COMMENT '关联 production_cycle_sessions.session_id',
   
-  -- 通用设计，支持多设备
+  -- 支持多设备扩展
   `device_type` VARCHAR(50) NULL COMMENT '设备类型：FANUC / SIEMENS_S7 / MODBUS_TCP 等',
-  `signal_config_id` BIGINT NULL COMMENT '对应设备信号配置表的ID（如 signal_fanucconfigs.id）',
+  `signal_config_id` BIGINT NULL COMMENT '对应设备信号配置表的ID',
   
-  `event_type` VARCHAR(50) NOT NULL COMMENT '事件类型：WeldingStart / WeldingEnd / Alarm / ScanComplete / SafetyLimitExceeded 等',
+  `snapshot_type` VARCHAR(30) NOT NULL DEFAULT 'Instant' 
+      COMMENT 'Instant（瞬时事件） / RecordingWindow（过程记录窗口）',
+  
+  `event_type` VARCHAR(50) NOT NULL COMMENT '事件类型：WeldingStart、WeldingEnd、Alarm、SafetyLimitExceeded、ProcessRecording 等',
   
   `trigger_signal_name` VARCHAR(100) NULL COMMENT '触发该事件的信号名称',
-  `timestamp` DATETIME NOT NULL COMMENT '事件发生时间',
   
-  `snapshot_data` JSON NULL COMMENT '事件发生时的关键数据（电流、电压、报警代码、工件信息等）',
+  `start_timestamp` DATETIME NOT NULL COMMENT '事件/窗口开始时间',
+  `end_timestamp` DATETIME NULL COMMENT 'RecordingWindow 结束时间',
+  `duration_seconds` INT NULL COMMENT 'RecordingWindow 持续时长（秒）',
+  
+  `snapshot_data` JSON NULL COMMENT '记录的关键数据（电流、电压、报警代码等，RecordingWindow 结束后汇总写入）',
   
   `description` VARCHAR(500) NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   
   PRIMARY KEY (`id`),
   KEY `idx_session_id` (`session_id`),
-  KEY `idx_device_type` (`device_type`),
-  KEY `idx_event_type` (`event_type`),
-  KEY `idx_timestamp` (`timestamp`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='生产循环中的事件快照表';
+  KEY `idx_snapshot_type` (`snapshot_type`),
+  KEY `idx_event_type` (`event_type`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='生产循环中的事件快照表（支持瞬时事件和过程记录窗口）';
+
+
+-- ----------------------------
+-- 更新trigge_rules表，增加字段
+-- ----------------------------
+ALTER TABLE `trigger_rules` 
+ADD COLUMN `rule_purpose` VARCHAR(30) NOT NULL DEFAULT 'MainSession' 
+COMMENT 'MainSession（启动主会话） / EventSnapshot（记录事件快照）' AFTER `enable_trigger`;
+
+
+
+-- ----------------------------
+-- 更新trigge_rules表，增加字段
+-- ----------------------------
+ALTER TABLE `trigger_rules` 
+ADD COLUMN `trigger_operator` VARCHAR(20) NULL 
+COMMENT 'GreaterThan, LessThan, Equals, Between, RisingEdge, FallingEdge 等' AFTER `rule_purpose`,
+ADD COLUMN `trigger_threshold` VARCHAR(100) NULL 
+COMMENT '触发阈值（配合 trigger_operator 使用）' AFTER `trigger_operator`;

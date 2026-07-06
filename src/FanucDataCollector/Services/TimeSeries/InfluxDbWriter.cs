@@ -14,7 +14,7 @@ namespace FanucDataCollector.Services.TimeSeries
     {
         private readonly InfluxDBClient _client;
         private readonly string _bucket;
-        private readonly WriteApi _writeApi;
+        private readonly WriteApiAsync _writeApiAsync;
 
         public InfluxDbWriter(IOptions<InfluxDBOptions> options)
         {
@@ -38,7 +38,7 @@ namespace FanucDataCollector.Services.TimeSeries
                 MaxRetries = config.WriteOptions.MaxRetries
             };
 
-            _writeApi = _client.GetWriteApi(writeOptions);
+            _writeApiAsync = _client.GetWriteApiAsync();
         }
 
         public async Task WritePointAsync(TimeSeriesPoint point, CancellationToken cancellationToken = default)
@@ -53,8 +53,8 @@ namespace FanucDataCollector.Services.TimeSeries
             foreach (var field in point.Fields)
                 dataPoint = dataPoint.Field(field.Key, field.Value);
 
-            _writeApi.WritePoint(dataPoint, _bucket);   // org 已通过 clientOptions 设置
-            await Task.CompletedTask;
+            await _writeApiAsync.WritePointAsync(dataPoint, _bucket);
+            //await Task.CompletedTask;
         }
 
         public async Task WritePointsAsync(IEnumerable<TimeSeriesPoint> points, CancellationToken cancellationToken = default)
@@ -75,13 +75,12 @@ namespace FanucDataCollector.Services.TimeSeries
                 dataPoints.Add(dp);
             }
 
-            _writeApi.WritePoints(dataPoints, _bucket);
+            await _writeApiAsync.WritePointsAsync(dataPoints, _bucket);
             await Task.CompletedTask;
         }
 
         public void Dispose()
         {
-            _writeApi?.Dispose();
             _client?.Dispose();
         }
     }

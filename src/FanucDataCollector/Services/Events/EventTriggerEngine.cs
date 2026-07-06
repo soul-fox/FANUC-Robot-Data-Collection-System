@@ -27,6 +27,9 @@ namespace FanucDataCollector.Services.Events
         // 记录每个触发信号的上一次值（用于判断上升沿）
         private readonly ConcurrentDictionary<string, bool> _lastTriggerValues = new();
 
+        // 正在进行的 Recording Window（Key = deviceName + "_" + triggerSignalName）
+        private readonly ConcurrentDictionary<string, RecordingWindow> _activeRecordingWindows = new();
+
         public EventTriggerEngine(
             IEventPublisher publisher,
             ILogger<EventTriggerEngine> logger,
@@ -54,6 +57,9 @@ namespace FanucDataCollector.Services.Events
 
             //启动时从数据库加载触发规则
             await LoadTriggerRulesFromDatabaseAsync();
+
+            //服务启动时恢复之前未结束的会话
+            await RecoverRunningSessionsAsync();
 
             //启动事件监听任务
             _ = Task.Run(async () =>
@@ -136,6 +142,58 @@ namespace FanucDataCollector.Services.Events
             _logger.LogInformation("触发规则加载完成，共 {Count} 条", _triggerRules.Count);
         }
 
+
+        /// <summary>
+        /// 服务启动时恢复之前未结束的会话
+        /// </summary>
+        private async Task RecoverRunningSessionsAsync()
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
+
+            var runningSessions = await dbContext.ProductionCycleSessions
+                .Where(s => s.Status == "Running")
+                .ToListAsync();
+
+            foreach (var entity in runningSessions)
+            {
+                // 检查是否已超时
+                var elapsedSeconds = (DateTime.UtcNow - entity.StartTime).TotalSeconds;
+
+                if (elapsedSeconds > entity.TimeoutSeconds)
+                {
+                    // 已超时，更新为超时状态
+                    entity.Status = "Timeout";
+                    entity.EndTime = DateTime.UtcNow;
+                    dbContext.Update(entity);
+                    continue;
+                }
+
+                // 恢复到内存
+                var session = new ProcessSession
+                {
+                    SessionId = entity.SessionId,
+                    DeviceName = entity.DeviceName,
+                    TriggerSignalName = entity.StartTriggerSignal ?? "",
+                    StartTime = entity.StartTime
+                };
+
+                _activeSessions[entity.SessionId] = session;
+
+                // 更新恢复次数
+                entity.RecoveryCount += 1;
+                entity.LastRecoveredTime = DateTime.UtcNow;
+                dbContext.Update(entity);
+
+                _logger.LogInformation(
+                    "【会话恢复】SessionId={SessionId}, Device={Device}, 恢复次数={Count}",
+                    entity.SessionId, entity.DeviceName, entity.RecoveryCount);
+            }
+
+            await dbContext.SaveChangesAsync();
+            _logger.LogInformation("会话恢复完成，当前活跃会话数: {Count}", _activeSessions.Count);
+        }
+
         /// <summary>
         /// 过程信号变化事件处理逻辑
         /// </summary>
@@ -147,10 +205,6 @@ namespace FanucDataCollector.Services.Events
 
             if (!_triggerRules.TryGetValue(key, out var rule))
                 return; // 该信号不是触发信号
-
-            // 目前只支持 RisingEdge（上升沿）
-            if (rule.TriggerCondition != "RisingEdge")
-                return;
 
             // 简化处理：只要当前值为 true，就认为触发（后续可优化为严格判断上升沿）
             bool currentValue = false;
@@ -169,41 +223,114 @@ namespace FanucDataCollector.Services.Events
             //更新当前值到缓存
             _lastTriggerValues[key] = currentValue;
 
-            // ==================== 上升沿触发 ====================
-            //只有从false到true才触发（上升沿）
-            if (!lastValue && currentValue)
+
+            // ==================== 主会话触发（保持原有逻辑） ====================
+            if(rule.RulePurpose == "MainSession" && rule.TriggerCondition == "RisingEdge")
             {
-                // 启动新会话
-                string sessionId = Guid.NewGuid().ToString("N");
-
-                var session = new ProcessSession
+                // ==================== 上升沿触发 ====================
+                //只有从false到true才触发（上升沿）
+                if (!lastValue && currentValue)
                 {
-                    SessionId = sessionId,
-                    DeviceName = signalEvent.DeviceName,
-                    TriggerSignalName = signalEvent.SignalName,
-                    StartTime = DateTime.UtcNow
-                };
+                    //检查该设备是否已有活跃会话
+                    var existingSession = _activeSessions.Values
+                        .FirstOrDefault(s => s.DeviceName == signalEvent.DeviceName);
 
-                _activeSessions[sessionId] = session;
+                    if (existingSession == null)
+                    {
+                        // 启动新会话
+                        await CreateNewSessionAsync(signalEvent, rule);
+                    }
+                }
 
-                _logger.LogInformation(
-                    "【会话启动】SessionId={SessionId}, Device={Device}, TriggerSignal={Signal}, Time={Time}",
-                    sessionId, signalEvent.DeviceName, signalEvent.SignalName, DateTime.Now);
-            }
-
-            // ==================== 信号变回 false 时结束会话 ====================
-            if (lastValue && !currentValue)
-            {
-                // 找到该触发信号对应的活跃会话并结束
-                var sessionToEnd = _activeSessions.Values
-                    .FirstOrDefault(s => s.DeviceName == signalEvent.DeviceName &&
-                                         s.TriggerSignalName == signalEvent.SignalName);
-
-                if (sessionToEnd != null)
+                // ==================== 信号变回 false 时结束会话 ====================
+                if (lastValue && !currentValue)
                 {
-                    EndSession(sessionToEnd.SessionId, "SignalReturnedFalse");
+                    // 找到该触发信号对应的活跃会话并结束
+                    var sessionToEnd = _activeSessions.Values
+                        .FirstOrDefault(s => s.DeviceName == signalEvent.DeviceName &&
+                                             s.TriggerSignalName == signalEvent.SignalName);
+
+                    if (sessionToEnd != null)
+                    {
+                        EndSession(sessionToEnd.SessionId, "SignalReturnedFalse");
+                    }
                 }
             }
+
+            // ==================== Recording Window 触发（保持原有逻辑） ====================
+            if (rule.RulePurpose == "RecordingWindow")
+            {
+                var windowKey = $"{signalEvent.DeviceName}_{signalEvent.SignalName}";
+
+                // 开始 Recording Window（上升沿）
+                if (!lastValue && currentValue)
+                {
+                    // 检查是否已有正在进行的 Recording Window
+                    if (_activeRecordingWindows.ContainsKey(windowKey))
+                    {
+                        _logger.LogWarning("设备 {Device} 的 Recording Window 已存在，跳过创建", signalEvent.DeviceName);
+                        return;
+                    }
+
+                    await StartRecordingWindowAsync(signalEvent, rule);
+                }
+
+                // 结束 Recording Window（下降沿）
+                if (lastValue && !currentValue)
+                {
+                    if (_activeRecordingWindows.TryGetValue(windowKey, out var window))
+                    {
+                        await EndRecordingWindowAsync(window);
+                    }
+                }
+            }
+        }
+
+
+        /// <summary>
+        /// 创建新会话（同时写入数据库）
+        /// </summary>
+        private async Task CreateNewSessionAsync(SignalChangedEvent signalEvent, TriggerRule rule)
+        {
+            string sessionId = Guid.NewGuid().ToString("N");
+
+            var session = new ProcessSession
+            {
+                SessionId = sessionId,
+                DeviceName = signalEvent.DeviceName,
+                TriggerSignalName = signalEvent.SignalName,
+                StartTime = DateTime.UtcNow
+            };
+
+            _activeSessions[sessionId] = session;
+
+            // 写入数据库
+            using var scope = _scopeFactory.CreateScope();
+            var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
+
+            // 查询 device_config_id
+            var deviceConfig = await dbContext.DeviceConfigs
+                .FirstOrDefaultAsync(d => d.DeviceName == signalEvent.DeviceName);
+
+            var entity = new ProductionCycleSessionEntity
+            {
+                SessionId = sessionId,
+                DeviceConfigId = deviceConfig?.Id ?? 0,
+                DeviceName = signalEvent.DeviceName,
+                StartTriggerType = "Signal",
+                StartTriggerSignal = signalEvent.SignalName,
+                StartTime = DateTime.UtcNow,
+                Status = "Running",
+                TimeoutSeconds = rule.SessionTimeoutSeconds,
+                Description = $"由信号 {signalEvent.SignalName} 触发"
+            };
+
+            await dbContext.ProductionCycleSessions.AddAsync(entity);
+            await dbContext.SaveChangesAsync();
+
+            _logger.LogInformation(
+                "【会话启动】SessionId={SessionId}, Device={Device}, TriggerSignal={Signal}, Time={Time}",
+                sessionId, signalEvent.DeviceName, signalEvent.SignalName, DateTime.Now);
         }
 
         /// <summary>
@@ -211,6 +338,18 @@ namespace FanucDataCollector.Services.Events
         /// </summary>
         public class ProcessSession
         {
+            public string SessionId { get; set; } = string.Empty;
+            public string DeviceName { get; set; } = string.Empty;
+            public string TriggerSignalName { get; set; } = string.Empty;
+            public DateTime StartTime { get; set; }
+        }
+
+        /// <summary>
+        /// 正在进行的 Recording Window（内存中）
+        /// </summary>
+        public class RecordingWindow
+        {
+            public long SnapshotId { get; set; }           // 对应 event_snapshots.id
             public string SessionId { get; set; } = string.Empty;
             public string DeviceName { get; set; } = string.Empty;
             public string TriggerSignalName { get; set; } = string.Empty;
@@ -253,18 +392,123 @@ namespace FanucDataCollector.Services.Events
         }
 
         /// <summary>
+        /// 开始 Recording Window
+        /// </summary>
+        private async Task StartRecordingWindowAsync(SignalChangedEvent signalEvent, TriggerRule rule)
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
+
+            // 查询当前是否有活跃主会话
+            var activeSession = _activeSessions.Values
+                .FirstOrDefault(s => s.DeviceName == signalEvent.DeviceName);
+
+            if (activeSession == null)
+            {
+                _logger.LogWarning("设备 {Device} 当前没有活跃主会话，无法创建 Recording Window", signalEvent.DeviceName);
+                return;
+            }
+
+            // 在 event_snapshots 表中创建一条 Recording Window 记录
+            var entity = new EventSnapshotEntity
+            {
+                SessionId = activeSession.SessionId,
+                DeviceType = "FANUC",
+                SignalConfigId = rule.SignalConfigId,
+                SnapshotType = "RecordingWindow",
+                EventType = "ProcessRecording",
+                TriggerSignalName = signalEvent.SignalName,
+                StartTimestamp = DateTime.UtcNow,
+                Description = $"Recording Window triggered by {signalEvent.SignalName}"
+            };
+
+            await dbContext.EventSnapshots.AddAsync(entity);
+            await dbContext.SaveChangesAsync();
+
+            // 创建内存中的 Recording Window
+            var window = new RecordingWindow
+            {
+                SnapshotId = entity.Id,
+                SessionId = activeSession.SessionId,
+                DeviceName = signalEvent.DeviceName,
+                TriggerSignalName = signalEvent.SignalName,
+                StartTime = DateTime.UtcNow
+            };
+
+            var windowKey = $"{signalEvent.DeviceName}_{signalEvent.SignalName}";
+            _activeRecordingWindows[windowKey] = window;
+
+            _logger.LogInformation(
+                "【Recording Window 开始】SnapshotId={SnapshotId}, Device={Device}, TriggerSignal={Signal}",
+                entity.Id, signalEvent.DeviceName, signalEvent.SignalName);
+        }
+
+        /// <summary>
+        /// 结束 Recording Window
+        /// </summary>
+        private async Task EndRecordingWindowAsync(RecordingWindow window)
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
+
+            var entity = await dbContext.EventSnapshots
+                .FirstOrDefaultAsync(e => e.Id == window.SnapshotId);
+
+            if (entity != null)
+            {
+                entity.EndTimestamp = DateTime.UtcNow;
+                entity.DurationSeconds = (int)(entity.EndTimestamp.Value - entity.StartTimestamp).TotalSeconds;
+                dbContext.Update(entity);
+                await dbContext.SaveChangesAsync();
+            }
+
+            var windowKey = $"{window.DeviceName}_{window.TriggerSignalName}";
+            _activeRecordingWindows.TryRemove(windowKey, out _);
+
+            _logger.LogInformation(
+                "【Recording Window 结束】SnapshotId={SnapshotId}, Device={Device}, Duration={Duration}s",
+                window.SnapshotId, window.DeviceName, entity?.DurationSeconds);
+        }
+
+        /// <summary>
         /// 结束会话
         /// </summary>
-        private void EndSession(string sessionId, string reason)
+        private async Task EndSession(string sessionId, string reason)
         {
             if (_activeSessions.TryRemove(sessionId, out var session))
             {
                 var duration = (DateTime.UtcNow - session.StartTime).TotalSeconds;
 
+                using var scope = _scopeFactory.CreateScope();
+                var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
+
+                var entity = await dbContext.ProductionCycleSessions
+                    .FirstOrDefaultAsync(s => s.SessionId == sessionId);
+
+                if (entity != null)
+                {
+                    entity.EndTime = DateTime.UtcNow;
+                    entity.Status = reason == "Timeout" ? "Timeout" : "Finished";
+                    dbContext.Update(entity);
+                    await dbContext.SaveChangesAsync();
+                }
+
                 _logger.LogInformation(
                     "【会话结束】SessionId={SessionId}, Device={Device}, TriggerSignal={Signal}, Duration={Duration:F1}s, Reason={Reason}",
                     sessionId, session.DeviceName, session.TriggerSignalName, duration, reason);
             }
+        }
+
+        /// <summary>
+        /// 获取指定设备当前活跃的会话（如果有多个，返回第一个）
+        /// </summary>
+        public ProcessSession? GetActiveSession(string deviceName)
+        {
+            if (string.IsNullOrEmpty(deviceName))
+                return null;
+
+            return _activeSessions.Values
+                .FirstOrDefault(s => s.DeviceName.Equals(deviceName, StringComparison.OrdinalIgnoreCase));
         }
 
         public void Stop()

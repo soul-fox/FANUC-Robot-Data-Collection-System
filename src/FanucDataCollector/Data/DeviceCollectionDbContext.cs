@@ -31,6 +31,9 @@ namespace FanucDataCollector.Data
         // 新增：生产循环会话
         public DbSet<ProductionCycleSessionEntity> ProductionCycleSessions { get; set; }
 
+        // 事件快照表
+        public DbSet<EventSnapshotEntity> EventSnapshots { get; set; }
+
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             base.OnModelCreating(modelBuilder);
