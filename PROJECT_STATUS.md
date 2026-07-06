@@ -320,3 +320,35 @@ src/FanucDataCollector/
 - 多设备扩展（Siemens、Modbus 等）
 - 正版 FRRJIF 授权处理与正式部署
 - Kiosk 模式自启动与系统健康监控
+
+## 15. 事件触发与过程数据记录机制 - 数据库表设计（2026-07-05 新增）
+
+### 设计原则
+- `signal_fanucconfigs` 作为**信号主表**，只存储信号的定义信息（名称、地址类型、地址、数据类型等）。
+- `trigger_rules` 表只存储**触发行为配置**（是否启用触发、触发条件、触发后要记录哪些信号、会话超时时间等），通过外键 `signal_fanucconfig_id` 关联主表，避免重复存储信号信息。
+
+### `trigger_rules` 表结构
+
+```sql
+CREATE TABLE `trigger_rules` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `signal_fanucconfig_id` BIGINT NOT NULL COMMENT '关联 signal_fanucconfigs 主表',
+  `enable_trigger` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否启用该触发规则',
+  `trigger_condition` VARCHAR(50) NOT NULL DEFAULT 'RisingEdge' COMMENT '触发条件：RisingEdge（上升沿）、FallingEdge（下降沿）、ValueChanged、Equals',
+  `trigger_value` VARCHAR(50) NULL COMMENT '触发值（当 trigger_condition 为 Equals 时使用）',
+  `record_signals` JSON NULL COMMENT '会话期间需要额外记录的信号ID列表（JSON数组，存放 signal_fanucconfigs.id）',
+  `session_timeout_seconds` INT NOT NULL DEFAULT 300 COMMENT '会话超时时间（秒）',
+  `description` VARCHAR(200) NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_signal_fanucconfig_id` (`signal_fanucconfig_id`),
+  CONSTRAINT `fk_trigger_rules_signal_fanucconfig` FOREIGN KEY (`signal_fanucconfig_id`) REFERENCES `signal_fanucconfigs` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='事件触发规则配置表';
+```
+
+### 设计说明
+- 通过外键关联，避免了在 `trigger_rules` 表中重复存储 `signal_name`、`address_type`、`address` 等信息。
+- `signal_fanucconfigs` 保持作为所有信号的统一主表（无论是用于报警还是用于触发）。
+- `record_signals` 字段使用 JSON 存储需要记录的信号ID列表，灵活性高。
+- 该设计为后续支持多设备（Siemens、Modbus 等）的触发规则预留了良好扩展性。
