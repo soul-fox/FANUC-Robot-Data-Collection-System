@@ -64,3 +64,110 @@ CREATE TABLE `signal_fanucconfigs`  (
 -- ----------------------------
 
 SET FOREIGN_KEY_CHECKS = 1;
+
+
+
+
+-- ----------------------------
+-- 创建事件触发规则配置表
+-- ----------------------------
+CREATE TABLE `trigger_rules` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  
+  -- 通用设计：支持多种设备
+  `device_type` VARCHAR(50) NOT NULL COMMENT '设备类型：FANUC / SIEMENS_S7 / MODBUS_TCP 等',
+  `signal_config_id` BIGINT NOT NULL COMMENT '关联对应设备的信号配置表ID（如 signal_fanucconfigs.id）',
+  
+  `enable_trigger` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否启用该触发规则',
+  
+  `trigger_condition` VARCHAR(50) NOT NULL DEFAULT 'RisingEdge' 
+      COMMENT '触发条件：RisingEdge、FallingEdge、ValueChanged、Equals',
+  `trigger_value` VARCHAR(50) NULL COMMENT '触发值（当 trigger_condition 为 Equals 时使用）',
+  
+  `record_signals` JSON NULL COMMENT '会话期间需要额外记录的信号ID列表（JSON数组）',
+  `session_timeout_seconds` INT NOT NULL DEFAULT 300 COMMENT '会话超时时间（秒）',
+  
+  `description` VARCHAR(200) NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  
+  PRIMARY KEY (`id`),
+  KEY `idx_device_signal` (`device_type`, `signal_config_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='事件触发规则配置表（支持多设备）';
+
+
+
+-- ----------------------------
+-- 创建生产循环会话主表
+-- ----------------------------
+CREATE TABLE `production_cycle_sessions` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  
+  `session_id` VARCHAR(64) NOT NULL UNIQUE COMMENT '全局唯一会话ID（GUID）',
+  
+  -- 关联设备主表
+  `device_config_id` BIGINT NOT NULL COMMENT '关联 device_configs.id',
+  `device_name` VARCHAR(100) NOT NULL COMMENT '设备名称（冗余存储，方便查询）',
+  
+  `line_name` VARCHAR(100) NULL COMMENT '产线名称',
+  
+  `start_trigger_type` VARCHAR(30) NOT NULL COMMENT 'Signal / BusinessEvent',
+  `start_trigger_signal` VARCHAR(100) NULL COMMENT '触发会话开始的信号名称',
+  `start_trigger_event` VARCHAR(100) NULL COMMENT '触发会话开始的业务事件（如工单下发、上料完成）',
+  
+  `start_time` DATETIME NOT NULL,
+  `end_time` DATETIME NULL,
+  `status` VARCHAR(20) NOT NULL DEFAULT 'Running' 
+      COMMENT 'Running / Finished / Timeout / Aborted / Recovered',
+  
+  `timeout_seconds` INT NOT NULL DEFAULT 86400 COMMENT '会话超时时间（秒）',
+  
+  `recovery_count` INT NOT NULL DEFAULT 0 COMMENT '服务重启恢复次数',
+  `last_recovered_time` DATETIME NULL COMMENT '最后一次恢复时间',
+  
+  `description` VARCHAR(500) NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_session_id` (`session_id`),
+  KEY `idx_device_config_id` (`device_config_id`),
+  KEY `idx_device_name` (`device_name`),
+  KEY `idx_status` (`status`),
+  
+  CONSTRAINT `fk_production_cycle_sessions_device_config` 
+      FOREIGN KEY (`device_config_id`) 
+      REFERENCES `device_configs` (`id`) 
+      ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='生产循环会话主表';
+
+
+
+-- ----------------------------
+-- 创建生产循环事件快照表
+-- ----------------------------
+CREATE TABLE `event_snapshots` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  
+  `session_id` VARCHAR(64) NOT NULL COMMENT '关联 production_cycle_sessions.session_id',
+  
+  -- 通用设计，支持多设备
+  `device_type` VARCHAR(50) NULL COMMENT '设备类型：FANUC / SIEMENS_S7 / MODBUS_TCP 等',
+  `signal_config_id` BIGINT NULL COMMENT '对应设备信号配置表的ID（如 signal_fanucconfigs.id）',
+  
+  `event_type` VARCHAR(50) NOT NULL COMMENT '事件类型：WeldingStart / WeldingEnd / Alarm / ScanComplete / SafetyLimitExceeded 等',
+  
+  `trigger_signal_name` VARCHAR(100) NULL COMMENT '触发该事件的信号名称',
+  `timestamp` DATETIME NOT NULL COMMENT '事件发生时间',
+  
+  `snapshot_data` JSON NULL COMMENT '事件发生时的关键数据（电流、电压、报警代码、工件信息等）',
+  
+  `description` VARCHAR(500) NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  
+  PRIMARY KEY (`id`),
+  KEY `idx_session_id` (`session_id`),
+  KEY `idx_device_type` (`device_type`),
+  KEY `idx_event_type` (`event_type`),
+  KEY `idx_timestamp` (`timestamp`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='生产循环中的事件快照表';

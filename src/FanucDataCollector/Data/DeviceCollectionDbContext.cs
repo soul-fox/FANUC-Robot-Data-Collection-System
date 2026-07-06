@@ -25,6 +25,12 @@ namespace FanucDataCollector.Data
         // 后面加西门子时可以继续添加：
         // public DbSet<SiemensSignalConfig> SignalSiemensConfigs { get; set; }
 
+        //新增触发规则表（通用）
+        public DbSet<TriggerRuleEntity> TriggerRules { get; set; }
+
+        // 新增：生产循环会话
+        public DbSet<ProductionCycleSessionEntity> ProductionCycleSessions { get; set; }
+
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             base.OnModelCreating(modelBuilder);
@@ -36,42 +42,5 @@ namespace FanucDataCollector.Data
             // modelBuilder.ApplyConfiguration(new DeviceConfigDtoConfiguration());
             // modelBuilder.ApplyConfiguration(new FanucSignalConfigConfiguration());
         }
-
-        //protected override void OnModelCreating(ModelBuilder modelBuilder)
-        //{
-        //    base.OnModelCreating(modelBuilder);
-
-        //    // ==================== DeviceConfigDto 映射 ====================
-        //    modelBuilder.Entity<DeviceConfigDto>(entity =>
-        //    {
-        //        entity.ToTable("device_configs");
-
-        //        // 明确指定属性和数据库列的对应关系
-        //        entity.Property(e => e.Id).HasColumnName("id");
-        //        entity.Property(e => e.DeviceType).HasColumnName("device_type");
-        //        entity.Property(e => e.DeviceName).HasColumnName("device_name");   // 关键！
-        //        entity.Property(e => e.Enable).HasColumnName("enable");
-        //        entity.Property(e => e.PollingIntervalMs).HasColumnName("polling_interval_ms");
-        //        entity.Property(e => e.Ip).HasColumnName("ip");
-        //        entity.Property(e => e.Port).HasColumnName("port");
-        //    });
-
-        //    // ==================== FanucSignalConfig 映射 ====================
-        //    modelBuilder.Entity<FanucSignalConfig>(entity =>
-        //    {
-        //        entity.ToTable("signal_fanucconfigs");
-
-        //        entity.Property(e => e.Id).HasColumnName("id");
-        //        entity.Property(e => e.DeviceConfigId).HasColumnName("device_config_id");
-        //        entity.Property(e => e.SignalName).HasColumnName("signal_name");
-        //        entity.Property(e => e.AddressType).HasColumnName("address_type");
-        //        entity.Property(e => e.Address).HasColumnName("address");
-        //        entity.Property(e => e.DataType).HasColumnName("data_type");
-        //        entity.Property(e => e.Length).HasColumnName("length");
-        //        entity.Property(e => e.MinValue).HasColumnName("min_value");
-        //        entity.Property(e => e.MaxValue).HasColumnName("max_value");
-        //        entity.Property(e => e.EnableAlarm).HasColumnName("enable_alarm");
-        //    });
-        //}
     }
 }

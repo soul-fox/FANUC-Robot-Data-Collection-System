@@ -538,47 +538,16 @@ namespace FanucDataCollector.Services.Fanuc
 
         /// <summary>
         /// 根据 MySQL 配置的信号动态注册 R 和 PR
+        /// 注意：目前 R 和 PR 已在 ConnectAsync 中通过范围注册完成，此方法仅做占位
         /// </summary>
         public async Task<bool> RegisterSignalsAsync(List<FanucSignalConfig> signals)
         {
-            if (!_isConnected || _core == null)
-            {
-                return false;
-            }
+            // PR 已经在 ConnectAsync 中通过范围注册完成（使用 _dataPosReg_Joint 和 _dataPosReg_World）
+            // R 也已通过范围注册完成（使用 _dataNumReg）
+            // 此方法目前无需再执行单独注册逻辑，保留是为了后续扩展（如支持动态增减信号）
 
-            // R 已经在 ConnectAsync 里注册了，这里只注册 PR（按需）
-            try
-            {
-                _posRegs.Clear();
-                int registeredPR = 0;
-
-                foreach (var signal in signals)
-                {
-                    var type = signal.AddressType?.ToUpperInvariant();
-                    if (type == "PR_JOINT" || type == "PR_WORLD")
-                    {
-                        var posReg = _dataTable.AddPosReg(
-                            FRRJIf.FRIF_DATA_TYPE.POSREG,
-                            signal.Address, 1, 0);
-
-                        if (posReg != null)
-                        {
-                            _posRegs[signal.Address] = posReg;
-                            registeredPR++;
-                        }
-                    }
-                }
-
-                if (registeredPR > 0)
-                    _logger.LogInformation("额外 PR 注册完成: {Count} 个", registeredPR);
-
-                return true;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "RegisterSignalsAsync 异常");
-                return false;
-            }
+            _logger.LogInformation("寄存器范围注册已在连接时完成，无需重复注册");
+            return true;
         }
     }
 }
