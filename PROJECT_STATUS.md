@@ -195,7 +195,7 @@ else if (device.DeviceType == "SIEMENS_S7")
 - 读取失败时自动将 `IsConnected` 置为 false（状态管理强化）
 - **批量写入 InfluxDB**（每采集周期统一批量写入，显著降低写入压力）
 - `FanucRobotManager` 重构（新增 `EnsureConnectedAsync` 方法，连接逻辑更封装）
-- 启动时主动连接 + 运行时自动恢复双重保障机制
+- 启动时主动连接 + 运行中通过带指数退避的 `ReconnectAsync` 进行恢复，双重保障机制
 
 ### 重要决策记录
 - **连接策略决策**：启动时使用 `EnsureConnectedAsync` 主动连接，运行中通过带指数退避的 `ReconnectAsync` 进行恢复，职责更清晰。
@@ -367,3 +367,95 @@ CREATE TABLE `trigger_rules` (
 `signal_fanucconfigs` 保持作为 FANUC 的信号主表，负责存储所有信号的定义信息（包括用于报警和用于触发的信号）。`trigger_rules` 只负责描述“什么时候触发 + 触发后做什么”。
 
 该设计在保持 `signal_fanucconfigs` 职责清晰的同时，为未来多设备接入提供了良好的扩展性。
+
+## 16. 生产循环会话与事件快照架构设计（2026-07-06 新增）
+
+### 设计背景
+随着系统需要支持多产线（A产线、B产线等）、复杂生产流程，以及未来接入 Siemens、Modbus 等其他设备，原来的“一个布尔信号触发一个会话”模型扩展性不足。因此重新设计了更抽象的架构。
+
+### 核心模型
+- **ProductionCycleSession（生产循环会话）**：代表一次完整的产品生产过程（主会话）。
+- **EventSnapshot（事件快照）**：在主会话期间发生的各种关键事件（焊接开始、报警、安全范围超限、扫描完成、RGV到位等）。
+
+### 设计原则
+- 一个设备同一时间只允许存在一个主会话。
+- 支持**信号触发**和**业务事件触发**（工单下发、上料完成等）两种方式启动会话。
+- 支持服务重启后恢复正在进行的会话（持久化到 MySQL）。
+- 所有采集数据都写入 InfluxDB，有活跃会话时打上 `session_id` 标签。
+- `trigger_rules` 表复用，通过新增 `rule_purpose` 字段区分用途（MainSession / EventSnapshot）。
+- 尽量不改动现有三张表（`device_configs`、`signal_fanucconfigs`、`trigger_rules` 结构尽量不动）。
+
+### 16.1 production_cycle_sessions 表结构
+
+```sql
+CREATE TABLE `production_cycle_sessions` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `session_id` VARCHAR(64) NOT NULL UNIQUE COMMENT '全局唯一会话ID（GUID）',
+  `device_config_id` BIGINT NOT NULL COMMENT '关联 device_configs.id',
+  `device_name` VARCHAR(100) NOT NULL COMMENT '设备名称（冗余存储）',
+  `line_name` VARCHAR(100) NULL COMMENT '产线名称',
+  `start_trigger_type` VARCHAR(30) NOT NULL COMMENT 'Signal / BusinessEvent',
+  `start_trigger_signal` VARCHAR(100) NULL,
+  `start_trigger_event` VARCHAR(100) NULL,
+  `start_time` DATETIME NOT NULL,
+  `end_time` DATETIME NULL,
+  `status` VARCHAR(20) NOT NULL DEFAULT 'Running' COMMENT 'Running / Finished / Timeout / Aborted / Recovered',
+  `timeout_seconds` INT NOT NULL DEFAULT 86400 COMMENT '会话超时时间（秒），支持跨天',
+  `recovery_count` INT NOT NULL DEFAULT 0 COMMENT '服务重启恢复次数',
+  `last_recovered_time` DATETIME NULL,
+  `description` VARCHAR(500) NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_session_id` (`session_id`),
+  KEY `idx_device_config_id` (`device_config_id`),
+  KEY `idx_device_name` (`device_name`),
+  KEY `idx_status` (`status`),
+  CONSTRAINT `fk_production_cycle_sessions_device_config` 
+      FOREIGN KEY (`device_config_id`) 
+      REFERENCES `device_configs` (`id`) 
+      ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='生产循环会话主表';
+```
+
+### 16.2 event_snapshots 表结构（事件快照表）
+
+```sql
+CREATE TABLE `event_snapshots` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `session_id` VARCHAR(64) NOT NULL COMMENT '关联 production_cycle_sessions.session_id',
+  `device_type` VARCHAR(50) NULL COMMENT '设备类型：FANUC / SIEMENS_S7 等（支持多设备扩展）',
+  `signal_config_id` BIGINT NULL COMMENT '对应设备信号配置表的ID',
+  `event_type` VARCHAR(50) NOT NULL COMMENT 'WeldingStart / WeldingEnd / Alarm / ScanComplete / SafetyLimitExceeded 等',
+  `trigger_signal_name` VARCHAR(100) NULL,
+  `timestamp` DATETIME NOT NULL,
+  `snapshot_data` JSON NULL COMMENT '事件发生时的关键数据（电流、电压、报警代码等）',
+  `description` VARCHAR(500) NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_session_id` (`session_id`),
+  KEY `idx_event_type` (`event_type`),
+  KEY `idx_timestamp` (`timestamp`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='生产循环中的事件快照表';
+```
+
+### 16.3 trigger_rules 表的使用扩展
+
+建议在 `trigger_rules` 表中增加以下字段，用于区分不同用途：
+
+```sql
+ALTER TABLE `trigger_rules` 
+ADD COLUMN `rule_purpose` VARCHAR(30) NOT NULL DEFAULT 'MainSession' 
+COMMENT 'MainSession（启动主会话） / EventSnapshot（记录事件快照）' AFTER `enable_trigger`;
+```
+
+这样 `trigger_rules` 表即可同时用于：
+- 启动主会话（`rule_purpose = 'MainSession'`）
+- 主会话期间记录事件快照（`rule_purpose = 'EventSnapshot'`）
+
+### 16.4 后续实施计划
+1. 创建 `production_cycle_sessions` 和 `event_snapshots` 表及对应 Entity。
+2. 修改 `EventTriggerEngine`，支持会话的持久化 + 服务启动恢复。
+3. 在 `FanucCollector` 中实现写入 InfluxDB 时附加 `session_id`。
+4. 实现事件快照记录逻辑（复用 `trigger_rules` 表）。
+5. 支持业务事件触发启动会话（工单下发、上料完成等）。
