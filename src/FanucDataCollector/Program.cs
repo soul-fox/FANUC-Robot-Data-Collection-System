@@ -39,6 +39,20 @@ namespace FanucDataCollector
                 // ==================== InfluxDB 配置 ====================
                 builder.Services.Configure<InfluxDBOptions>(builder.Configuration.GetSection("InfluxDB"));
 
+                // ==================== 注册 InfluxDBClient（供 EventTriggerEngine 查询 Recording Window 数据使用） ====================
+                var influxOptions = builder.Configuration.GetSection("InfluxDB").Get<InfluxDBOptions>();
+                if (influxOptions != null && !string.IsNullOrEmpty(influxOptions.Url))
+                {
+                    var clientOptions = new InfluxDB.Client.InfluxDBClientOptions(influxOptions.Url)
+                    {
+                        Token = influxOptions.Token,
+                        Org = influxOptions.Organization
+                    };
+                    var influxClient = new InfluxDB.Client.InfluxDBClient(clientOptions);
+                    builder.Services.AddSingleton(influxClient);   // 注册为 Singleton，供查询使用
+                    builder.Services.AddSingleton(influxOptions);  //把InfluxDBOptions注册为单例，供其他服务使用
+                }
+
                 // 注册时序数据写入服务（单例，InfluxDB Client 建议长期持有）
                 builder.Services.AddSingleton<ITimeSeriesWriter, InfluxDbWriter>();
 

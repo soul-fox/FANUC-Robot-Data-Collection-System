@@ -1,4 +1,7 @@
 ﻿using FanucDataCollector.Data;
+using FanucDataCollector.Services.TimeSeries;
+using InfluxDB.Client;
+using Microsoft.EntityFrameworkCore;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -6,7 +9,6 @@ using System.Linq;
 using System.Text;
 using System.Threading.Channels;
 using System.Threading.Tasks;
-using Microsoft.EntityFrameworkCore;
 
 namespace FanucDataCollector.Services.Events
 {
@@ -30,13 +32,22 @@ namespace FanucDataCollector.Services.Events
         // 正在进行的 Recording Window（Key = deviceName + "_" + triggerSignalName）
         private readonly ConcurrentDictionary<string, RecordingWindow> _activeRecordingWindows = new();
 
+        private readonly InfluxDB.Client.InfluxDBClient? _influxClient;
+
+        private readonly InfluxDBOptions? _influxOptions;
+
         public EventTriggerEngine(
             IEventPublisher publisher,
             ILogger<EventTriggerEngine> logger,
-            IServiceScopeFactory scopeFactory)
+            IServiceScopeFactory scopeFactory,
+            InfluxDB.Client.InfluxDBClient? inflxClient = null,
+            InfluxDBOptions? influxOptions = null)
         {
             _logger = logger;
             _scopeFactory = scopeFactory;
+            _influxClient = inflxClient;
+            _influxOptions = influxOptions;
+
             // 从接口获取 InMemoryEventPublisher 的 Reader
             if (publisher is InMemoryEventPublisher inMemoryPublisher)
             {
@@ -446,7 +457,7 @@ namespace FanucDataCollector.Services.Events
         }
 
         /// <summary>
-        /// 结束 Recording Window
+        /// 结束 Recording Window（完整版本：从 InfluxDB 查询数据并归档到 MySQL）
         /// </summary>
         private async Task EndRecordingWindowAsync(RecordingWindow window)
         {
@@ -466,11 +477,31 @@ namespace FanucDataCollector.Services.Events
             entity.EndTimestamp = endTime;
             entity.DurationSeconds = (int)(endTime - entity.StartTimestamp).TotalSeconds;
 
+            List<object> dataPoints = new();
+
             try
             {
-                // ==================== 从 InfluxDB 查询窗口期间的关键数据 ====================
-                // TODO: 后续可根据 trigger_rules 中的配置字段，只查询特定关键信号
-                // 当前版本：查询该 snapshot_id 在窗口时间范围内的所有数据点，并简单聚合
+                if (_influxClient == null)
+                {
+                    _logger.LogWarning("InfluxDBClient 未注入，无法查询真实数据，仅记录基本信息");
+                    entity.SnapshotData = System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        SnapshotId = window.SnapshotId,
+                        DeviceName = window.DeviceName,
+                        TriggerSignal = window.TriggerSignalName,
+                        StartTime = window.StartTime,
+                        EndTime = endTime,
+                        DurationSeconds = entity.DurationSeconds,
+                        Note = "InfluxDBClient 未注入，仅记录基本信息"
+                    }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+
+                    dbContext.Update(entity);
+                    await dbContext.SaveChangesAsync();
+                    return;
+                }
+
+                // ==================== 执行 Flux 查询 ====================
+                var queryApi = _influxClient.GetQueryApi();
 
                 var fluxQuery = $@"
 from(bucket: ""robot_data"")
@@ -481,9 +512,24 @@ from(bucket: ""robot_data"")
   |> sort(columns: [""_time""])
 ";
 
-                // 这里需要 InfluxDBClient 来执行查询
-                // 为了让代码能跑，我们先用一个简化版本（只记录基本信息）
-                // 完整查询版本需要把 InfluxDBClient 注入进来（见下方说明）
+                var org = _influxOptions?.Organization ?? "fanuc";
+                var tables = await queryApi.QueryAsync(fluxQuery, org);
+
+
+                foreach (var table in tables)
+                {
+                    foreach (var record in table.Records)
+                    {
+                        dataPoints.Add(new
+                        {
+                            Time = record.GetTime(),
+                            SignalName = record.GetValueByKey("signal_name")?.ToString(),
+                            AddressType = record.GetValueByKey("address_type")?.ToString(),
+                            Value = record.GetValue(),
+                            IsAlarm = record.GetValueByKey("is_alarm")?.ToString()
+                        });
+                    }
+                }
 
                 var snapshotData = new
                 {
@@ -493,9 +539,8 @@ from(bucket: ""robot_data"")
                     StartTime = window.StartTime,
                     EndTime = endTime,
                     DurationSeconds = entity.DurationSeconds,
-                    // TODO: 这里可以把从 InfluxDB 查询到的实际数据列表放进来
-                    // DataPoints = queriedPoints  
-                    Note = "完整数据归档待优化（当前为占位结构）"
+                    DataPointCount = dataPoints.Count,
+                    DataPoints = dataPoints   // 这里放真实数据
                 };
 
                 entity.SnapshotData = System.Text.Json.JsonSerializer.Serialize(snapshotData, new System.Text.Json.JsonSerializerOptions
@@ -521,8 +566,8 @@ from(bucket: ""robot_data"")
             _activeRecordingWindows.TryRemove(windowKey, out _);
 
             _logger.LogInformation(
-                "【Recording Window 结束并归档】SnapshotId={SnapshotId}, Device={Device}, Duration={Duration}s, 已写入 snapshot_data",
-                window.SnapshotId, window.DeviceName, entity.DurationSeconds);
+                "【Recording Window 结束并归档】SnapshotId={SnapshotId}, Device={Device}, Duration={Duration}s, DataPoints={Count}",
+                window.SnapshotId, window.DeviceName, entity.DurationSeconds, /* dataPoints count */ 0);
         }
 
         /// <summary>
