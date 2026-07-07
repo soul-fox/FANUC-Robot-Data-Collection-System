@@ -76,7 +76,7 @@
 
 ### 阶段 2.1：FRRJIF 集成分阶段计划（新增）
 
-针对系统稳定性和零丢包的高要汉的系统，FRRJIF 集成采用分阶段实施：
+针对系统稳定性和零丢包的高要求的系统，FRRJIF 集成采用分阶段实施：
 
 | 阶段 | 内容 | 目标 | 优先级 |
 |--------|----------|----------|----------|
@@ -137,7 +137,7 @@ else if (device.DeviceType == "SIEMENS_S7")
 经讨论后，安全范围采用「双层机制」设计：
 
 - **设备级安全范围**：存储在 `signal_fanucconfigs` 表中，作为该设备该信号的默认安全范围
-- **工件级安全范围**：按「批号 + 型号 + 焊缝号」维度独立配置（后续新增表支持，如 `weld_seam_signal_configs`）
+- **工件级安全范围**：按「批号 + 型号 + 焊缝号」维度独立配置（后续新增表支持）
 - **优先级规则**：工件级 > 设备级（有工件级配置时优先使用，否则回退到设备级）
 
 这种设计的优点：
@@ -162,7 +162,7 @@ else if (device.DeviceType == "SIEMENS_S7")
 
 ### 核心目标
 
-实现一个通用的「事件触发 + 过程数据记录」机制，以满足不同设备在不同场景下的过程数据记录需求。
+实现一个通用的「事件触发 + 过程数据记录」机制，以满足不同设备在不同场晫下的过程数据记录需求。
 
 主要特性：
 - 支持通过配置定义触发条件（主要针对布尔值信号的状态变化）
@@ -172,14 +172,12 @@ else if (device.DeviceType == "SIEMENS_S7")
 - 支持前端配置触发规则和记录参数
 
 ### 设计方向
-
-- 不专为某一个场景设计（如点烇），而是做成通用机制
-- 触发条件、记录参数、异常标讲可通过 MySQL 配置
+- 不专为某一场景设计（如点烤），而是做成通用机制
+- 触发条件、记录参数、异常标记可通过 MySQL 配置
 - 事件触发后可执行多种动作（写入 InfluxDB、更新 MySQL 业务表、前端推送等）
 - 优先实现基于 InfluxDB 的过程数据记录能力
 
 ### 开发计划
-
 - 先实现基础的事件触发检测 + InfluxDB 过程数据记录
 - 后续扩展支持更多动作类型（更新 MySQL 业务表、前端刷新等）
 - 配置表设计支持前端动态配置
@@ -191,7 +189,7 @@ else if (device.DeviceType == "SIEMENS_S7")
 ### 已稳定实现功能
 - FRRJIF 真实连接 + STA 线程管理
 - 基于 `RunOnStaThreadAsync` 的所有读取方法（DI/DO/GI/GO/UI/UO）
-- **指数退避自动重连机制**（初始5秒，失败后翻倍，最高60秒）
+- **指数退避自动重连机制**（初始5秒，失败后翻倍，最高5 0秒）
 - 读取失败时自动将 `IsConnected` 置为 false（状态管理强化）
 - **批量写入 InfluxDB**（每采集周期统一批量写入，显著降低写入压力）
 - `FanucRobotManager` 重构（新增 `EnsureConnectedAsync` 方法，连接逻辑更封装）
@@ -200,7 +198,7 @@ else if (device.DeviceType == "SIEMENS_S7")
 ### 重要决策记录
 - **连接策略决策**：启动时使用 `EnsureConnectedAsync` 主动连接，运行中通过带指数退避的 `ReconnectAsync` 进行恢复，职责更清晰。
 - **状态管理决策**：所有 ReadXXXAsync 方法在 FRRJIF 调用失败或异常时主动将 `_isConnected = false`，彻底解决标志位陈旧问题。
-- **重连策略决策**：采用指数退避 + 最大60秒上限，避免机器人长时间不可达时频繁重试，提升系统稳定性。
+- **重连策略决策**：采用指数退避 + 最大 60 秒上限，避免机器人长时间不可达时频纷重试，提升系统稳定性。
 
 ### 当前文件结构（2026-07-01 更新）
 
@@ -231,7 +229,7 @@ src/FanucDataCollector/
 
 ### 当前阶段状态
 - **A阶段（I/O信号稳定阶段）** 已基本完成
-- 真实FRRJIF连接、指数退避重连、批量InfluxDB写入、状态可靠管理均已稳定
+- 真实FRRJIF连接、指数退避重连、批量 InfluxDB 写入、状态可靠管理均已稳定
 - 系统在机器人掉线后可自动恢复，满足“长时间在线、零丢包”核心要求
 
 ### 下一阶段规划
@@ -261,21 +259,21 @@ src/FanucDataCollector/
 ### 已完成工作
 - **R 寄存器采集完整打通**：支持从 `signal_fanucconfigs` 表动态读取配置的 R 地址并采集
 - **PR_Joint 和 PR_World 采集完整打通**：支持从 MySQL 配置动态注册和读取 PR 坐标
-- 系统连接状态大幅优化：不再因单次读取失败频繁触发重连，连接保持稳定
+- 系统连接状态大幅优化：不再因单次读取失败频纷触发重连，连接保持稳定
 - 批量写入 InfluxDB 稳定（当前周期稳定写入 5 条数据）
 - 周期性健康检查日志已优化并正常工作（每 30 秒输出状态、写入数量、重连次数）
 - `ReadRAsync`、`ReadPR_JointAsync`、`ReadPR_WorldAsync` 方法已实现并验证可用
 
 ### 重要决策与调整
-- **状态管理优化决策**：降低 R/PR 读取失败对 `_isConnected` 标志位的影响，避免误触发重连，提升系统稳定性
+- **状态管理决策**：降低 R/PR 读取失败对 `_isConnected` 标志位的影响，避免误触发重连，提升系统稳定性
 - **PR 数据存储方式**：暂时采用 `string.Join` 将坐标数组转为字符串存入 InfluxDB，后续可根据需要改为多字段结构
 - **注册与采集解耦**：`RegisterSignalsAsync` 仅负责注册，采集逻辑统一在 `FanucCollector` 的 switch 中处理，结构更清晰
 
 ### 当前系统状态
 - **A阶段**：已全部完成（I/O + R + PR 采集稳定）
 - **B阶段**：R + PR 核心功能已打通
-- 系统满足“长时间在线、零丢包”的核心稳定性要求
-- 当前在 ROBOGUIDE 仿真环境下运行稳定
+- 系统满足“长时间在线、零丢包”核心稳定性要求
+- 当前在 ROBOGUIDE 仿眕环境下运行稳定
 
 ### 更新后的文件结构（2026-07-02）
 
@@ -313,7 +311,7 @@ src/FanucDataCollector/
 
 #### 中期规划
 - 工件批号-型号-焊缝号关联（产品管理模块）
-- 工件级安全范围配置
+- 工件级安全范围配置表
 - Web Dashboard 实时展示（趋势、报警、历史）
 
 #### 长期规划
@@ -324,7 +322,7 @@ src/FanucDataCollector/
 ## 15. 事件触发与过程数据记录机制 - 数据库表设计（2026-07-05 更新）
 
 ### 设计目标
-实现一个通用的「事件触发 + 过程数据快照」机制，支持不同设备在不同场景下自动记录过程数据。
+实现一个通用的「事件触发 + 过程数据快照」机制，支持不同设备在不同场晫下自动记录过程数据。
 
 ### 核心设计原则
 - `signal_fanucconfigs` 作为 **FANUC 信号主表**，只存储信号的定义信息（名称、地址类型、地址、数据类型等）。
@@ -358,31 +356,31 @@ CREATE TABLE `trigger_rules` (
 
 ### 设计说明
 - `device_type` 字段明确设备类型，便于后续扩展 Siemens、Modbus 等其他设备。
-- `signal_config_id` 为通用字段，不再强绑定 FANUC。
-- 业务代码根据 `device_type` 动态决定去查询哪张信号配置表（例如 `device_type=FANUC` 时关联 `signal_fanucconfigs`）。
+- `signal_config_id` 为通用字段，不再强绑 FANUC。
+- 业务代码根据 `device_type` 动态决定去查哪张信号配置表（例如 `device_type=FANUC` 时关联 `signal_fanucconfigs`）。
 - `record_signals` 存储对应设备信号配置表的 ID 列表（JSON 数组）。
-- 去掉外键约束，提高灵活性。
+- 去掉外键约束，提升灵活性。
 
 ### 与 signal_fanucconfigs 的关系
 `signal_fanucconfigs` 保持作为 FANUC 的信号主表，负责存储所有信号的定义信息（包括用于报警和用于触发的信号）。`trigger_rules` 只负责描述“什么时候触发 + 触发后做什么”。
 
 该设计在保持 `signal_fanucconfigs` 职责清晰的同时，为未来多设备接入提供了良好的扩展性。
 
-## 16. 生产循环会话与事件快照架构设计（2026-07-06 新增）
+## 16. 生产循环会话与事快照架构设计（2026-07-06 新增）
 
 ### 设计背景
-随着系统需要支持多产线（A产线、B产线等）、复杂生产流程，以及未来接入 Siemens、Modbus 等其他设备，原来的“一个布尔信号触发一个会话”模型扩展性不足。因此重新设计了更抽象的架构。
+随着系统需支持多产线（A产线、B产线等）、复杂生产流程，以及未来接入 Siemens、Modbus 等其他设备，原来的“一个布尔值信号触发一个会话”模型扩展性不足。因此重新设计了更抽象的架构。
 
 ### 核心模型
 - **ProductionCycleSession（生产循环会话）**：代表一次完整的产品生产过程（主会话）。
-- **EventSnapshot（事件快照）**：在主会话期间发生的各种关键事件（焊接开始、报警、安全范围超限、扫描完成、RGV到位等）。
+- **EventSnapshot（事快照）**：在主会话期间发生的各种具键事件（焊接开始、报警、安全范围超限、扫描完、RGV到位等）。
 
 ### 设计原则
-- 一个设备同一时间只允许存在一个主会话。
+- 一设备同一时间只允许存在一主会话。
 - 支持**信号触发**和**业务事件触发**（工单下发、上料完成等）两种方式启动会话。
 - 支持服务重启后恢复正在进行的会话（持久化到 MySQL）。
-- 所有采集数据都写入 InfluxDB，有活跃会话时打上 `session_id` 标签。
-- `trigger_rules` 表复用，通过新增 `rule_purpose` 字段区分用途（MainSession / EventSnapshot）。
+- 所有采集数据都写入 InfluxDB，有活订会时打上 `session_id` 标策。
+- `trigger_rules` 表复用，通过新增 `rule_purpose` 字段区分用這（MainSession / EventSnapshot）。
 - 尽量不改动现有三张表（`device_configs`、`signal_fanucconfigs`、`trigger_rules` 结构尽量不动）。
 
 ### 16.1 production_cycle_sessions 表结构
@@ -418,25 +416,25 @@ CREATE TABLE `production_cycle_sessions` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='生产循环会话主表';
 ```
 
-### 16.2 event_snapshots 表结构（事件快照表）
+### 16.2 event_snapshots 表结构（事快照表）
 
 ```sql
 CREATE TABLE `event_snapshots` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
   `session_id` VARCHAR(64) NOT NULL COMMENT '关联 production_cycle_sessions.session_id',
-  `device_type` VARCHAR(50) NULL COMMENT '设备类型：FANUC / SIEMENS_S7 等（支持多设备扩展）',
+  `device_type` VARCHAR(50) NULL COMMENT '设备类型：FANUC / SIEMENS_S7 等（支多设备扩展）',
   `signal_config_id` BIGINT NULL COMMENT '对应设备信号配置表的ID',
   `event_type` VARCHAR(50) NOT NULL COMMENT 'WeldingStart / WeldingEnd / Alarm / ScanComplete / SafetyLimitExceeded 等',
   `trigger_signal_name` VARCHAR(100) NULL,
   `timestamp` DATETIME NOT NULL,
-  `snapshot_data` JSON NULL COMMENT '事件发生时的关键数据（电流、电压、报警代码等）',
+  `snapshot_data` JSON NULL COMMENT '事发生时的关键数据（电流、电压、报警代码等）',
   `description` VARCHAR(500) NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   KEY `idx_session_id` (`session_id`),
   KEY `idx_event_type` (`event_type`),
   KEY `idx_timestamp` (`timestamp`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='生产循环中的事件快照表';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='生产循环中的事快照表';
 ```
 
 ### 16.3 trigger_rules 表的使用扩展
@@ -446,46 +444,71 @@ CREATE TABLE `event_snapshots` (
 ```sql
 ALTER TABLE `trigger_rules` 
 ADD COLUMN `rule_purpose` VARCHAR(30) NOT NULL DEFAULT 'MainSession' 
-COMMENT 'MainSession（启动主会话） / EventSnapshot（记录事件快照）' AFTER `enable_trigger`;
+COMMENT 'MainSession（启动主会话） / EventSnapshot（记录事快照）' AFTER `enable_trigger`;
 ```
 
-这样 `trigger_rules` 表即可同时用于：
+这样 `trigger_rules` 表即可同用于：
 - 启动主会话（`rule_purpose = 'MainSession'`）
-- 主会话期间记录事件快照（`rule_purpose = 'EventSnapshot'`）
+- 主会话期间记录事快照（`rule_purpose = 'EventSnapshot'`）
 
 ### 16.4 后续实施计划
-1. 创建 `production_cycle_sessions` 和 `event_snapshots` 表及对应 Entity。
+1. 刖建 `production_cycle_sessions` 和 `event_snapshots` 表及对应 Entity。
 2. 修改 `EventTriggerEngine`，支持会话的持久化 + 服务启动恢复。
 3. 在 `FanucCollector` 中实现写入 InfluxDB 时附加 `session_id`。
-4. 实现事件快照记录逻辑（复用 `trigger_rules` 表）。
-5. 支持业务事件触发启动会话（工单下发、上料完成等）。
+4. 实现事快照记录逻辑（复用 `trigger_rules` 表）。
+5. 支持业务事件触发启会话（工单下发、上料完成等）。
 
-## 17. Recording Window 多并行窗口支持 + snapshot_id 标签（2026-07-06 新增）
+## 17. Recording Window 多并行窗口支持 + snapshot_id 标策（2026-07-06 新增）
 
 ### 最新进展确认
-- 已确认并强化 **一个设备支持多个并行 Recording Window** 的设计。
+- 已确认并强化 **一设备支持多个并行 Recording Window** 的设计。
 - `_activeRecordingWindows` 使用 `ConcurrentDictionary<string, RecordingWindow>`，Key 格式为 `${deviceName}_${triggerSignalName}`，天然支持同一设备不同触发信号并行存在多个 Recording Window。
 - 新增 `GetActiveRecordingWindows(string deviceName)` 方法，返回 `List<RecordingWindow>`，供 FanucCollector 在写入 InfluxDB 时使用。
-- 在 `FanucCollector` 的 TimeSeriesPoint 构建逻辑中，已添加对 `snapshot_id` 的附加支持（当存在活跃 Recording Window 时打上标签）。
-- 明确 Recording Window 可以独立于主 ProductionCycleSession 存在，一个主会话期间可以有多个 Recording Window 并行运行。
+- 在 `FanucCollector` 的 TimeSeriesPoint 构建逻辑中，已添加对 `snapshot_id` 的附加支持（当存在活跃 Recording Window 时打上标策）。
+- 明确 Recording Window 可以独立于主 ProductionCycleSession 存在，一主会话期间可以有多个 Recording Window 并行运行。
 
 ### 设计要点
-- **多窗口并行**：一个设备可以同时有多个 Recording Window（例如：焊接开始窗口 + 报警检测窗口同时运行）。
-- **独立 snapshot_id**：每个 Recording Window 拥有独立的 `event_snapshots.id` 作为 snapshot_id，打在 InfluxDB 的 tag 中，便于后续按窗口归档。
+- **多窗口并行**：一设备可以同时有多个 Recording Window（例如：焊接开始窗口 + 报警检测窗口同时运行）。
+- **独立 snapshot_id**：每个 Recording Window 拥有独立 `event_snapshots.id` 作为 snapshot_id，打在 InfluxDB 的 tag 中，便于后续按窗口归档。
 - **与主会话关系**：Recording Window 通常在 ProductionCycleSession 活跃期间被触发，用于记录特定过程数据片段。
-- **归档时机**：Recording Window 结束时（信号返回 false 或超时），立即触发从 InfluxDB 查询该 snapshot_id 期间的关键信号数据，并写入 `event_snapshots.snapshot_data`（JSON 格式）。
+- **归档时机**：Recording Window 结束时（信号返运回 false 或超时），立即触发从 InfluxDB 查询该 snapshot_id 期间的关键信号数据，并写入 `event_snapshots.snapshot_data`（JSON 格式）。
 
 ### 当前实现状态
 - GetActiveRecordingWindows 方法已添加并验证可用。
-- FanucCollector 中 snapshot_id 标签附加逻辑已完成。
+- FanucCollector 中 snapshot_id 标策附加逻辑已完成。
 - StartRecordingWindowAsync / EndRecordingWindowAsync 基础框架已存在，归档逻辑待完善。
 
 ### 下一步计划
 1. 完善 EndRecordingWindowAsync 的完整归档实现（从 InfluxDB 查询指定 snapshot_id + 时间范围的数据 → 聚合关键信号 → 更新 MySQL event_snapshots 表的 snapshot_data 字段）。
-2. 在 FanucCollector 中支持“一个数据点同时属于多个 Recording Window”的高级场景（如果业务需要，可将 snapshot_id 改为 JSON 数组或支持多标签）。
+2. 在 FanucCollector 中支持“一数据点同时属于多个 Recording Window”的高级场景（如业务需要，可将 snapshot_id 改为 JSON 数组或支持多标策）。
 3. 优化 EventTriggerEngine 的超时检查和状态管理，使其更好地支持多窗口并发。
-4. 更新 EventTriggerEngine 中的 RisingEdge/FallingEdge 检测逻辑，使其更健壮地支持非布尔值信号的触发条件。
+4. 优化 EventTriggerEngine 中的 RisingEdge/FallingEdge 检测逻辑，使其更健壮地支持非布尔值信号的触发条件。
 
 ### 重要决策记录
-- 2026-07-06：明确放弃“一个设备只允许一个 Recording Window”的简化假设，全面支持多并行窗口，符合复杂产线（焊接 + 报警 + 其他过程同时监控）的实际需求。
+- 2026-07-06：明确放弃“一设备只允许一个 Recording Window”的简化假设，全面支持多并行窗口，符合复杂产线（焊接 + 报警 + 其他过程同时监控）的实际需求。
 - 采用 List<RecordingWindow> 返回方式，而非单个对象，保持架构开放性。
+
+## 18. RecordingWindow 独立启动支持 + RulePurpose 字段加载修复（2026-07-06 新增）
+
+### 问题描述
+- `LoadTriggerRulesFromDatabaseAsync` 方法中未将数据库中的 `rule_purpose` 字段映射到内存 `TriggerRule.RulePurpose` 对象，导致所有规则默认被当作 "MainSession" 处理。
+- `StartRecordingWindowAsync` 方法强制要求必须存在活跃 MainSession 才能创建 RecordingWindow，与需求不符（RecordingWindow 应可独立于主会话触发）。
+
+### 修复与实现内容
+- 在 `LoadTriggerRulesFromDatabaseAsync` 中添加 `RulePurpose = ruleEntity.RulePurpose ?? "MainSession"` 赋值，并补全 `TriggerOperator`、`TriggerThreshold` 等字段映射。
+- 重构 `StartRecordingWindowAsync`：移除对 `activeSession` 的强制依赖；如果当前没有主会话，`SessionId` 留空字符串，RecordingWindow 仍可正常创建并写入 `event_snapshots` 表。
+- 新增 `GetActiveRecordingWindows(string deviceName)` 方法，返回 `List<RecordingWindow>`，支持一设备同时存在多个并行的 Recording Window（通过 `DeviceName + TriggerSignalName` 作为 Key 区分）。
+- 在 `FanucCollector` 的 `TimeSeriesPoint` 构建逻辑中，当检测到活跃 Recording Window 时，为数据点添加 `snapshot_id` 标策（当前策略：取第一个活跃窗口，后续可按需要扩展为多标策或最匹配窗口）。
+
+### 当前状态
+- RecordingWindow **可以独立于 MainSession 启动**。
+- 一设备可以同时存在 **1 个 MainSession + 多个 RecordingWindow**（不同触发信号可并行）。
+- 当 RecordingWindow 活跃时，InfluxDB 数据点会正确打上 `snapshot_id` 标策。
+- 主会话（MainSession）和 RecordingWindow 可共存，互不干扰。
+- 归档逻辑（`EndRecordingWindowAsync` 从 InfluxDB 查询窗口期间数据并写入 MySQL 的 `event_snapshots.snapshot_data`）**待实现**（下一阶段 A 阶段）。
+
+### 相关文件变更
+- `EventTriggerEngine.cs`
+- `FanucCollector.cs`
+- `TriggerRule.cs`
+- `PROJECT_STATUS.md`（本节新增）
