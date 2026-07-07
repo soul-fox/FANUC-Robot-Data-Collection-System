@@ -129,7 +129,10 @@ namespace FanucDataCollector.Services.Events
                         SignalName = signalConfig.SignalName,
                         AddressType = signalConfig.AddressType,
                         Address = signalConfig.Address,
+                        RulePurpose = ruleEntity.RulePurpose ?? "MainSession",
                         TriggerCondition = ruleEntity.TriggerCondition,
+                        TriggerOperator = ruleEntity.TriggerOperator,
+                        TriggerThreshold = ruleEntity.TriggerThreshold,
                         TriggerValue = ruleEntity.TriggerValue,
                         SessionTimeoutSeconds = ruleEntity.SessionTimeoutSeconds
                     };
@@ -260,6 +263,10 @@ namespace FanucDataCollector.Services.Events
             // ==================== Recording Window 触发（保持原有逻辑） ====================
             if (rule.RulePurpose == "RecordingWindow")
             {
+                _logger.LogInformation("【检测到 RecordingWindow 规则】Device={Device}, Signal={Signal}, 当前值={Value}",
+        signalEvent.DeviceName, signalEvent.SignalName, currentValue);
+
+
                 var windowKey = $"{signalEvent.DeviceName}_{signalEvent.SignalName}";
 
                 // 开始 Recording Window（上升沿）
@@ -392,27 +399,23 @@ namespace FanucDataCollector.Services.Events
         }
 
         /// <summary>
-        /// 开始 Recording Window
+        /// 开始 Recording Window（支持独立启动，不再强制依赖 MainSession）
         /// </summary>
         private async Task StartRecordingWindowAsync(SignalChangedEvent signalEvent, TriggerRule rule)
         {
             using var scope = _scopeFactory.CreateScope();
             var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
 
-            // 查询当前是否有活跃主会话
+            // 查询当前是否有活跃主会话（可选关联）
             var activeSession = _activeSessions.Values
-                .FirstOrDefault(s => s.DeviceName == signalEvent.DeviceName);
+                .FirstOrDefault(s => s.DeviceName.Equals(signalEvent.DeviceName, StringComparison.OrdinalIgnoreCase));
 
-            if (activeSession == null)
-            {
-                _logger.LogWarning("设备 {Device} 当前没有活跃主会话，无法创建 Recording Window", signalEvent.DeviceName);
-                return;
-            }
+            string sessionId = activeSession?.SessionId ?? string.Empty;
 
             // 在 event_snapshots 表中创建一条 Recording Window 记录
             var entity = new EventSnapshotEntity
             {
-                SessionId = activeSession.SessionId,
+                SessionId = sessionId,                    // 如果没有主会话，这里就是空字符串
                 DeviceType = "FANUC",
                 SignalConfigId = rule.SignalConfigId,
                 SnapshotType = "RecordingWindow",
@@ -429,7 +432,7 @@ namespace FanucDataCollector.Services.Events
             var window = new RecordingWindow
             {
                 SnapshotId = entity.Id,
-                SessionId = activeSession.SessionId,
+                SessionId = sessionId,
                 DeviceName = signalEvent.DeviceName,
                 TriggerSignalName = signalEvent.SignalName,
                 StartTime = DateTime.UtcNow
@@ -439,8 +442,8 @@ namespace FanucDataCollector.Services.Events
             _activeRecordingWindows[windowKey] = window;
 
             _logger.LogInformation(
-                "【Recording Window 开始】SnapshotId={SnapshotId}, Device={Device}, TriggerSignal={Signal}",
-                entity.Id, signalEvent.DeviceName, signalEvent.SignalName);
+                "【Recording Window 开始】SnapshotId={SnapshotId}, Device={Device}, TriggerSignal={Signal}, AssociatedSession={SessionId}",
+                entity.Id, signalEvent.DeviceName, signalEvent.SignalName, sessionId == "" ? "无主会话" : sessionId);
         }
 
         /// <summary>
@@ -509,6 +512,19 @@ namespace FanucDataCollector.Services.Events
 
             return _activeSessions.Values
                 .FirstOrDefault(s => s.DeviceName.Equals(deviceName, StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>
+        /// 获取指定设备当前所有正在进行的 Recording Window（支持一个设备多个并行窗口）
+        /// </summary>
+        public List<RecordingWindow> GetActiveRecordingWindows(string deviceName)
+        {
+            if (string.IsNullOrEmpty(deviceName))
+                return new List<RecordingWindow>();
+
+            return _activeRecordingWindows.Values
+                .Where(w => w.DeviceName.Equals(deviceName, StringComparison.OrdinalIgnoreCase))
+                .ToList();
         }
 
         public void Stop()

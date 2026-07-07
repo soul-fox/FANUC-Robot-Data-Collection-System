@@ -249,6 +249,14 @@ namespace FanucDataCollector.Services.Fanuc
                             point.Tags["session_id"] = activeSession.SessionId;
                         }
 
+                        // ==================== 附加 snapshot_id（支持一个设备多个 Recording Window） ====================
+                        var activeWindows = _eventTriggerEngine.GetActiveRecordingWindows(fanucConfig.DeviceName);
+                        if (activeWindows.Any())
+                        {
+                            // 当前策略：如果有多个活跃窗口，优先取第一个（后续可根据业务扩展为多 snapshot_id 或选择最匹配的）
+                            var firstWindow = activeWindows.First();
+                            point.Tags["snapshot_id"] = firstWindow.SnapshotId.ToString();
+                        }
 
                         // ==================== 发布信号变化事件 ====================
                         var signalEvent = new SignalChangedEvent
