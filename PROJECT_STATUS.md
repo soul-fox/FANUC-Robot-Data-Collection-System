@@ -459,3 +459,33 @@ COMMENT 'MainSession（启动主会话） / EventSnapshot（记录事件快照�
 3. 在 `FanucCollector` 中实现写入 InfluxDB 时附加 `session_id`。
 4. 实现事件快照记录逻辑（复用 `trigger_rules` 表）。
 5. 支持业务事件触发启动会话（工单下发、上料完成等）。
+
+## 17. Recording Window 多并行窗口支持 + snapshot_id 标签（2026-07-06 新增）
+
+### 最新进展确认
+- 已确认并强化 **一个设备支持多个并行 Recording Window** 的设计。
+- `_activeRecordingWindows` 使用 `ConcurrentDictionary<string, RecordingWindow>`，Key 格式为 `${deviceName}_${triggerSignalName}`，天然支持同一设备不同触发信号并行存在多个 Recording Window。
+- 新增 `GetActiveRecordingWindows(string deviceName)` 方法，返回 `List<RecordingWindow>`，供 FanucCollector 在写入 InfluxDB 时使用。
+- 在 `FanucCollector` 的 TimeSeriesPoint 构建逻辑中，已添加对 `snapshot_id` 的附加支持（当存在活跃 Recording Window 时打上标签）。
+- 明确 Recording Window 可以独立于主 ProductionCycleSession 存在，一个主会话期间可以有多个 Recording Window 并行运行。
+
+### 设计要点
+- **多窗口并行**：一个设备可以同时有多个 Recording Window（例如：焊接开始窗口 + 报警检测窗口同时运行）。
+- **独立 snapshot_id**：每个 Recording Window 拥有独立的 `event_snapshots.id` 作为 snapshot_id，打在 InfluxDB 的 tag 中，便于后续按窗口归档。
+- **与主会话关系**：Recording Window 通常在 ProductionCycleSession 活跃期间被触发，用于记录特定过程数据片段。
+- **归档时机**：Recording Window 结束时（信号返回 false 或超时），立即触发从 InfluxDB 查询该 snapshot_id 期间的关键信号数据，并写入 `event_snapshots.snapshot_data`（JSON 格式）。
+
+### 当前实现状态
+- GetActiveRecordingWindows 方法已添加并验证可用。
+- FanucCollector 中 snapshot_id 标签附加逻辑已完成。
+- StartRecordingWindowAsync / EndRecordingWindowAsync 基础框架已存在，归档逻辑待完善。
+
+### 下一步计划
+1. 完善 EndRecordingWindowAsync 的完整归档实现（从 InfluxDB 查询指定 snapshot_id + 时间范围的数据 → 聚合关键信号 → 更新 MySQL event_snapshots 表的 snapshot_data 字段）。
+2. 在 FanucCollector 中支持“一个数据点同时属于多个 Recording Window”的高级场景（如果业务需要，可将 snapshot_id 改为 JSON 数组或支持多标签）。
+3. 优化 EventTriggerEngine 的超时检查和状态管理，使其更好地支持多窗口并发。
+4. 更新 EventTriggerEngine 中的 RisingEdge/FallingEdge 检测逻辑，使其更健壮地支持非布尔值信号的触发条件。
+
+### 重要决策记录
+- 2026-07-06：明确放弃“一个设备只允许一个 Recording Window”的简化假设，全面支持多并行窗口，符合复杂产线（焊接 + 报警 + 其他过程同时监控）的实际需求。
+- 采用 List<RecordingWindow> 返回方式，而非单个对象，保持架构开放性。
