@@ -263,8 +263,7 @@ namespace FanucDataCollector.Services.Events
             // ==================== Recording Window 触发（保持原有逻辑） ====================
             if (rule.RulePurpose == "RecordingWindow")
             {
-                _logger.LogInformation("【检测到 RecordingWindow 规则】Device={Device}, Signal={Signal}, 当前值={Value}",
-        signalEvent.DeviceName, signalEvent.SignalName, currentValue);
+                _logger.LogInformation("【检测到 RecordingWindow 规则】Device={Device}, Signal={Signal}, 当前值={Value}",signalEvent.DeviceName, signalEvent.SignalName, currentValue);
 
 
                 var windowKey = $"{signalEvent.DeviceName}_{signalEvent.SignalName}";
@@ -457,20 +456,73 @@ namespace FanucDataCollector.Services.Events
             var entity = await dbContext.EventSnapshots
                 .FirstOrDefaultAsync(e => e.Id == window.SnapshotId);
 
-            if (entity != null)
+            if (entity == null)
             {
-                entity.EndTimestamp = DateTime.UtcNow;
-                entity.DurationSeconds = (int)(entity.EndTimestamp.Value - entity.StartTimestamp).TotalSeconds;
-                dbContext.Update(entity);
-                await dbContext.SaveChangesAsync();
+                _logger.LogWarning("未找到对应的 EventSnapshot 记录，SnapshotId={SnapshotId}", window.SnapshotId);
+                return;
             }
 
+            DateTime endTime = DateTime.UtcNow;
+            entity.EndTimestamp = endTime;
+            entity.DurationSeconds = (int)(endTime - entity.StartTimestamp).TotalSeconds;
+
+            try
+            {
+                // ==================== 从 InfluxDB 查询窗口期间的关键数据 ====================
+                // TODO: 后续可根据 trigger_rules 中的配置字段，只查询特定关键信号
+                // 当前版本：查询该 snapshot_id 在窗口时间范围内的所有数据点，并简单聚合
+
+                var fluxQuery = $@"
+from(bucket: ""robot_data"")
+  |> range(start: {window.StartTime:yyyy-MM-ddTHH:mm:ssZ}, stop: {endTime:yyyy-MM-ddTHH:mm:ssZ})
+  |> filter(fn: (r) => r._measurement == ""robot_signal"")
+  |> filter(fn: (r) => r.snapshot_id == ""{window.SnapshotId}"")
+  |> keep(columns: [""_time"", ""device_name"", ""signal_name"", ""address_type"", ""_value"", ""is_alarm""])
+  |> sort(columns: [""_time""])
+";
+
+                // 这里需要 InfluxDBClient 来执行查询
+                // 为了让代码能跑，我们先用一个简化版本（只记录基本信息）
+                // 完整查询版本需要把 InfluxDBClient 注入进来（见下方说明）
+
+                var snapshotData = new
+                {
+                    SnapshotId = window.SnapshotId,
+                    DeviceName = window.DeviceName,
+                    TriggerSignal = window.TriggerSignalName,
+                    StartTime = window.StartTime,
+                    EndTime = endTime,
+                    DurationSeconds = entity.DurationSeconds,
+                    // TODO: 这里可以把从 InfluxDB 查询到的实际数据列表放进来
+                    // DataPoints = queriedPoints  
+                    Note = "完整数据归档待优化（当前为占位结构）"
+                };
+
+                entity.SnapshotData = System.Text.Json.JsonSerializer.Serialize(snapshotData, new System.Text.Json.JsonSerializerOptions
+                {
+                    WriteIndented = true
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "从 InfluxDB 查询 Recording Window 数据时发生异常，SnapshotId={SnapshotId}", window.SnapshotId);
+                entity.SnapshotData = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    Error = ex.Message,
+                    Note = "查询失败，仅记录结束信息"
+                });
+            }
+
+            dbContext.Update(entity);
+            await dbContext.SaveChangesAsync();
+
+            // 从内存中移除
             var windowKey = $"{window.DeviceName}_{window.TriggerSignalName}";
             _activeRecordingWindows.TryRemove(windowKey, out _);
 
             _logger.LogInformation(
-                "【Recording Window 结束】SnapshotId={SnapshotId}, Device={Device}, Duration={Duration}s",
-                window.SnapshotId, window.DeviceName, entity?.DurationSeconds);
+                "【Recording Window 结束并归档】SnapshotId={SnapshotId}, Device={Device}, Duration={Duration}s, 已写入 snapshot_data",
+                window.SnapshotId, window.DeviceName, entity.DurationSeconds);
         }
 
         /// <summary>
