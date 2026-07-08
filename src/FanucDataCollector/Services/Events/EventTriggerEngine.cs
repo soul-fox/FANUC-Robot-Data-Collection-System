@@ -267,7 +267,7 @@ namespace FanucDataCollector.Services.Events
 
                     if (sessionToEnd != null)
                     {
-                        EndSession(sessionToEnd.SessionId, "SignalReturnedFalse");
+                        await EndSession(sessionToEnd.SessionId, "SignalReturnedFalse");
                     }
                 }
             }
@@ -395,7 +395,7 @@ namespace FanucDataCollector.Services.Events
 
                             if (elapsedSeconds > rule.SessionTimeoutSeconds)
                             {
-                                EndSession(session.SessionId, "Timeout");
+                                await EndSession(session.SessionId, "Timeout");
                             }
                         }
                     }
