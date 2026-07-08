@@ -135,6 +135,7 @@ namespace FanucDataCollector.Services.Events
                     var triggerRule = new TriggerRule
                     {
                         Id = ruleEntity.Id,
+                        DeviceType = deviceConfig.DeviceType,
                         DeviceName = deviceConfig.DeviceName,
                         SignalConfigId = ruleEntity.SignalConfigId,
                         SignalName = signalConfig.SignalName,
@@ -426,7 +427,7 @@ namespace FanucDataCollector.Services.Events
             var entity = new EventSnapshotEntity
             {
                 SessionId = sessionId,                    // 如果没有主会话，这里就是空字符串
-                DeviceType = "FANUC",
+                DeviceType = rule.DeviceType ?? "Unknown",
                 SignalConfigId = rule.SignalConfigId,
                 SnapshotType = "RecordingWindow",
                 EventType = "ProcessRecording",

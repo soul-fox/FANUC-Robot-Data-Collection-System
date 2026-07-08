@@ -12,6 +12,7 @@ namespace FanucDataCollector.Services.Events
     public class TriggerRule
     {
         public long Id { get; set; }
+        public string DeviceType { get; set; } = string.Empty;
         public string DeviceName { get; set; } = string.Empty;
         public long SignalConfigId { get; set; }
         public string SignalName { get; set; } = string.Empty;
