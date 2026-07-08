@@ -34,5 +34,13 @@ namespace FanucDataCollector.Services.Events
         public string? TriggerThreshold { get; set; }
         public string? TriggerValue { get; set; }
         public int SessionTimeoutSeconds { get; set; } = 300;
+
+        // ==================== 新增：需要记录的信号列表 ====================
+        /// <summary>
+        /// 需要记录的信号列表（逗号分隔的信号名称，如 "R1,R2,PR_Joint_10"）
+        /// 用于 RecordingWindow 指定记录哪些信号
+        /// </summary>
+        public string? RecordSignals { get; set; }
+        // ===============================================================
     }
 }

@@ -146,7 +146,8 @@ namespace FanucDataCollector.Services.Events
                         TriggerOperator = ruleEntity.TriggerOperator,
                         TriggerThreshold = ruleEntity.TriggerThreshold,
                         TriggerValue = ruleEntity.TriggerValue,
-                        SessionTimeoutSeconds = ruleEntity.SessionTimeoutSeconds
+                        SessionTimeoutSeconds = ruleEntity.SessionTimeoutSeconds,
+                        RecordSignals = ruleEntity.RecordSignals
                     };
 
                     _triggerRules[key] = triggerRule;
@@ -372,6 +373,8 @@ namespace FanucDataCollector.Services.Events
             public string DeviceName { get; set; } = string.Empty;
             public string TriggerSignalName { get; set; } = string.Empty;
             public DateTime StartTime { get; set; }
+
+            public List<long> RecordSignalConfigIds { get; set; } = new();
         }
 
         /// <summary>
@@ -448,6 +451,20 @@ namespace FanucDataCollector.Services.Events
                 TriggerSignalName = signalEvent.SignalName,
                 StartTime = DateTime.UtcNow
             };
+
+            // ==================== 解析 record_signals ====================
+            if (!string.IsNullOrWhiteSpace(rule.RecordSignals))
+            {
+                try
+                {
+                    window.RecordSignalConfigIds = System.Text.Json.JsonSerializer.Deserialize<List<long>>(rule.RecordSignals) ?? new List<long>();
+                }
+                catch
+                {
+                    _logger.LogWarning("解析 RecordSignals 失败，SnapshotId={SnapshotId}, RecordSignals={RecordSignals}", entity.Id, rule.RecordSignals);
+                }
+            }
+
 
             var windowKey = $"{signalEvent.DeviceName}_{signalEvent.SignalName}";
             _activeRecordingWindows[windowKey] = window;
@@ -568,7 +585,7 @@ from(bucket: ""robot_data"")
 
             _logger.LogInformation(
                 "【Recording Window 结束并归档】SnapshotId={SnapshotId}, Device={Device}, Duration={Duration}s, DataPoints={Count}",
-                window.SnapshotId, window.DeviceName, entity.DurationSeconds, /* dataPoints count */ 0);
+                window.SnapshotId, window.DeviceName, entity.DurationSeconds,dataPoints.Count);
         }
 
         /// <summary>

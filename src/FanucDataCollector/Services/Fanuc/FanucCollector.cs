@@ -253,9 +253,19 @@ namespace FanucDataCollector.Services.Fanuc
                         var activeWindows = _eventTriggerEngine.GetActiveRecordingWindows(fanucConfig.DeviceName);
                         if (activeWindows.Any())
                         {
-                            // 当前策略：如果有多个活跃窗口，优先取第一个（后续可根据业务扩展为多 snapshot_id 或选择最匹配的）
-                            var firstWindow = activeWindows.First();
-                            point.Tags["snapshot_id"] = firstWindow.SnapshotId.ToString();
+                            foreach (var win in activeWindows)
+                            {
+                                // 如果该窗口没有配置 record_signals，则跳过（或按需改为全量）
+                                if (win.RecordSignalConfigIds == null || !win.RecordSignalConfigIds.Any())
+                                    continue;
+
+                                // 判断当前信号是否在需要归档的列表中
+                                if (win.RecordSignalConfigIds.Contains(signal.Id))   // signal 是 FanucSignalConfig
+                                {
+                                    point.Tags["snapshot_id"] = win.SnapshotId.ToString();
+                                    break; // 只要匹配到一个窗口就打标签
+                                }
+                            }
                         }
 
                         // ==================== 发布信号变化事件 ====================
