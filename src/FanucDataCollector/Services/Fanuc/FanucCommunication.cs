@@ -182,8 +182,34 @@ namespace FanucDataCollector.Services.Fanuc
 
         public void Dispose()
         {
-            Disconnect();
-            _staThread?.Join(3000);
+            try
+            {
+                _logger.LogInformation("FanucCommunication 正在释放资源 → {IP}", _ip);
+
+                // 停止 Worker 线程
+                if (_workerCts != null)
+                {
+                    _workerCts.Cancel();
+                    _workQueue.CompleteAdding();
+                    _workerThread?.Join(3000);
+                    _workerCts.Dispose();
+                }
+
+                // 断开连接
+                Disconnect();
+
+                // 等待 STA 线程结束
+                _staThread?.Join(3000);
+
+                // 清理资源
+                _workQueue?.Dispose();
+
+                _logger.LogInformation("FanucCommunication 资源已释放 → {IP}", _ip);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "释放资源时发生异常");
+            }
         }
 
 

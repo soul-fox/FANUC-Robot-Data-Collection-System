@@ -3,6 +3,7 @@ using FanucDataCollector.Options;
 using FanucDataCollector.Services;
 using FanucDataCollector.Services.Events;
 using FanucDataCollector.Services.Fanuc;
+using FanucDataCollector.Services.Monitoring;
 using FanucDataCollector.Services.TimeSeries;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -51,6 +52,8 @@ namespace FanucDataCollector
                     var influxClient = new InfluxDB.Client.InfluxDBClient(clientOptions);
                     builder.Services.AddSingleton(influxClient);   // 注册为 Singleton，供查询使用
                     builder.Services.AddSingleton(influxOptions);  //把InfluxDBOptions注册为单例，供其他服务使用
+
+                    builder.Services.AddHostedService<InfluxDbCleanupService>();
                 }
 
                 // 注册时序数据写入服务（单例，InfluxDB Client 建议长期持有）
@@ -73,6 +76,23 @@ namespace FanucDataCollector
                 builder.Services.AddSingleton<DeviceCollectorFactory>();
                 builder.Services.AddSingleton<FanucCollector>();
 
+                // ==================== 新增：注册健康监控服务 ====================
+                // 说明：
+                // 1. AddSingleton 注册为单例，让 FanucCollector 等其他服务可以注入
+                // 2. AddHostedService 让它作为后台服务运行（每30秒输出健康报告）
+                // 3. 使用 provider.GetRequiredService 确保两次注册使用同一个实例
+                builder.Services.AddSingleton<HealthMetricsService>();
+                builder.Services.AddHostedService(provider =>
+                    provider.GetRequiredService<HealthMetricsService>());
+                // ================================================================
+
+                // ==================== 新增：注册异常处理服务 ====================
+                builder.Services.AddSingleton<ExceptionHandlingService>();
+                // ================================================================
+
+                // ==================== 新增：上下文日志 ====================
+                builder.Services.AddSingleton<LogContextService>();
+
                 // 注册 Worker 服务
                 builder.Services.AddHostedService<Worker>();
 
@@ -82,6 +102,14 @@ namespace FanucDataCollector
                 var triggerEngine = host.Services.GetRequiredService<EventTriggerEngine>();
                 var lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
                 _ = triggerEngine.StartAsync(lifetime.ApplicationStopping);
+
+                //注册停止时的清理逻辑
+                lifetime.ApplicationStopping.Register(async () =>
+                {
+                    await triggerEngine.StopAsync();
+                });
+
+
                 host.Run();
             }
             catch (Exception ex)
