@@ -513,7 +513,7 @@ COMMENT 'MainSession（启动主会话） / EventSnapshot（记录事快照）' 
 - `TriggerRule.cs`
 - `PROJECT_STATUS.md`（本节新增）
 
-- ## 19. RecordingWindow 选择性归档实现（基于 record_signals）（2026-07-07 新增）
+  ## 19. RecordingWindow 选择性归档实现（基于 record_signals）（2026-07-07 新增）
 
 ### 背景与目标
 之前 RecordingWindow 在活跃期间会给设备所有信号都打上 `snapshot_id` 标签，导致归档时数据量过大，且无法按需控制。本次实现“只归档关键信号”的能力，符合实际生产中“过程记录窗口”只关心特定参数的需求。
