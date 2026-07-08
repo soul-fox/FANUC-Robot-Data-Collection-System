@@ -512,3 +512,47 @@ COMMENT 'MainSession（启动主会话） / EventSnapshot（记录事快照）' 
 - `FanucCollector.cs`
 - `TriggerRule.cs`
 - `PROJECT_STATUS.md`（本节新增）
+
+- ## 19. RecordingWindow 选择性归档实现（基于 record_signals）（2026-07-07 新增）
+
+### 背景与目标
+之前 RecordingWindow 在活跃期间会给设备所有信号都打上 `snapshot_id` 标签，导致归档时数据量过大，且无法按需控制。本次实现“只归档关键信号”的能力，符合实际生产中“过程记录窗口”只关心特定参数的需求。
+
+### 核心实现内容
+
+1. **TriggerRule 模型扩展**
+   - 新增 `RecordSignals` 属性，对应数据库 `trigger_rules.record_signals` JSON 字段。
+
+2. **RecordingWindow 类增强**
+   - 新增 `RecordSignalConfigIds` 属性（`List<long>`），用于存储该 RecordingWindow 需要归档的信号配置 ID 列表。
+
+3. **StartRecordingWindowAsync 逻辑更新**
+   - 在创建 RecordingWindow 时，解析 `rule.RecordSignals`（JSON 数组），并赋值给 `window.RecordSignalConfigIds`。
+   - 支持 `record_signals` 为空的情况（此时该窗口不主动打 `snapshot_id`）。
+
+4. **FanucCollector 选择性打标签**
+   - 修改 `snapshot_id` 附加逻辑：只有当当前信号的 `Id` 存在于活跃 RecordingWindow 的 `RecordSignalConfigIds` 中时，才添加 `snapshot_id` 标签。
+   - 支持一个设备同时存在多个 RecordingWindow 时，各自只标记自己配置的信号。
+
+5. **EndRecordingWindowAsync 归档优化**
+   - 修复日志中 `DataPoints` 数量始终显示为 0 的问题，改为真实 `dataPoints.Count`。
+   - 归档时只包含被打上对应 `snapshot_id` 的数据点，实现精准归档。
+
+### 验证结果
+- 通过 InfluxDB Flux 查询确认：只有 `record_signals` 中配置的信号带有 `snapshot_id` 标签。
+- RecordingWindow 结束时，`event_snapshots.snapshot_data` 中仅包含配置的信号数据，数据量可控。
+- 多 RecordingWindow 并行场景下，各自只归档自己配置的信号，互不干扰。
+
+### 相关文件变更
+- `Services/Events/TriggerRule.cs`
+- `Services/Events/EventTriggerEngine.cs`（`RecordingWindow` 类、`StartRecordingWindowAsync`、`EndRecordingWindowAsync`）
+- `Services/Fanuc/FanucCollector.cs`（`snapshot_id` 打标签逻辑）
+
+### 阶段意义
+本次修改标志着 **RecordingWindow 核心能力（A阶段）** 基本完成：
+- 支持独立启动
+- 支持多并行窗口
+- 支持按配置选择性归档关键信号
+- 归档数据可直接用于后续分析和追溯
+
+为后续进入 C 阶段（系统稳定性与生产化）奠定了良好基础。
