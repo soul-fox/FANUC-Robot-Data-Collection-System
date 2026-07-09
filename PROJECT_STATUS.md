@@ -696,7 +696,8 @@ COMMENT 'MainSession（启动主会话） / EventSnapshot（记录事快照）' 
 - 结构化日志：`OperationId`/`DeviceName` 上下文贯穿关键路径；JSON 日志可供 `LogQueryHelper` 分析
 - Serilog 统一接入 DI：不再出现“日志只有启动行”的问题
 
-- ### 20.6 当前实际完成情况与待优化提醒（2026-07-08 补充）
+  
+ ### 20.6 当前实际完成情况与待优化提醒（2026-07-08 补充）
 
 **当前代码实际情况确认：**
 
