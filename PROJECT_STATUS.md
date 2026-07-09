@@ -325,7 +325,7 @@ src/FanucDataCollector/
 实现一个通用的「事件触发 + 过程数据快照」机制，支持不同设备在不同场晫下自动记录过程数据。
 
 ### 核心设计原则
-- `signal_fanucconfigs` 作为 **FANUC 信号主表**，只存储信号的定义信息（名称、地址类型、地址、数据类型等）。
+- `signal_fanucconfigs` 作为 **FANUC 信号主表**，只存储信号的定义信息（名称、地址_type、地址、数据_type等）。
 - `trigger_rules` 表只存储**触发行为配置**，通过 `device_type` + `signal_config_id` 实现多设备支持，避免在触发规则表中重复存储信号信息。
 
 ### trigger_rules 表结构（最终版）
@@ -695,3 +695,121 @@ COMMENT 'MainSession（启动主会话） / EventSnapshot（记录事快照）' 
 - 异常分类与恢复策略：指数退避 + 熔断器 + 降级策略生效
 - 结构化日志：`OperationId`/`DeviceName` 上下文贯穿关键路径；JSON 日志可供 `LogQueryHelper` 分析
 - Serilog 统一接入 DI：不再出现“日志只有启动行”的问题
+
+  
+ ### 20.6 当前实际完成情况与待优化提醒（2026-07-08 补充）
+
+**当前代码实际情况确认：**
+
+经过对 GitHub 仓库最新代码的检查，C 阶段四项优化的实际落地情况如下：
+
+- `HealthMetricsService` 已实现并正常运行，每 30 秒输出一次包含设备级和系统级指标的健康报告，格式清晰、内容丰富。
+- 优雅停止（`Worker.StopAsync`）、异常分类处理框架、结构化日志（`OperationId` + `LogContext`）均已基本完成并集成。
+- InfluxDB Client 的资源释放机制已通过 `InfluxDbCleanupService` 实现。
+
+**待完善提醒（暴露健康指标接口）：**
+
+目前健康指标主要通过日志输出，**尚未提供可供外部系统调用的接口**。为后续前端 Dashboard、Web API 或第三方监控系统使用，建议后续补充以下内容：
+
+1. 新增 `IHealthMetricsService` 接口，定义获取当前健康指标的方法（例如 `GetSystemHealth()`、`GetDeviceHealth(string deviceName)`）。
+2. 让 `HealthMetricsService` 实现该接口，并注册为 `Singleton`。
+3. 在需要的地方（如未来新增的 Web API Controller）通过依赖注入获取健康数据。
+4. 可考虑增加一个轻量级的 HTTP Endpoint（或通过 SignalR 推送），返回当前健康快照，方便前端实时展示系统状态。
+
+此项工作不属于 C 阶段的必须完成项，但属于系统生产化后的重要可观测性增强，建议在进入 B 阶段（工件关联）前或 B 阶段中期安排实施。
+
+## 21. B阶段规划：通用产品/工件管理与关联（2026-07-08 新增）
+
+### 21.1 B阶段目标
+
+B阶段的核心目标是构建一个**具备较强通用性和扩展性**的产品/工件管理模块，实现采集数据与生产对象的可追溯绑定。
+
+**关键约束与设计原则：**
+- 系统未来可能扩展到多条产线，不同产线对“产品/工件”的定义差异可能较大。
+- 产品管理模块不能硬编码“批号-型号-焊缝号”这类固定字段，必须支持灵活扩展。
+- 产品（工件）应能**独立于主会话存在**，RecordingWindow 和 EventSnapshot 也可以直接绑定产品，以应对未来业务的不确定性。
+
+### 21.2 主会话策略确认
+
+- **一个设备同一时间只允许存在一个活跃的主会话（MainSession）**。
+- 不同设备之间可以同时存在多个主会话，互不影响。
+- 该策略与当前 `EventTriggerEngine` 中的实现保持一致（按 `DeviceName` 维度判断）。
+
+### 21.3 产品管理模块设计思路（通用性优先）
+
+为支持多产线和未来扩展，产品管理模块采用以下设计思路：
+
+#### 核心设计原则
+- **产品类型与产品实例分离**：通过 `product_types` 定义不同产线的产品结构。
+- **属性动态化**：使用 `product_attribute_definitions` + `product_attribute_values` 实现灵活属性存储，避免硬编码字段。
+- **绑定关系轻量化**：`production_cycle_sessions` 和 `event_snapshots` 只存储 `product_id`，通过关联获取完整产品信息。
+- **产品可独立绑定**：产品不仅可以绑定到主会话（ProductionCycleSession），也可以直接绑定到 RecordingWindow 和 EventSnapshot，满足未来复杂业务场景。
+
+#### 推荐表结构思路
+
+```sql
+-- 产品类型定义（不同产线可定义不同产品结构）
+product_types (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    name VARCHAR(100) NOT NULL,
+    description VARCHAR(500),
+    line_name VARCHAR(100),           -- 所属产线
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 产品属性定义（该产品类型包含哪些属性）
+product_attribute_definitions (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    product_type_id BIGINT NOT NULL,
+    attribute_key VARCHAR(100) NOT NULL,     -- 如：batch_no, model, weld_seam_no, serial_no
+    attribute_name VARCHAR(100) NOT NULL,    -- 中文展示名称
+    data_type VARCHAR(50) DEFAULT 'string',  -- string/int/decimal/datetime
+    is_required TINYINT(1) DEFAULT 0,
+    display_order INT DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 产品实例（具体的一次生产工件）
+products (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    product_type_id BIGINT NOT NULL,
+    product_code VARCHAR(100),               -- 可选的业务唯一编码
+    status VARCHAR(50) DEFAULT 'Running',
+    start_time DATETIME,
+    end_time DATETIME,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 产品的动态属性值
+product_attribute_values (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    product_id BIGINT NOT NULL,
+    attribute_definition_id BIGINT NOT NULL,
+    attribute_value VARCHAR(500),
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+### 21.4 绑定关系设计
+
+- `production_cycle_sessions` 增加 `product_id` 字段（可为空，支持产品独立存在）。
+- `event_snapshots` 增加 `product_id` 字段（支持 RecordingWindow / EventSnapshot 直接绑定产品）。
+- 一个产品可以同时被主会话和多个 RecordingWindow 引用。
+- 通过 `product_id` 可向上追溯产品类型、属性定义和具体属性值。
+
+### 21.5 B阶段实施计划（建议顺序）
+
+| 子阶段 | 内容 | 说明 |
+|--------|------|------|
+| B1 | 产品管理基础表结构设计与 Entity 创建 | `product_types`、`product_attribute_definitions`、`products`、`product_attribute_values` |
+| B2 | `ProductionCycleSession` 与产品关联 | 在 `production_cycle_sessions` 表增加 `product_id` 字段及相关逻辑 |
+| B3 | RecordingWindow / EventSnapshot 支持直接绑定产品 | 修改 `EventSnapshotEntity` 及相关创建逻辑 |
+| B4 | 产品属性读写服务封装 | 提供通用的产品属性查询与写入接口 |
+| B5 | 主会话与 RecordingWindow 启动时产品绑定逻辑 | 在触发规则或业务事件中支持传入/创建产品 |
+| B6 | 数据查询与追溯能力 | 支持按产品维度查询 InfluxDB 和 MySQL 中的历史数据 |
+
+### 21.6 设计亮点与扩展性考虑
+
+- 产品模型不绑定具体业务字段，未来无论产线使用“批号-型号-焊缝号”还是“工单号+序列号”，都能通过属性定义灵活支持。
+- 支持产品独立于主会话存在，RecordingWindow 可直接绑定产品，满足复杂过程记录需求。
+- 为后续多产线部署、产品追溯报表、焊缝级安全范围配置等功能奠定基础。
