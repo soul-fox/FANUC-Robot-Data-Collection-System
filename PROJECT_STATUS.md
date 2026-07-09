@@ -695,3 +695,24 @@ COMMENT 'MainSession（启动主会话） / EventSnapshot（记录事快照）' 
 - 异常分类与恢复策略：指数退避 + 熔断器 + 降级策略生效
 - 结构化日志：`OperationId`/`DeviceName` 上下文贯穿关键路径；JSON 日志可供 `LogQueryHelper` 分析
 - Serilog 统一接入 DI：不再出现“日志只有启动行”的问题
+
+- ### 20.6 当前实际完成情况与待优化提醒（2026-07-08 补充）
+
+**当前代码实际情况确认：**
+
+经过对 GitHub 仓库最新代码的检查，C 阶段四项优化的实际落地情况如下：
+
+- `HealthMetricsService` 已实现并正常运行，每 30 秒输出一次包含设备级和系统级指标的健康报告，格式清晰、内容丰富。
+- 优雅停止（`Worker.StopAsync`）、异常分类处理框架、结构化日志（`OperationId` + `LogContext`）均已基本完成并集成。
+- InfluxDB Client 的资源释放机制已通过 `InfluxDbCleanupService` 实现。
+
+**待完善提醒（暴露健康指标接口）：**
+
+目前健康指标主要通过日志输出，**尚未提供可供外部系统调用的接口**。为后续前端 Dashboard、Web API 或第三方监控系统使用，建议后续补充以下内容：
+
+1. 新增 `IHealthMetricsService` 接口，定义获取当前健康指标的方法（例如 `GetSystemHealth()`、`GetDeviceHealth(string deviceName)`）。
+2. 让 `HealthMetricsService` 实现该接口，并注册为 `Singleton`。
+3. 在需要的地方（如未来新增的 Web API Controller）通过依赖注入获取健康数据。
+4. 可考虑增加一个轻量级的 HTTP Endpoint（或通过 SignalR 推送），返回当前健康快照，方便前端实时展示系统状态。
+
+此项工作不属于 C 阶段的必须完成项，但属于系统生产化后的重要可观测性增强，建议在进入 B 阶段（工件关联）前或 B 阶段中期安排实施。
