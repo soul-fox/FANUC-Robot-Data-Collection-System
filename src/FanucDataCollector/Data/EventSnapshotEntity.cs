@@ -4,6 +4,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using System.ComponentModel.DataAnnotations.Schema;
+using FanucDataCollector.Data.Entities;
 
 namespace FanucDataCollector.Data
 {
@@ -47,5 +48,11 @@ namespace FanucDataCollector.Data
 
         [Column("created_at")]
         public DateTime CreatedAt { get; set; }
+
+        //新增产品关联
+        public long? ProductId { get; set; }
+
+        // 导航属性
+        public Product? Product { get; set; }
     }
 }

@@ -1,5 +1,7 @@
 ﻿using FanucDataCollector.Data;
 using FanucDataCollector.Services.Monitoring;
+using FanucDataCollector.Services.Product;
+using FanucDataCollector.Services.Session;
 using FanucDataCollector.Services.TimeSeries;
 using InfluxDB.Client;
 using Microsoft.EntityFrameworkCore;
@@ -40,12 +42,15 @@ namespace FanucDataCollector.Services.Events
 
         private readonly InfluxDBOptions? _influxOptions;
 
+        private readonly IActiveSessionStore _activeSessionStore;
+
         public EventTriggerEngine(
             IEventPublisher publisher,
             ILogger<EventTriggerEngine> logger,
             IServiceScopeFactory scopeFactory,
             LogContextService logContext,  // 新增
             HealthMetricsService healthMetrics,  // 新增
+            IActiveSessionStore activeSessionStore,  // 新增
             InfluxDB.Client.InfluxDBClient? inflxClient = null,
             InfluxDBOptions? influxOptions = null)
         {
@@ -55,6 +60,7 @@ namespace FanucDataCollector.Services.Events
             _influxClient = inflxClient;
             _influxOptions = influxOptions;
             _healthMetrics = healthMetrics;
+            _activeSessionStore = activeSessionStore;
 
             // 从接口获取 InMemoryEventPublisher 的 Reader
             if (publisher is InMemoryEventPublisher inMemoryPublisher)
@@ -325,7 +331,7 @@ namespace FanucDataCollector.Services.Events
                     if (existingSession == null)
                     {
                         // 启动新会话
-                        await CreateNewSessionAsync(signalEvent, rule);
+                        await CreateNewSessionAsync(signalEvent, rule, productId: null);
                     }
                     else
                     {
@@ -382,7 +388,7 @@ namespace FanucDataCollector.Services.Events
         /// <summary>
         /// 创建新会话（同时写入数据库）
         /// </summary>
-        private async Task CreateNewSessionAsync(SignalChangedEvent signalEvent, TriggerRule rule)
+        private async Task CreateNewSessionAsync(SignalChangedEvent signalEvent, TriggerRule rule, long? productId = null)
         {
             string sessionId = Guid.NewGuid().ToString("N");
 
@@ -425,7 +431,8 @@ namespace FanucDataCollector.Services.Events
                     StartTime = DateTime.UtcNow,
                     Status = "Running",
                     TimeoutSeconds = rule.SessionTimeoutSeconds,
-                    Description = $"由信号 {signalEvent.SignalName} 触发"
+                    Description = $"由信号 {signalEvent.SignalName} 触发",
+                    ProductId = productId // 新增，支持直接绑定产品
                 };
 
                 await dbContext.ProductionCycleSessions.AddAsync(entity);
@@ -474,6 +481,9 @@ namespace FanucDataCollector.Services.Events
             public string TriggerSignalName { get; set; } = string.Empty;
             public DateTime StartTime { get; set; }
             public List<long> RecordSignalConfigIds { get; set; } = new();
+
+            //新增，支持直接绑定产品
+            public long? ProductId { get; set; }
         }
 
         /// <summary>
@@ -524,7 +534,7 @@ namespace FanucDataCollector.Services.Events
         /// <summary>
         /// 开始 Recording Window（支持独立启动，不再强制依赖 MainSession）
         /// </summary>
-        private async Task StartRecordingWindowAsync(SignalChangedEvent signalEvent, TriggerRule rule)
+        private async Task StartRecordingWindowAsync(SignalChangedEvent signalEvent, TriggerRule rule, long? productId = null)
         {
             using var windowContext = _logContext.BeginOperation("RecordingWindowStart", signalEvent.DeviceName, new Dictionary<string, object>
             {
@@ -537,11 +547,20 @@ namespace FanucDataCollector.Services.Events
                 using var scope = _scopeFactory.CreateScope();
                 var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
 
+                // 添加产品绑定服务，用于获取当前设备产品的ID（如果有的话），以便在创建 Recording Window 时关联产品
+                var bindingService = scope.ServiceProvider.GetRequiredService<IProductBindingServics>();
+
                 // 查询当前是否有活跃主会话（可选关联）
                 var activeSession = _activeSessions.Values
                     .FirstOrDefault(s => s.DeviceName.Equals(signalEvent.DeviceName, StringComparison.OrdinalIgnoreCase));
 
                 string sessionId = activeSession?.SessionId ?? string.Empty;
+
+                // 如果没有传入 productId，则尝试从当前设备的主会话继承
+                if (!productId.HasValue)
+                {
+                    productId = await bindingService.GetCurrentProductIdByDeviceAsync(signalEvent.DeviceName);
+                }
 
                 // 在 event_snapshots 表中创建一条 Recording Window 记录
                 var entity = new EventSnapshotEntity
@@ -553,7 +572,8 @@ namespace FanucDataCollector.Services.Events
                     EventType = "ProcessRecording",
                     TriggerSignalName = signalEvent.SignalName,
                     StartTimestamp = DateTime.UtcNow,
-                    Description = $"Recording Window triggered by {signalEvent.SignalName}"
+                    Description = $"Recording Window triggered by {signalEvent.SignalName}",
+                    ProductId = productId //新增产品支持
                 };
 
                 await dbContext.EventSnapshots.AddAsync(entity);
@@ -566,7 +586,8 @@ namespace FanucDataCollector.Services.Events
                     SessionId = sessionId,
                     DeviceName = signalEvent.DeviceName,
                     TriggerSignalName = signalEvent.SignalName,
-                    StartTime = DateTime.UtcNow
+                    StartTime = DateTime.UtcNow,
+                    ProductId = productId //新增产品支持
                 };
 
                 // 解析 record_signals

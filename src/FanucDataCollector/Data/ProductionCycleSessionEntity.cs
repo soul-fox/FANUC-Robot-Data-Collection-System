@@ -4,6 +4,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using System.ComponentModel.DataAnnotations.Schema;
+using FanucDataCollector.Data.Entities;
 
 
 namespace FanucDataCollector.Data
@@ -60,5 +61,13 @@ namespace FanucDataCollector.Data
 
         [Column("updated_at")]
         public DateTime UpdatedAt { get; set; }
+
+        //新增产品关联
+        public long? ProductId { get; set; }
+
+        /// <summary>
+        /// 导航属性：关联的产品实体。此属性用于表示生产周期会话与特定产品之间的关系。它是一个可空的导航属性，允许在需要时访问相关的产品信息。
+        /// </summary>
+        public Product? Product { get; set; }
     }
 }

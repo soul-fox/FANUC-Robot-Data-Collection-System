@@ -195,3 +195,79 @@ ADD COLUMN `trigger_operator` VARCHAR(20) NULL
 COMMENT 'GreaterThan, LessThan, Equals, Between, RisingEdge, FallingEdge 等' AFTER `rule_purpose`,
 ADD COLUMN `trigger_threshold` VARCHAR(100) NULL 
 COMMENT '触发阈值（配合 trigger_operator 使用）' AFTER `trigger_operator`;
+
+
+
+-- 2026年7月9日新增产品相关表结构，用于支持不同产线的产品类型定义，产品属性定义，以及具体产品实例和属性值的存储
+-- ----------------------------
+-- 产品类型定义（不同产线可自定义产品结构）
+-- ----------------------------
+CREATE TABLE `product_types` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `name` VARCHAR(100) NOT NULL COMMENT '产品类型名称（如：焊接工件、组装件）',
+  `description` VARCHAR(500) NULL,
+  `line_name` VARCHAR(100) NULL COMMENT '所属产线',
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='产品类型定义表';
+
+-- ----------------------------
+-- 产品属性定义（该产品类型包含哪些可配置属性）
+-- ----------------------------
+CREATE TABLE `product_attribute_definitions` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `product_type_id` BIGINT NOT NULL,
+  `attribute_key` VARCHAR(100) NOT NULL COMMENT '属性Key（如：batch_no, model, weld_seam_no）',
+  `attribute_name` VARCHAR(100) NOT NULL COMMENT '属性中文名称',
+  `data_type` VARCHAR(50) NOT NULL DEFAULT 'string' COMMENT 'string/int/decimal/datetime',
+  `is_required` TINYINT(1) NOT NULL DEFAULT 0,
+  `display_order` INT NOT NULL DEFAULT 0,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_product_type` (`product_type_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='产品属性定义表';
+
+-- ----------------------------
+-- 产品实例（具体的一次生产工件）
+-- ----------------------------
+CREATE TABLE `products` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `product_type_id` BIGINT NOT NULL,
+  `product_code` VARCHAR(100) NULL COMMENT '业务唯一编码（可选）',
+  `status` VARCHAR(50) NOT NULL DEFAULT 'Running',
+  `start_time` DATETIME NULL,
+  `end_time` DATETIME NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_product_type` (`product_type_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='产品实例表';
+ 
+-- ----------------------------
+-- 产品的动态属性值
+-- ----------------------------
+CREATE TABLE `product_attribute_values` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `product_id` BIGINT NOT NULL,
+  `attribute_definition_id` BIGINT NOT NULL,
+  `attribute_value` VARCHAR(500) NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_product` (`product_id`),
+  KEY `idx_definition` (`attribute_definition_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='产品属性值表';
+
+
+
+-- ----------------------------
+-- 为 production_cycle_sessions 增加 product_id
+-- ----------------------------
+ALTER TABLE `production_cycle_sessions` 
+ADD COLUMN `product_id` BIGINT NULL AFTER `device_config_id`,
+ADD INDEX `idx_product_id` (`product_id`);
+
+-- ----------------------------
+-- 为 event_snapshots 增加 product_id
+-- ----------------------------
+ALTER TABLE `event_snapshots` 
+ADD COLUMN `product_id` BIGINT NULL AFTER `signal_config_id`,
+ADD INDEX `idx_product_id` (`product_id`);

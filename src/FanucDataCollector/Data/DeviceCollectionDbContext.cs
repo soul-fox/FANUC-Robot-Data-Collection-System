@@ -1,11 +1,13 @@
-﻿using System;
+﻿using FanucDataCollector.Data.Configurations;
+using FanucDataCollector.Data.Entities;
+using FanucDataCollector.Options;
+using FanucDataCollector.Options.Fanuc;
+using Microsoft.EntityFrameworkCore;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
-using FanucDataCollector.Options;
-using FanucDataCollector.Options.Fanuc;
-using Microsoft.EntityFrameworkCore;
 
 namespace FanucDataCollector.Data
 {
@@ -33,6 +35,18 @@ namespace FanucDataCollector.Data
 
         // 事件快照表
         public DbSet<EventSnapshotEntity> EventSnapshots { get; set; }
+
+        // 新增：产品类型、产品属性定义、产品、产品属性值
+        public DbSet<ProductType> ProductTypes { get; set; }
+
+        // 新增：产品属性定义、产品、产品属性值
+        public DbSet<ProductAttributeDefinition> ProductAttributeDefinitions { get; set; }
+
+        // 新增：产品、产品属性值
+        public DbSet<Product> Products { get; set; }
+
+        // 新增：产品属性值
+        public DbSet<ProductAttributeValue> ProductAttributeValues { get; set; }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {

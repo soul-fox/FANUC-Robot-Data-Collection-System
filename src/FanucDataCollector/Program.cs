@@ -4,6 +4,8 @@ using FanucDataCollector.Services;
 using FanucDataCollector.Services.Events;
 using FanucDataCollector.Services.Fanuc;
 using FanucDataCollector.Services.Monitoring;
+using FanucDataCollector.Services.Product;
+using FanucDataCollector.Services.Session;
 using FanucDataCollector.Services.TimeSeries;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -96,6 +98,10 @@ namespace FanucDataCollector
                 // ==================== 新增：上下文日志 ====================
                 builder.Services.AddSingleton<LogContextService>();
 
+                // ==================== 新增：产品绑定服务 ====================
+                builder.Services.AddScoped<IProductBindingServics, ProductBindingService>();
+
+                builder.Services.AddSingleton<IActiveSessionStore, ActiveSessionStore>();
                 // 注册 Worker 服务
                 builder.Services.AddHostedService<Worker>();
 
