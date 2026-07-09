@@ -556,3 +556,131 @@ COMMENT 'MainSession（启动主会话） / EventSnapshot（记录事快照）' 
 - 归档数据可直接用于后续分析和追溯
 
 为后续进入 C 阶段（系统稳定性与生产化）奠定了良好基础。
+
+20. Monitoring 可观测性与稳定性增强（四项优化落地）（2026-07-08 更新）
+本章记录近期针对系统“可观测性 + 稳定性 + 运维友好性”的四项关键优化，重点覆盖 Monitoring 模块及其配套文件（Worker / Program / Fanuc / TimeSeries / Events）。
+
+20.1 健康检查与运行时指标增强（✅已完成）
+目标：将原先“每 30 秒输出一次状态日志”升级为可用于现场长期运行的健康报告，覆盖连接、写入、异常、系统资源等关键指标，并且保证线程安全。
+
+实现内容：
+
+新增/完善 HealthMetricsService : BackgroundService，每 30 秒输出一次健康报告，并在服务停止时输出最终报告（StopAsync）。
+指标覆盖（设备级）：
+连接状态（是否连接、最近连接/断开时间）
+重连尝试次数、重连成功次数
+采集周期次数、采集点数
+写入点数、写入失败次数、写入成功率（WriteSuccessRate）
+异常总数、最近异常时间/消息
+会话统计：活跃主会话数、活跃 RecordingWindow 数
+指标覆盖（系统级）：
+WorkingSet / PrivateMemory / GC Memory
+CPU 使用率（基于 TotalProcessorTime 差值的简化计算）
+线程数、句柄数
+GC Gen0/1/2 收集次数、运行时长（Uptime）
+线程安全与工程化：
+
+DeviceHealthMetrics 使用 Interlocked 做计数原子更新，避免多设备并发采集下的竞态问题。
+会话统计补齐：
+
+UpdateSessionStats() 已落地配套更新逻辑：在 EventTriggerEngine 的会话/窗口创建与结束路径中更新健康指标，确保报告中的“活跃会话/窗口数”真实有效（不再恒为 0）。
+相关文件：
+
+Services/Monitoring/HealthMetrics.cs
+Services/Monitoring/HealthMetricsService.cs
+（配套更新）Services/Events/EventTriggerEngine.cs
+20.2 优雅停止与资源释放（✅已完成）
+目标：服务停止时做到“不留僵尸连接、不丢关键会话数据、资源可回收”，避免现场运行中频繁启停导致数据状态异常。
+
+实现内容：
+
+Worker.StopAsync() 增强为完整的优雅停止流程（带超时保护）：
+
+触发链式取消令牌 _linkedCts.Cancel() 通知所有采集任务退出
+等待采集任务结束（设置最大等待时间，避免卡死）
+停止事件引擎并归档会话：调用 EventTriggerEngine.StopAsync()
+结束所有 Running 会话（写 MySQL：production_cycle_sessions）
+结束所有 RecordingWindow（归档到 event_snapshots）
+断开全部机器人连接：FanucRobotManager.DisconnectAll()
+等待写入队列处理（预留时间，避免最后一批数据丢失）
+调用基类 base.StopAsync() 完成 Host 清理
+InfluxDB 资源释放：
+
+InfluxDbCleanupService : IHostedService 在 StopAsync 中 Dispose InfluxDBClient，确保进程退出时连接正确释放。
+Program 生命周期钩子修复（关键稳定性点）：
+
+IHostApplicationLifetime.ApplicationStopping.Register(...) 回调只能是同步 Action，不能直接用 async () => await ...（不会被等待）。
+已改为同步等待方式（例如 GetAwaiter().GetResult()），确保停止流程真的执行完再退出。
+相关文件：
+
+Worker.cs
+Services/Events/EventTriggerEngine.cs
+Services/Fanuc/FanucRobotManager.cs
+Services/Fanuc/FanucCommunication.cs
+Services/TimeSeries/InfluxDbCleanupService.cs
+Program.cs
+20.3 异常分类与恢复策略优化（✅已完成）
+目标：将“遇到异常只打日志”升级为“可恢复、可降级、可熔断”的生产级策略，满足长时间在线运行要求。
+
+实现内容：
+
+完整异常体系（带严重程度 Severity + 建议策略 SuggestedRecovery）：
+连接类：InitialConnectionFailedException / ConnectionLostException / ConnectionTimeoutException
+读取类：SignalReadFailedException / DataValidationException
+写入类：InfluxDbUnreachableException / BatchTooLargeException
+数据库类：DatabasePoolExhaustedException
+配置类：ConfigurationException
+ExceptionHandlingService：
+记录连续失败次数（按设备 + 异常类型）
+按严重程度触发不同阈值的熔断器（Circuit Breaker）
+指数退避（Exponential Backoff）统一计算重试等待时间
+将非分类异常 Wrap 为 CollectorException（便于统一策略）
+FanucCollector 中已接入：
+初始连接失败：可重试或停止（依策略）
+信号读取失败：可忽略/降级（跳过该信号）
+InfluxDB 写入失败：按连续失败次数自动退避/降级，并记录健康指标
+工程化修复：日志注入一致性
+
+修复 FanucRobotManager 手动 new LoggerFactory() 的做法（可能绕过 Serilog 且存在资源管理隐患），改为 DI 注入 ILogger<FanucCommunication>，保证日志统一走 Serilog 管线。
+相关文件：
+
+Exceptions/CollectorExceptions.cs
+Services/Monitoring/ExceptionHandlingService.cs
+Services/Fanuc/FanucCollector.cs
+Services/Fanuc/FanucRobotManager.cs
+Services/TimeSeries/InfluxDbWriter.cs
+20.4 结构化日志与上下文增强（✅已完成）
+目标：让现场排障从“翻文本日志”升级为“按 OperationId / Device / EventId 精准追踪”，并为后续自动化分析（统计、告警、追溯）打基础。
+
+实现内容：
+
+LogContextService + OperationContext：
+自动生成 OperationId（取 GUID 前 12 位，便于人工阅读）
+支持嵌套上下文 BeginNestedOperation（带 ParentOperationId）
+关键路径覆盖：设备采集、采集周期、单信号读取、InfluxDB 写入、会话启动/结束、窗口启动/结束
+支持 Success/Failure 打点（ElapsedMs、ErrorType、ErrorMessage、业务指标等）
+LogEvents 常量（事件 ID）：
+连接、采集、写入、会话、异常、系统事件均有分类编号，便于过滤/统计
+Serilog 输出模板已包含关键字段（OpId / DeviceName）：
+控制台模板包含 {OperationId}
+文件模板包含 [OpId:{OperationId}] [Device:{DeviceName}]
+增加 JSON 日志文件（CompactJsonFormatter）：
+解决 LogQueryHelper 读取 JSON 日志的前置条件（否则解析永远失败）
+形成“一份可读文本日志 + 一份可机器分析 JSON 日志”的双轨方案
+关键修复：Serilog 接入 DI
+
+之前出现“日志文件只有启动行”的根因是 Serilog 未接入 DI 容器，导致 ILogger<T> 不走 Serilog。
+已在 Program.cs 中通过 builder.Services.AddSerilog(...) 完成统一集成，后续 Worker / Collector / Engine 的日志全部可落盘。
+相关文件：
+
+Services/Monitoring/LogContextService.cs
+Services/Monitoring/LogQueryHelper.cs
+appsettings.json（新增 JSON Sink）
+Program.cs（AddSerilog 集成）
+（覆盖关键路径）Services/Fanuc/FanucCollector.cs、Services/Events/EventTriggerEngine.cs
+20.5 本章对应的“完成确认清单”（用于验收）
+ 健康报告 30 秒周期输出，包含写入成功率/异常/连接/系统资源等指标
+ StopAsync 可优雅关闭：停止采集任务、停止事件引擎归档会话、断开机器人、释放 InfluxDB
+ 异常分类与恢复策略：指数退避 + 熔断器 + 降级策略生效
+ 结构化日志：OperationId/DeviceName 上下文贯穿关键路径；JSON 日志可供 LogQueryHelper 分析
+ Serilog 统一接入 DI：不再出现“日志只有启动行”的问题
