@@ -557,15 +557,15 @@ COMMENT 'MainSession（启动主会话） / EventSnapshot（记录事快照）' 
 
 为后续进入 C 阶段（系统稳定性与生产化）奠定了良好基础。
 
-20. Monitoring 可观测性与稳定性增强（四项优化落地）（2026-07-08 更新）
-本章记录近期针对系统“可观测性 + 稳定性 + 运维友好性”的四项关键优化，重点覆盖 Monitoring 模块及其配套文件（Worker / Program / Fanuc / TimeSeries / Events）。
+## 20. Monitoring 可观测性与稳定性增强（四项优化落地）（2026-07-08 更新）
+- 本章记录近期针对系统“可观测性 + 稳定性 + 运维友好性”的四项关键优化，重点覆盖 Monitoring 模块及其配套文件（Worker / Program / Fanuc / TimeSeries / Events）。
 
-20.1 健康检查与运行时指标增强（✅已完成）
-目标：将原先“每 30 秒输出一次状态日志”升级为可用于现场长期运行的健康报告，覆盖连接、写入、异常、系统资源等关键指标，并且保证线程安全。
+### 20.1 健康检查与运行时指标增强（✅已完成）
+- 目标：将原先“每 30 秒输出一次状态日志”升级为可用于现场长期运行的健康报告，覆盖连接、写入、异常、系统资源等关键指标，并且保证线程安全。
 
-实现内容：
+### 实现内容：
 
-新增/完善 HealthMetricsService : BackgroundService，每 30 秒输出一次健康报告，并在服务停止时输出最终报告（StopAsync）。
+1. 新增/完善 HealthMetricsService : BackgroundService，每 30 秒输出一次健康报告，并在服务停止时输出最终报告（StopAsync）。
 指标覆盖（设备级）：
 连接状态（是否连接、最近连接/断开时间）
 重连尝试次数、重连成功次数
@@ -589,7 +589,7 @@ UpdateSessionStats() 已落地配套更新逻辑：在 EventTriggerEngine 的会
 Services/Monitoring/HealthMetrics.cs
 Services/Monitoring/HealthMetricsService.cs
 （配套更新）Services/Events/EventTriggerEngine.cs
-20.2 优雅停止与资源释放（✅已完成）
+### 20.2 优雅停止与资源释放（✅已完成）
 目标：服务停止时做到“不留僵尸连接、不丢关键会话数据、资源可回收”，避免现场运行中频繁启停导致数据状态异常。
 
 实现内容：
@@ -619,7 +619,8 @@ Services/Fanuc/FanucRobotManager.cs
 Services/Fanuc/FanucCommunication.cs
 Services/TimeSeries/InfluxDbCleanupService.cs
 Program.cs
-20.3 异常分类与恢复策略优化（✅已完成）
+
+### 20.3 异常分类与恢复策略优化（✅已完成）
 目标：将“遇到异常只打日志”升级为“可恢复、可降级、可熔断”的生产级策略，满足长时间在线运行要求。
 
 实现内容：
@@ -649,7 +650,7 @@ Services/Monitoring/ExceptionHandlingService.cs
 Services/Fanuc/FanucCollector.cs
 Services/Fanuc/FanucRobotManager.cs
 Services/TimeSeries/InfluxDbWriter.cs
-20.4 结构化日志与上下文增强（✅已完成）
+### 20.4 结构化日志与上下文增强（✅已完成）
 目标：让现场排障从“翻文本日志”升级为“按 OperationId / Device / EventId 精准追踪”，并为后续自动化分析（统计、告警、追溯）打基础。
 
 实现内容：
@@ -678,7 +679,8 @@ Services/Monitoring/LogQueryHelper.cs
 appsettings.json（新增 JSON Sink）
 Program.cs（AddSerilog 集成）
 （覆盖关键路径）Services/Fanuc/FanucCollector.cs、Services/Events/EventTriggerEngine.cs
-20.5 本章对应的“完成确认清单”（用于验收）
+
+### 20.5 本章对应的“完成确认清单”（用于验收）
  健康报告 30 秒周期输出，包含写入成功率/异常/连接/系统资源等指标
  StopAsync 可优雅关闭：停止采集任务、停止事件引擎归档会话、断开机器人、释放 InfluxDB
  异常分类与恢复策略：指数退避 + 熔断器 + 降级策略生效
