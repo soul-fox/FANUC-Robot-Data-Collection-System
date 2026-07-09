@@ -20,6 +20,7 @@ namespace FanucDataCollector.Services.Events
         private readonly ILogger<EventTriggerEngine> _logger;
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly LogContextService _logContext;  // 新增
+        private readonly HealthMetricsService _healthMetrics;
 
         private CancellationTokenSource? _cts;
 
@@ -44,6 +45,7 @@ namespace FanucDataCollector.Services.Events
             ILogger<EventTriggerEngine> logger,
             IServiceScopeFactory scopeFactory,
             LogContextService logContext,  // 新增
+            HealthMetricsService healthMetrics,  // 新增
             InfluxDB.Client.InfluxDBClient? inflxClient = null,
             InfluxDBOptions? influxOptions = null)
         {
@@ -52,6 +54,7 @@ namespace FanucDataCollector.Services.Events
             _logContext = logContext;  // 新增
             _influxClient = inflxClient;
             _influxOptions = influxOptions;
+            _healthMetrics = healthMetrics;
 
             // 从接口获取 InMemoryEventPublisher 的 Reader
             if (publisher is InMemoryEventPublisher inMemoryPublisher)
@@ -436,6 +439,8 @@ namespace FanucDataCollector.Services.Events
                 _logger.LogInformation(LogEvents.SessionStarted,
                     "【会话启动】SessionId={SessionId}, Device={Device}, TriggerSignal={Signal}",
                     sessionId, signalEvent.DeviceName, signalEvent.SignalName);
+
+                UpdateHealthSessionStats(signalEvent.DeviceName);  // ✅ 新增
             }
             catch (Exception ex)
             {
@@ -592,6 +597,8 @@ namespace FanucDataCollector.Services.Events
                     "【Recording Window 开始】SnapshotId={SnapshotId}, Device={Device}, TriggerSignal={Signal}, AssociatedSession={SessionId}, RecordSignals={Count}",
                     entity.Id, signalEvent.DeviceName, signalEvent.SignalName,
                     sessionId == "" ? "无主会话" : sessionId, window.RecordSignalConfigIds.Count);
+
+                UpdateHealthSessionStats(signalEvent.DeviceName);  // ✅ 新增
             }
             catch (Exception ex)
             {
@@ -730,6 +737,8 @@ from(bucket: ""robot_data"")
                 _logger.LogInformation(LogEvents.RecordingWindowEnded,
                     "【Recording Window 结束并归档】SnapshotId={SnapshotId}, Device={Device}, Duration={Duration}s, DataPoints={Count}",
                     window.SnapshotId, window.DeviceName, entity.DurationSeconds, dataPoints.Count);
+
+                UpdateHealthSessionStats(window.DeviceName);  // ✅ 新增
             }
             catch (Exception ex)
             {
@@ -778,6 +787,8 @@ from(bucket: ""robot_data"")
                     _logger.LogInformation(LogEvents.SessionEnded,
                         "【会话结束】SessionId={SessionId}, Device={Device}, TriggerSignal={Signal}, Duration={Duration:F1}s, Reason={Reason}",
                         sessionId, session.DeviceName, session.TriggerSignalName, duration, reason);
+
+                    UpdateHealthSessionStats(session.DeviceName);  // ✅ 新增
                 }
                 catch (Exception ex)
                 {
@@ -813,6 +824,20 @@ from(bucket: ""robot_data"")
             return _activeRecordingWindows.Values
                 .Where(w => w.DeviceName.Equals(deviceName, StringComparison.OrdinalIgnoreCase))
                 .ToList();
+        }
+
+        // ✅ 新增：统一更新会话统计到健康指标
+        // 避免在4个地方重复写相同的统计逻辑
+        private void UpdateHealthSessionStats(string deviceName)
+        {
+            int activeSessions = _activeSessions.Values
+                .Count(s => s.DeviceName.Equals(deviceName, StringComparison.OrdinalIgnoreCase));
+
+            int activeWindows = _activeRecordingWindows.Values
+                .Count(w => w.DeviceName.Equals(deviceName, StringComparison.OrdinalIgnoreCase));
+
+            // 注入 HealthMetricsService 后调用（见第二步）
+            _healthMetrics.UpdateSessionStats(deviceName, activeSessions, activeWindows);
         }
 
         public void Stop()

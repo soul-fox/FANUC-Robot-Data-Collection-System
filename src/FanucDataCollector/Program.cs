@@ -1,4 +1,4 @@
-using FanucDataCollector.Data;
+ï»¿using FanucDataCollector.Data;
 using FanucDataCollector.Options;
 using FanucDataCollector.Services;
 using FanucDataCollector.Services.Events;
@@ -14,33 +14,36 @@ namespace FanucDataCollector
 {
     public class Program
     {
-        public static void Main(string[] args)
+        public static async Task Main(string[] args)
         {
 
             var builder = Host.CreateApplicationBuilder(args);
 
 
-            // ==================== Serilog ÅäÖÃ ====================
-            // ´Ó appsettings.json ¶ÁÈ¡ Serilog ÅäÖÃ
-            Log.Logger = new LoggerConfiguration()
-                .ReadFrom.Configuration(builder.Configuration)
-                .Enrich.FromLogContext()
-                .CreateLogger();
+            // ==================== Serilog é…ç½® ====================
+            // ä» appsettings.json è¯»å– Serilog é…ç½®
+            builder.Services.AddSerilog((services, loggerConfiguration) =>
+            {
+                loggerConfiguration
+                    .ReadFrom.Configuration(builder.Configuration)
+                    .Enrich.FromLogContext();
+            });
+            // âœ… DI å®¹å™¨ä¸­çš„ ILogger<T> ç°åœ¨ä½¿ç”¨ Serilog
 
             try
             {
-                Log.Information("=== FanucDataCollector ·şÎñÆô¶¯ ===");
+                Log.Information("=== FanucDataCollector æœåŠ¡å¯åŠ¨ ===");
 
-                // ==================== ×¢²á·şÎñ ====================
+                // ==================== æ³¨å†ŒæœåŠ¡ ====================
 
-                // ==================== ÊÂ¼ş×ÜÏß×¢²á ====================
+                // ==================== äº‹ä»¶æ€»çº¿æ³¨å†Œ ====================
                 builder.Services.AddSingleton<IEventPublisher, InMemoryEventPublisher>();
                 builder.Services.AddSingleton<EventTriggerEngine>();
 
-                // ==================== InfluxDB ÅäÖÃ ====================
+                // ==================== InfluxDB é…ç½® ====================
                 builder.Services.Configure<InfluxDBOptions>(builder.Configuration.GetSection("InfluxDB"));
 
-                // ==================== ×¢²á InfluxDBClient£¨¹© EventTriggerEngine ²éÑ¯ Recording Window Êı¾İÊ¹ÓÃ£© ====================
+                // ==================== æ³¨å†Œ InfluxDBClientï¼ˆä¾› EventTriggerEngine æŸ¥è¯¢ Recording Window æ•°æ®ä½¿ç”¨ï¼‰ ====================
                 var influxOptions = builder.Configuration.GetSection("InfluxDB").Get<InfluxDBOptions>();
                 if (influxOptions != null && !string.IsNullOrEmpty(influxOptions.Url))
                 {
@@ -50,75 +53,77 @@ namespace FanucDataCollector
                         Org = influxOptions.Organization
                     };
                     var influxClient = new InfluxDB.Client.InfluxDBClient(clientOptions);
-                    builder.Services.AddSingleton(influxClient);   // ×¢²áÎª Singleton£¬¹©²éÑ¯Ê¹ÓÃ
-                    builder.Services.AddSingleton(influxOptions);  //°ÑInfluxDBOptions×¢²áÎªµ¥Àı£¬¹©ÆäËû·şÎñÊ¹ÓÃ
+                    builder.Services.AddSingleton(influxClient);   // æ³¨å†Œä¸º Singletonï¼Œä¾›æŸ¥è¯¢ä½¿ç”¨
+                    builder.Services.AddSingleton(influxOptions);  //æŠŠInfluxDBOptionsæ³¨å†Œä¸ºå•ä¾‹ï¼Œä¾›å…¶ä»–æœåŠ¡ä½¿ç”¨
 
                     builder.Services.AddHostedService<InfluxDbCleanupService>();
                 }
 
-                // ×¢²áÊ±ĞòÊı¾İĞ´Èë·şÎñ£¨µ¥Àı£¬InfluxDB Client ½¨Òé³¤ÆÚ³ÖÓĞ£©
+                // æ³¨å†Œæ—¶åºæ•°æ®å†™å…¥æœåŠ¡ï¼ˆå•ä¾‹ï¼ŒInfluxDB Client å»ºè®®é•¿æœŸæŒæœ‰ï¼‰
                 builder.Services.AddSingleton<ITimeSeriesWriter, InfluxDbWriter>();
 
-                // ==================== Êı¾İ¿âÅäÖÃ ====================
+                // ==================== æ•°æ®åº“é…ç½® ====================
                 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
 
                 builder.Services.AddDbContext<DeviceCollectionDbContext>(options =>
                     options.UseMySql(connectionString,
                         ServerVersion.AutoDetect(connectionString)));
 
-                // ==================== ×¢²á·şÎñ ====================
+                // ==================== æ³¨å†ŒæœåŠ¡ ====================
                 builder.Services.AddScoped<IDeviceConfigurationService, DeviceConfigurationService>();
 
-                // ×¢²á·¢ÄÇ¿Æ»úÆ÷ÈË¹ÜÀíÆ÷£¨µ¥ÀıÄ£Ê½£¬È·±£³¤ÆÚ³ÖÓĞÁ¬½Ó£©
+                // æ³¨å†Œå‘é‚£ç§‘æœºå™¨äººç®¡ç†å™¨ï¼ˆå•ä¾‹æ¨¡å¼ï¼Œç¡®ä¿é•¿æœŸæŒæœ‰è¿æ¥ï¼‰
                 builder.Services.AddSingleton<FanucRobotManager>();
 
-                // ×¢²áÊı¾İ²É¼¯·şÎñ£¨µ¥ÀıÄ£Ê½£©
+                // æ³¨å†Œæ•°æ®é‡‡é›†æœåŠ¡ï¼ˆå•ä¾‹æ¨¡å¼ï¼‰
                 builder.Services.AddSingleton<DeviceCollectorFactory>();
                 builder.Services.AddSingleton<FanucCollector>();
 
-                // ==================== ĞÂÔö£º×¢²á½¡¿µ¼à¿Ø·şÎñ ====================
-                // ËµÃ÷£º
-                // 1. AddSingleton ×¢²áÎªµ¥Àı£¬ÈÃ FanucCollector µÈÆäËû·şÎñ¿ÉÒÔ×¢Èë
-                // 2. AddHostedService ÈÃËü×÷ÎªºóÌ¨·şÎñÔËĞĞ£¨Ã¿30ÃëÊä³ö½¡¿µ±¨¸æ£©
-                // 3. Ê¹ÓÃ provider.GetRequiredService È·±£Á½´Î×¢²áÊ¹ÓÃÍ¬Ò»¸öÊµÀı
+                // ==================== æ–°å¢ï¼šæ³¨å†Œå¥åº·ç›‘æ§æœåŠ¡ ====================
+                // è¯´æ˜ï¼š
+                // 1. AddSingleton æ³¨å†Œä¸ºå•ä¾‹ï¼Œè®© FanucCollector ç­‰å…¶ä»–æœåŠ¡å¯ä»¥æ³¨å…¥
+                // 2. AddHostedService è®©å®ƒä½œä¸ºåå°æœåŠ¡è¿è¡Œï¼ˆæ¯30ç§’è¾“å‡ºå¥åº·æŠ¥å‘Šï¼‰
+                // 3. ä½¿ç”¨ provider.GetRequiredService ç¡®ä¿ä¸¤æ¬¡æ³¨å†Œä½¿ç”¨åŒä¸€ä¸ªå®ä¾‹
                 builder.Services.AddSingleton<HealthMetricsService>();
                 builder.Services.AddHostedService(provider =>
                     provider.GetRequiredService<HealthMetricsService>());
                 // ================================================================
 
-                // ==================== ĞÂÔö£º×¢²áÒì³£´¦Àí·şÎñ ====================
+                // ==================== æ–°å¢ï¼šæ³¨å†Œå¼‚å¸¸å¤„ç†æœåŠ¡ ====================
                 builder.Services.AddSingleton<ExceptionHandlingService>();
                 // ================================================================
 
-                // ==================== ĞÂÔö£ºÉÏÏÂÎÄÈÕÖ¾ ====================
+                // ==================== æ–°å¢ï¼šä¸Šä¸‹æ–‡æ—¥å¿— ====================
                 builder.Services.AddSingleton<LogContextService>();
 
-                // ×¢²á Worker ·şÎñ
+                // æ³¨å†Œ Worker æœåŠ¡
                 builder.Services.AddHostedService<Worker>();
 
                 var host = builder.Build();
 
-                // ==================== Æô¶¯ÊÂ¼ş´¥·¢ÒıÇæ ====================
+                // ==================== å¯åŠ¨äº‹ä»¶è§¦å‘å¼•æ“ ====================
                 var triggerEngine = host.Services.GetRequiredService<EventTriggerEngine>();
                 var lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
                 _ = triggerEngine.StartAsync(lifetime.ApplicationStopping);
 
-                //×¢²áÍ£Ö¹Ê±µÄÇåÀíÂß¼­
+                //æ³¨å†Œåœæ­¢æ—¶çš„æ¸…ç†é€»è¾‘
                 lifetime.ApplicationStopping.Register(async () =>
                 {
-                    await triggerEngine.StopAsync();
+                    Log.Warning("åº”ç”¨ç¨‹åºæ­£åœ¨åœæ­¢ï¼Œè§¦å‘äº‹ä»¶å¼•æ“æ¸…ç†...");
+                    // åŒæ­¥ç­‰å¾…ï¼ˆRegister åªæ¥å— Actionï¼Œä¸æ¥å— Func<Task>ï¼‰
+                    triggerEngine.StopAsync().GetAwaiter().GetResult();
                 });
 
 
-                host.Run();
+                await host.RunAsync();
             }
             catch (Exception ex)
             {
-                Log.Fatal(ex, "·şÎñ·¢ÉúÖÂÃü´íÎó²¢ÖÕÖ¹");
+                Log.Fatal(ex, "æœåŠ¡å‘ç”Ÿè‡´å‘½é”™è¯¯å¹¶ç»ˆæ­¢");
             }
             finally
             {
-                Log.CloseAndFlush(); // È·±£ÈÕÖ¾È«²¿Ğ´Èë
+                Log.CloseAndFlush(); // ç¡®ä¿æ—¥å¿—å…¨éƒ¨å†™å…¥
             }
         }
     }

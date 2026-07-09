@@ -4,6 +4,7 @@ using FanucDataCollector.Services.Fanuc;
 using FanucDataCollector.Services.TimeSeries;
 using FanucDataCollector.Services.Monitoring;  // 新增
 using Microsoft.Extensions.Options;
+using FanucDataCollector.Services.Events;
 
 namespace FanucDataCollector;
 
@@ -15,6 +16,7 @@ public class Worker : BackgroundService
     private readonly ILogger<Worker> _logger;
     private readonly FanucRobotManager _robotManager;           // 新增
     private readonly HealthMetricsService _healthMetrics;       // 新增
+    private readonly EventTriggerEngine _eventTriggerEngine;         // 新增：事件触发引擎
 
     private readonly List<Task> _collectorTasks = new();        // 新增：跟踪所有采集任务
     private CancellationTokenSource? _linkedCts;                // 新增：链式取消令牌
@@ -25,7 +27,8 @@ public class Worker : BackgroundService
         ITimeSeriesWriter timeSeriesWriter,
         ILogger<Worker> logger,
         FanucRobotManager robotManager,                         // 新增
-        HealthMetricsService healthMetrics)                     // 新增
+        HealthMetricsService healthMetrics,                     // 新增
+        EventTriggerEngine eventTriggerEngine)                 // 新增
     {
         _scopeFactory = scopeFactory;
         _factory = factory;
@@ -33,6 +36,7 @@ public class Worker : BackgroundService
         _logger = logger;
         _robotManager = robotManager;                           // 新增
         _healthMetrics = healthMetrics;                         // 新增
+        _eventTriggerEngine = eventTriggerEngine;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -169,6 +173,23 @@ public class Worker : BackgroundService
             else
             {
                 _logger.LogInformation("  ℹ️  无采集任务运行");
+            }
+
+            // ==================== 步骤 1.5：停止事件触发引擎 ====================
+            // ⚠️ 必须在断开机器人连接之前执行
+            // 原因：StopAsync 会将活跃会话写入数据库（Status = "Finished"）
+            //       以及将 Recording Window 数据从 InfluxDB 归档到 MySQL
+            //       如果先断连，这两步的数据库操作可能失败
+            _logger.LogInformation("【步骤 1.5/5】停止事件触发引擎，归档活跃会话...");
+            try
+            {
+                await _eventTriggerEngine.StopAsync();
+                _logger.LogInformation("  ✅ 事件触发引擎已停止，所有会话已归档");
+            }
+            catch (Exception ex)
+            {
+                // 不阻塞后续流程，但要记录异常
+                _logger.LogError(ex, "  ⚠️  事件触发引擎停止时发生异常，部分会话可能未正确归档");
             }
 
             // ==================== 步骤 2：断开所有机器人连接 ====================

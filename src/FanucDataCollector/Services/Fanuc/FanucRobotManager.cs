@@ -16,11 +16,13 @@ namespace FanucDataCollector.Services.Fanuc
         private readonly ILogger<FanucRobotManager> _logger;
         private readonly ConcurrentDictionary<string, FanucCommunication> _robots = new();
         private readonly IConfiguration _configuration;   // 新增
+        private readonly ILogger<FanucCommunication> _communicationLogger;
 
-        public FanucRobotManager(ILogger<FanucRobotManager> logger, IConfiguration configuration)
+        public FanucRobotManager(ILogger<FanucRobotManager> logger, IConfiguration configuration, ILogger<FanucCommunication> communicationLogger)
         {
             _logger = logger;
             _configuration = configuration;
+            _communicationLogger = communicationLogger;
         }
 
         /// <summary>
@@ -30,9 +32,9 @@ namespace FanucDataCollector.Services.Fanuc
         {
             return _robots.GetOrAdd(config.DeviceName, name =>
             {
+                // ✅ 使用 DI 注入的 Logger，走 Serilog 管道，无资源泄漏
                 var communication = new FanucCommunication(
-                    Microsoft.Extensions.Logging.LoggerFactory.Create(b => b.AddConsole())
-                        .CreateLogger<FanucCommunication>(),
+                    _communicationLogger,
                     _configuration);                    // 传入配置
 
                 _logger.LogInformation("已创建机器人通信对象 → {DeviceName} ({IP})", config.DeviceName, config.Ip);
