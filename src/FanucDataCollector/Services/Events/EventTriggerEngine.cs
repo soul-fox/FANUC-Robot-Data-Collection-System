@@ -1,4 +1,5 @@
 ﻿using FanucDataCollector.Data;
+using FanucDataCollector.Services.Fanuc;
 using FanucDataCollector.Services.Monitoring;
 using FanucDataCollector.Services.Product;
 using FanucDataCollector.Services.Session;
@@ -24,13 +25,16 @@ namespace FanucDataCollector.Services.Events
         private readonly LogContextService _logContext;  // 新增
         private readonly HealthMetricsService _healthMetrics;
 
+        //注入共享存储
+        private readonly IActiveSessionStore _activeSessionStore;
+
         private CancellationTokenSource? _cts;
 
         // 缓存触发规则（Key = DeviceName_SignalName）
         private readonly ConcurrentDictionary<string, TriggerRule> _triggerRules = new();
 
-        // 当前活跃会话（Key = sessionId）
-        private readonly ConcurrentDictionary<string, ProcessSession> _activeSessions = new();
+        // 通过共享存储访问
+        private ConcurrentDictionary<string, ProcessSession> _activeSessions => _activeSessionStore.ActiveSessions;
 
         // 记录每个触发信号的上一次值（用于判断上升沿）
         private readonly ConcurrentDictionary<string, bool> _lastTriggerValues = new();
@@ -42,7 +46,7 @@ namespace FanucDataCollector.Services.Events
 
         private readonly InfluxDBOptions? _influxOptions;
 
-        private readonly IActiveSessionStore _activeSessionStore;
+       
 
         public EventTriggerEngine(
             IEventPublisher publisher,
@@ -180,11 +184,20 @@ namespace FanucDataCollector.Services.Events
                             TriggerThreshold = ruleEntity.TriggerThreshold,
                             TriggerValue = ruleEntity.TriggerValue,
                             SessionTimeoutSeconds = ruleEntity.SessionTimeoutSeconds,
-                            RecordSignals = ruleEntity.RecordSignals
+                            RecordSignals = ruleEntity.RecordSignals,
+
+                            // ✅ 新增字段映射
+                            ProductAcquisitionStrategy = ruleEntity.ProductAcquisitionStrategy,
+                            ParameterMapping = ruleEntity.ParameterMapping
                         };
 
                         _triggerRules[key] = triggerRule;
                         loadedCount++;
+
+                        // ✅ 新增：调试日志（临时）
+                        _logger.LogInformation("【触发规则加载】Id={Id}, DeviceName={DeviceName}, SignalName={SignalName}, Strategy={Strategy}",
+                            ruleEntity.Id, deviceConfig.DeviceName, signalConfig.SignalName,
+                            ruleEntity.ProductAcquisitionStrategy ?? "null");
                     }
                 }
 
@@ -255,7 +268,8 @@ namespace FanucDataCollector.Services.Events
                         SessionId = entity.SessionId,
                         DeviceName = entity.DeviceName,
                         TriggerSignalName = entity.StartTriggerSignal ?? "",
-                        StartTime = entity.StartTime
+                        StartTime = entity.StartTime,
+                        ProductId = entity.ProductId  // 新增，恢复产品ID
                     };
 
                     _activeSessions[entity.SessionId] = session;
@@ -330,8 +344,27 @@ namespace FanucDataCollector.Services.Events
 
                     if (existingSession == null)
                     {
-                        // 启动新会话
-                        await CreateNewSessionAsync(signalEvent, rule, productId: null);
+                        // ✅ 场景2：启动会话前，先尝试获取产品
+                        long? productId = null;
+
+                        // ✅ 新增：调试日志
+                        _logger.LogInformation("【调试】准备获取产品，rule.ProductAcquisitionStrategy={Strategy}",
+                            rule.ProductAcquisitionStrategy ?? "null");
+
+                        if (!string.IsNullOrEmpty(rule.ProductAcquisitionStrategy))
+                        {
+                            productId = await AcquireProductIdForMainSessionAsync(signalEvent.DeviceName, rule);
+                            // ✅ 新增：调试日志
+                            _logger.LogInformation("【调试】产品获取结果，ProductId={ProductId}", productId?.ToString() ?? "null");
+                        }
+                        else
+                        {
+                            // ✅ 新增：调试日志
+                            _logger.LogWarning("【调试】rule.ProductAcquisitionStrategy 为空或null，跳过产品获取");
+                        }
+
+                            // 启动新会话（带产品ID）
+                            await CreateNewSessionAsync(signalEvent, rule, productId);
                     }
                     else
                     {
@@ -387,6 +420,7 @@ namespace FanucDataCollector.Services.Events
 
         /// <summary>
         /// 创建新会话（同时写入数据库）
+        /// 支持ProductID参数
         /// </summary>
         private async Task CreateNewSessionAsync(SignalChangedEvent signalEvent, TriggerRule rule, long? productId = null)
         {
@@ -398,7 +432,8 @@ namespace FanucDataCollector.Services.Events
                 ["SessionId"] = sessionId,
                 ["TriggerSignal"] = signalEvent.SignalName,
                 ["RulePurpose"] = rule.RulePurpose,
-                ["TimeoutSeconds"] = rule.SessionTimeoutSeconds
+                ["TimeoutSeconds"] = rule.SessionTimeoutSeconds,
+                ["ProductId"] = productId?.ToString() ?? "null"  // ✅ 新增日志
             });
 
             try
@@ -408,9 +443,11 @@ namespace FanucDataCollector.Services.Events
                     SessionId = sessionId,
                     DeviceName = signalEvent.DeviceName,
                     TriggerSignalName = signalEvent.SignalName,
-                    StartTime = DateTime.UtcNow
+                    StartTime = DateTime.UtcNow,
+                    ProductId = productId //新增：保存产品ID到内存
                 };
 
+                // 现在写入的是共享字典
                 _activeSessions[sessionId] = session;
 
                 // 写入数据库
@@ -432,7 +469,7 @@ namespace FanucDataCollector.Services.Events
                     Status = "Running",
                     TimeoutSeconds = rule.SessionTimeoutSeconds,
                     Description = $"由信号 {signalEvent.SignalName} 触发",
-                    ProductId = productId // 新增，支持直接绑定产品
+                    ProductId = productId // 新增，保存到数据库
                 };
 
                 await dbContext.ProductionCycleSessions.AddAsync(entity);
@@ -445,7 +482,7 @@ namespace FanucDataCollector.Services.Events
 
                 _logger.LogInformation(LogEvents.SessionStarted,
                     "【会话启动】SessionId={SessionId}, Device={Device}, TriggerSignal={Signal}",
-                    sessionId, signalEvent.DeviceName, signalEvent.SignalName);
+                    sessionId, signalEvent.DeviceName, signalEvent.SignalName, productId?.ToString() ?? "未绑定");
 
                 UpdateHealthSessionStats(signalEvent.DeviceName);  // ✅ 新增
             }
@@ -468,6 +505,8 @@ namespace FanucDataCollector.Services.Events
             public string DeviceName { get; set; } = string.Empty;
             public string TriggerSignalName { get; set; } = string.Empty;
             public DateTime StartTime { get; set; }
+
+            public long? ProductId { get; set; }  // 新增，支持直接绑定产品
         }
 
         /// <summary>
@@ -548,18 +587,58 @@ namespace FanucDataCollector.Services.Events
                 var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
 
                 // 添加产品绑定服务，用于获取当前设备产品的ID（如果有的话），以便在创建 Recording Window 时关联产品
-                var bindingService = scope.ServiceProvider.GetRequiredService<IProductBindingServics>();
+                var bindingService = scope.ServiceProvider.GetRequiredService<IProductBindingService>();
 
                 // 查询当前是否有活跃主会话（可选关联）
                 var activeSession = _activeSessions.Values
-                    .FirstOrDefault(s => s.DeviceName.Equals(signalEvent.DeviceName, StringComparison.OrdinalIgnoreCase));
+            .FirstOrDefault(s => s.DeviceName.Equals(signalEvent.DeviceName, StringComparison.OrdinalIgnoreCase));
 
                 string sessionId = activeSession?.SessionId ?? string.Empty;
 
-                // 如果没有传入 productId，则尝试从当前设备的主会话继承
-                if (!productId.HasValue)
+                // ✅ 策略3：如果配置了产品获取策略，则动态查询产品
+                if (!productId.HasValue && !string.IsNullOrEmpty(rule.ProductAcquisitionStrategy))
                 {
-                    productId = await bindingService.GetCurrentProductIdByDeviceAsync(signalEvent.DeviceName);
+                    _logger.LogInformation("【RecordingWindow-策略1】检测到产品获取策略配置，开始从机器人读取参数");
+
+                    productId = await AcquireProductFromParametersAsync(signalEvent.DeviceName, rule);
+
+                    // ✅ 如果成功获取产品，同时回写到主会话中（如果存在主会话）
+                    if (productId.HasValue && activeSession != null && !activeSession.ProductId.HasValue)
+                    {
+                        await bindingService.BindProductToSessionAsync(
+                            activeSession.SessionId,
+                            productId.Value,
+                            source: "RecordingWindowTriggered");
+
+                        _logger.LogInformation(
+                            "【RecordingWindow 创建产品并回写主会话】SessionId={SessionId}, ProductId={ProductId}",
+                            activeSession.SessionId, productId.Value);
+                    }
+                }
+
+                // ✅ 策略2：如果没有配置策略，尝试继承主会话产品
+                if (!productId.HasValue && activeSession != null)
+                {
+                    productId = activeSession.ProductId;  // 优先从内存读取
+
+                    if (productId.HasValue)
+                    {
+                        _logger.LogInformation(
+                            "【RecordingWindow-策略2-继承】未配置产品获取策略，从主会话继承产品，SessionId={SessionId}, ProductId={ProductId}",
+                            activeSession.SessionId, productId.Value);
+                    }
+                    else
+                    {
+                        _logger.LogInformation(
+                            "【RecordingWindow-策略2-跳过】主会话未绑定产品，RecordingWindow 将不绑定产品");
+                    }
+                }
+
+                // ✅ 策略3：如果既没有配置策略，也没有主会话，则不绑定产品
+                if (!productId.HasValue && activeSession == null)
+                {
+                    _logger.LogInformation(
+                        "【RecordingWindow-策略3-跳过】无主会话且未配置产品获取策略，RecordingWindow 将不绑定产品");
                 }
 
                 // 在 event_snapshots 表中创建一条 Recording Window 记录
@@ -587,7 +666,7 @@ namespace FanucDataCollector.Services.Events
                     DeviceName = signalEvent.DeviceName,
                     TriggerSignalName = signalEvent.SignalName,
                     StartTime = DateTime.UtcNow,
-                    ProductId = productId //新增产品支持
+                    ProductId = productId //保存到内存
                 };
 
                 // 解析 record_signals
@@ -611,13 +690,22 @@ namespace FanucDataCollector.Services.Events
                 {
                     ["SnapshotId"] = entity.Id,
                     ["AssociatedSessionId"] = sessionId,
-                    ["RecordSignalCount"] = window.RecordSignalConfigIds.Count
+                    ["RecordSignalCount"] = window.RecordSignalConfigIds.Count,
+                    ["ProductId"] = productId?.ToString() ?? "null",  // ✅ 新增日志
+                    ["ProductSource"] = DetermineProductSource(productId, activeSession, rule)
                 });
 
+                // ✅ 优化后的日志输出
                 _logger.LogInformation(LogEvents.RecordingWindowStarted,
-                    "【Recording Window 开始】SnapshotId={SnapshotId}, Device={Device}, TriggerSignal={Signal}, AssociatedSession={SessionId}, RecordSignals={Count}",
-                    entity.Id, signalEvent.DeviceName, signalEvent.SignalName,
-                    sessionId == "" ? "无主会话" : sessionId, window.RecordSignalConfigIds.Count);
+                    "【Recording Window 开始】SnapshotId={SnapshotId}, Device={Device}, TriggerSignal={Signal}, " +
+                    "AssociatedSession={SessionId}, ProductId={ProductId}, ProductSource={Source}, RecordSignals={Count}",
+                    entity.Id,
+                    signalEvent.DeviceName,
+                    signalEvent.SignalName,
+                    sessionId == "" ? "无主会话" : sessionId,
+                    productId?.ToString() ?? "未绑定",
+                    DetermineProductSource(productId, activeSession, rule),  // ✅ 新增
+                    window.RecordSignalConfigIds.Count);
 
                 UpdateHealthSessionStats(signalEvent.DeviceName);  // ✅ 新增
             }
@@ -757,7 +845,7 @@ from(bucket: ""robot_data"")
 
                 _logger.LogInformation(LogEvents.RecordingWindowEnded,
                     "【Recording Window 结束并归档】SnapshotId={SnapshotId}, Device={Device}, Duration={Duration}s, DataPoints={Count}",
-                    window.SnapshotId, window.DeviceName, entity.DurationSeconds, dataPoints.Count);
+                    window.SnapshotId, window.DeviceName, entity.DurationSeconds, window.ProductId?.ToString() ?? "未绑定", dataPoints.Count);
 
                 UpdateHealthSessionStats(window.DeviceName);  // ✅ 新增
             }
@@ -807,7 +895,7 @@ from(bucket: ""robot_data"")
 
                     _logger.LogInformation(LogEvents.SessionEnded,
                         "【会话结束】SessionId={SessionId}, Device={Device}, TriggerSignal={Signal}, Duration={Duration:F1}s, Reason={Reason}",
-                        sessionId, session.DeviceName, session.TriggerSignalName, duration, reason);
+                        sessionId, session.DeviceName, session.TriggerSignalName, duration, reason, session.ProductId?.ToString() ?? "未绑定");
 
                     UpdateHealthSessionStats(session.DeviceName);  // ✅ 新增
                 }
@@ -866,6 +954,336 @@ from(bucket: ""robot_data"")
             _cts?.Cancel();
             _logger.LogInformation(LogEvents.ServiceStopping, "EventTriggerEngine 已停止");
         }
+
+
+
+        // ==================== 新增：产品获取相关方法 ====================
+
+        /// <summary>
+        /// 根据策略获取产品ID（场景2：主会话启动时）
+        /// </summary>
+        private async Task<long?> AcquireProductIdForMainSessionAsync(string deviceName, TriggerRule rule)
+        {
+            // ✅ 调试日志 1
+            _logger.LogInformation("【调试-Step1】进入 AcquireProductIdForMainSessionAsync，Device={Device}", deviceName);
+
+            if (string.IsNullOrEmpty(rule.ProductAcquisitionStrategy))
+            {
+                //✅ 调试日志1.5
+                _logger.LogWarning("【调试-Step2】ProductAcquisitionStrategy 为空");
+                return null;
+            }
+
+            try
+            {
+                // ✅ 调试日志 2：输出原始 JSON
+                _logger.LogInformation("【调试-Step3】原始 JSON: {Json}", rule.ProductAcquisitionStrategy);
+
+                // ✅ 关键：使用不区分大小写的反序列化选项
+                var options = new System.Text.Json.JsonSerializerOptions
+                {
+                    PropertyNameCaseInsensitive = true  // ← 忽略大小写
+                };
+
+                var strategyConfig = System.Text.Json.JsonSerializer.Deserialize<ProductAcquisitionConfig>(rule.ProductAcquisitionStrategy);
+                if (strategyConfig == null)
+                {
+                    // ✅ 调试日志2.1：反序列化结果为 null
+                    _logger.LogWarning("【调试-Step4】JSON 反序列化结果为 null");
+                    return null;
+                }
+
+                // ✅ 调试日志 3：输出解析后的字段
+                _logger.LogInformation("【调试-Step5】解析成功 - Type={Type}, ProductTypeId={ProductTypeId}, MatchStrategy={MatchStrategy}, OnNotFound={OnNotFound}",
+                    strategyConfig.Type ?? "null",
+                    strategyConfig.ProductTypeId,
+                    strategyConfig.MatchStrategy ?? "null",
+                    strategyConfig.OnNotFound ?? "null");
+
+                // ✅ 调试日志 4：输出大写后的结果
+                var typeUpper = strategyConfig.Type?.ToUpper();
+                _logger.LogInformation("【调试-Step6】Type.ToUpper()={TypeUpper}", typeUpper ?? "null");
+
+
+                using var scope = _scopeFactory.CreateScope();
+                var productService = scope.ServiceProvider.GetRequiredService<IProductManagementService>();
+
+                // 根据策略类型处理
+                switch (strategyConfig.Type?.ToUpper())
+                {
+                    case "READFROMPLC":
+                    case "READFROMROBOT":
+                        // 从机器人/PLC 读取参数
+                        _logger.LogInformation("【调试-Step7】匹配到 ReadFromRobot 策略，开始读取参数");
+                        return await AcquireProductFromParametersAsync(deviceName, rule);
+
+                    case "INHERITFROMMESSYSTEM":
+                        // 从 MES 系统继承（预留接口）
+                        _logger.LogWarning("MES 系统集成尚未实现");
+                        return null;
+
+                    default:
+                        _logger.LogWarning("【调试-Step8-ERROR】未知的产品获取策略: Type={Type}, TypeUpper={TypeUpper}",
+                    strategyConfig.Type ?? "null", typeUpper ?? "null");
+                        _logger.LogWarning("未知的产品获取策略: {Type}", strategyConfig.Type);
+                        return null;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "获取产品ID失败，Device={Device}", deviceName);
+                _logger.LogError(ex, "【调试-Step10-ERROR】获取产品ID失败，Device={Device}", deviceName);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 从机器人参数动态创建产品（场景3：RecordingWindow 触发时）
+        /// </summary>
+        private async Task<long?> AcquireProductFromParametersAsync(string deviceName, TriggerRule rule)
+        {
+            try
+            {
+                // 提前检查：如果没有参数映射配置，则直接返回，不输出警告
+                if (string.IsNullOrEmpty(rule.ParameterMapping))
+                {
+                    return null;
+                }
+
+                using var scope = _scopeFactory.CreateScope();
+                var productService = scope.ServiceProvider.GetRequiredService<IProductManagementService>();
+                var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
+                var robotManager = scope.ServiceProvider.GetRequiredService<FanucRobotManager>();
+
+                // 解析策略配置
+                var strategy = System.Text.Json.JsonSerializer.Deserialize<ProductAcquisitionConfig>(rule.ProductAcquisitionStrategy ?? "{}", new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                if (strategy == null || strategy.ProductTypeId == 0)
+                {
+                    _logger.LogWarning("产品获取策略解析失败或未指定 ProductTypeId");
+                    return null;
+                }
+
+                // 解析参数映射
+                var parameterMappings = System.Text.Json.JsonSerializer.Deserialize<List<ParameterMapping>>(rule.ParameterMapping);
+                if (parameterMappings == null || !parameterMappings.Any())
+                {
+                    _logger.LogWarning("参数映射列表为空");
+                    return null;
+                }
+
+                // ✅ 关键：从机器人读取参数
+                var attributes = new Dictionary<string, string>();
+
+                // 获取设备的通信对象
+                var communication = robotManager.Get(deviceName);
+                if (communication == null || !communication.IsConnected)
+                {
+                    _logger.LogWarning("设备未连接，无法读取参数，Device={Device}", deviceName);
+                    return null;
+                }
+
+                foreach (var mapping in parameterMappings)
+                {
+                    // 从数据库查询信号配置
+                    var signalConfig = await dbContext.SignalFanucConfigs
+                        .FirstOrDefaultAsync(s => s.Id == mapping.SignalConfigId);
+
+                    if (signalConfig == null)
+                    {
+                        _logger.LogWarning("信号配置不存在，SignalConfigId={Id}", mapping.SignalConfigId);
+                        continue;
+                    }
+
+                    // 根据地址类型读取值
+                    object? value = null;
+                    try
+                    {
+                        switch (signalConfig.AddressType?.ToUpper())
+                        {
+                            case "R":
+                                value = await communication.ReadRAsync(signalConfig.Address);
+                                break;
+                            case "GI":
+                                value = await communication.ReadGIAsync(signalConfig.Address);
+                                break;
+                            case "GO":
+                                value = await communication.ReadGOAsync(signalConfig.Address);
+                                break;
+                            case "DI":
+                                value = await communication.ReadDIAsync(signalConfig.Address);
+                                break;
+                            case "DO":
+                                value = await communication.ReadDOAsync(signalConfig.Address);
+                                break;
+                            default:
+                                _logger.LogWarning("不支持的地址类型: {Type}", signalConfig.AddressType);
+                                continue;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "读取信号失败，SignalName={Name}, Address={Address}",
+                            signalConfig.SignalName, signalConfig.Address);
+                        continue;
+                    }
+
+                    if (value != null)
+                    {
+                        // 转换为字符串（整数转换时去掉小数点）
+                        string strValue = value is double d ? ((int)d).ToString() : value.ToString() ?? "";
+                        attributes[mapping.AttributeKey] = strValue;
+                    }
+                }
+
+                if (!attributes.Any())
+                {
+                    _logger.LogWarning("未能读取到任何参数，无法创建产品");
+                    return null;
+                }
+
+                // ✅ 核心改变：查询产品而非创建
+                var product = await productService.FindSingleByAttributesAsync(
+                    attributes,
+                    productTypeId: strategy.ProductTypeId,
+                    matchStrategy: strategy.MatchStrategy ?? "Latest");
+
+                if (product == null)
+                {
+                    // 根据策略处理未找到的情况
+                    switch (strategy.OnNotFound?.ToUpper())
+                    {
+                        case "ERROR":
+                            _logger.LogError("【产品查询失败】未找到匹配的产品，Device={Device}, 查询条件={Criteria}",
+                                deviceName, System.Text.Json.JsonSerializer.Serialize(attributes));
+                            return null;
+
+                        case "CREATEPLACEHOLDER":
+                            // 创建占位产品（状态标记为 "待补录"）
+                            _logger.LogWarning("【产品查询失败】未找到匹配产品，创建占位产品");
+                            var placeholder = await productService.CreateProductAsync(
+                                strategy.ProductTypeId,
+                                $"PLACEHOLDER-{DateTime.Now:yyyyMMddHHmmss}",
+                                attributes);
+                            await productService.UpdateStatusAsync(placeholder.Id, "Pending");
+                            return placeholder.Id;
+
+                        case "IGNORE":
+                        default:
+                            _logger.LogWarning("【产品查询失败】未找到匹配产品，忽略并继续，Device={Device}",
+                                deviceName);
+                            return null;
+                    }
+                }
+
+                _logger.LogInformation(
+                    "【产品查询成功】Device={Device}, ProductId={ProductId}, ProductCode={ProductCode}, 查询条件={attributes}",
+                    deviceName, product.Id, product.ProductCode, System.Text.Json.JsonSerializer.Serialize(attributes));
+
+                return product.Id;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "从参数创建产品失败，Device={Device}", deviceName);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 生成产品编码（根据业务规则）
+        /// </summary>
+        private string GenerateProductCode(Dictionary<string, string> attributes, ProductAcquisitionConfig strategy)
+        {
+            // 如果配置了模板，使用模板生成
+            if (!string.IsNullOrEmpty(strategy.CodeTemplate))
+            {
+                string code = strategy.CodeTemplate;
+                foreach (var kvp in attributes)
+                {
+                    code = code.Replace($"{{{kvp.Key}}}", kvp.Value);
+                }
+                return code;
+            }
+
+            // 示例：批号-型号-焊缝号
+            if (attributes.TryGetValue("batch_no", out var batchNo) &&
+                attributes.TryGetValue("model", out var model) &&
+                attributes.TryGetValue("weld_seam_no", out var weldSeamNo))
+            {
+                return $"{batchNo}-{model}-{weldSeamNo}";
+            }
+
+            // 兜底：使用时间戳
+            return $"AUTO-{DateTime.Now:yyyyMMddHHmmss}";
+        }
+
+        // ==================== 辅助类定义 ====================
+
+        /// <summary>
+        /// 产品获取策略配置（扩展版）
+        /// </summary>
+        private class ProductAcquisitionConfig
+        {
+            [System.Text.Json.Serialization.JsonPropertyName("type")]
+            public string Type { get; set; } = string.Empty;  // ReadFromRobot / ReadFromPLC / InheritFromMainSession
+
+            [System.Text.Json.Serialization.JsonPropertyName("productTypeId")]
+
+
+            public long ProductTypeId { get; set; }
+
+            [System.Text.Json.Serialization.JsonPropertyName("matchStrategy")]
+            // ✅ 新增：匹配策略
+            public string? MatchStrategy { get; set; }  // First / Latest / Error（默认 Latest）
+
+            // ✅ 新增：未找到时的处理策略
+            [System.Text.Json.Serialization.JsonPropertyName("onNotFound")]
+            public string? OnNotFound { get; set; }  // Error / CreatePlaceholder / Ignore（默认 Ignore）
+
+            // 保留字段（可选，用于创建占位产品时）
+            [System.Text.Json.Serialization.JsonPropertyName("codeTemplate")]
+            public string? CodeTemplate { get; set; }
+        }
+
+        /// <summary>
+        /// 参数映射配置
+        /// </summary>
+        private class ParameterMapping
+        {
+            [System.Text.Json.Serialization.JsonPropertyName("attributeKey")]
+            public string AttributeKey { get; set; } = string.Empty;  // 如 "batch_no"
+
+            [System.Text.Json.Serialization.JsonPropertyName("signalConfigId")]
+            public long SignalConfigId { get; set; }                  // 对应 signal_fanucconfigs.id
+        }
+
+
+        /// <summary>
+        /// 判断产品来源（用于日志输出）
+        /// </summary>
+        private string DetermineProductSource(long? productId, ProcessSession? activeSession, TriggerRule rule)
+        {
+            if (!productId.HasValue)
+                return "无产品";
+
+            if (!string.IsNullOrEmpty(rule.ProductAcquisitionStrategy))
+                return "查询匹配";
+
+            if (activeSession != null && activeSession.ProductId == productId)
+                return "继承主会话";
+
+            return "未知";
+        }
+
+
+
+
+
+
+
+
+
+
+
 
         public async Task StopAsync()
         {

@@ -17,14 +17,15 @@ namespace FanucDataCollector.Data.Configurations
 
             entity.HasKey(e => e.Id);
 
-            entity.Property(e => e.ProductCode)
-                .HasMaxLength(100);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.ProductTypeId).HasColumnName("product_type_id");
+            entity.Property(e => e.ProductCode).HasColumnName("product_code").HasMaxLength(100);
+            entity.Property(e => e.Status).HasColumnName("status").HasMaxLength(50).HasDefaultValue("Running");
+            entity.Property(e => e.StartTime).HasColumnName("start_time");
+            entity.Property(e => e.EndTime).HasColumnName("end_time");
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at").HasDefaultValueSql("CURRENT_TIMESTAMP");
 
-            entity.Property(e => e.Status)
-                .HasMaxLength(50)
-                .HasDefaultValue("Running");
-
-            entity.HasIndex(e => e.ProductTypeId);
+            entity.HasIndex(e => e.ProductTypeId).HasDatabaseName("idx_product_type");
 
             entity.HasOne(e => e.ProductType)
                 .WithMany(p => p.Products)

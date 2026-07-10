@@ -50,6 +50,7 @@ namespace FanucDataCollector.Data
         public DateTime CreatedAt { get; set; }
 
         //新增产品关联
+        [Column("product_id")]
         public long? ProductId { get; set; }
 
         // 导航属性

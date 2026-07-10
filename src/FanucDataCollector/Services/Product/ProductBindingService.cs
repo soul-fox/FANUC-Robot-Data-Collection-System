@@ -10,11 +10,11 @@ using FanucDataCollector.Services.Session;
 
 namespace FanucDataCollector.Services.Product
 {
-    public class ProductBindingService : IProductBindingServics
+    public class ProductBindingService : IProductBindingService
     {
         private readonly DeviceCollectionDbContext _dbContext;
         private readonly ILogger<ProductBindingService> _logger;
-        private readonly IActiveSessionStore? IActiveSessionStore;
+        private readonly IActiveSessionStore _activeSessionStore;
 
         public ProductBindingService(
             DeviceCollectionDbContext dbContext,
@@ -23,7 +23,7 @@ namespace FanucDataCollector.Services.Product
         {
             _dbContext = dbContext;
             _logger = logger;
-            IActiveSessionStore = activeSessionStore;
+            _activeSessionStore = activeSessionStore;
         }
 
         public async Task<bool> BindProductToSessionAsync(string sessionId, long productId, string source = "Manual")
@@ -37,8 +37,12 @@ namespace FanucDataCollector.Services.Product
                 return false;
             }
 
+            //1、更新数据库
             session.ProductId = productId;
             await _dbContext.SaveChangesAsync();
+
+            // ✅ 2. 同步更新内存（如果会话还在运行）
+            _activeSessionStore.UpdateSessionProduct(sessionId, productId);
 
             _logger.LogInformation("【产品绑定到主会话】SessionId={SessionId}, ProductId={ProductId}, 来源={Source}",
                 sessionId, productId, source);
@@ -66,19 +70,33 @@ namespace FanucDataCollector.Services.Product
 
         public async Task<long?> GetCurrentProductIdByDeviceAsync(string deviceName)
         {
-            // 1. 优先从内存活跃会话中获取（性能更好）
-            var activeSession = IActiveSessionStore?.GetActiveSession(deviceName);
-            if (activeSession != null)
+            // ✅ 1. 优先从内存获取（性能更好）
+            var activeSession = _activeSessionStore.GetActiveSession(deviceName);
+            if (activeSession != null && activeSession.ProductId.HasValue)
             {
-                // 这里需要扩展 ProcessSession 支持 ProductId，或者从数据库补查
-                // 临时方案：直接从数据库查最新产品（更可靠）
+                _logger.LogDebug("从内存获取产品ID → Device={Device}, SessionId={SessionId}, ProductId={ProductId}",
+                    deviceName, activeSession.SessionId, activeSession.ProductId);
+                return activeSession.ProductId;
             }
 
-            // 2. 回退到数据库查询
+            // ✅ 2. 回退到数据库查询（兜底方案）
+            _logger.LogDebug("内存未命中，回退到数据库查询 → Device={Device}", deviceName);
+
             var session = await _dbContext.ProductionCycleSessions
                 .Where(s => s.DeviceName == deviceName && s.Status == "Running")
                 .OrderByDescending(s => s.StartTime)
                 .FirstOrDefaultAsync();
+
+            if (session?.ProductId.HasValue == true)
+            {
+                // ✅ 3. 如果数据库有产品但内存没有，同步回内存
+                if (activeSession != null)
+                {
+                    _activeSessionStore.UpdateSessionProduct(session.SessionId, session.ProductId);
+                    _logger.LogWarning("发现内存与数据库不一致，已同步 → SessionId={SessionId}, ProductId={ProductId}",
+                        session.SessionId, session.ProductId);
+                }
+            }
 
             return session?.ProductId;
         }

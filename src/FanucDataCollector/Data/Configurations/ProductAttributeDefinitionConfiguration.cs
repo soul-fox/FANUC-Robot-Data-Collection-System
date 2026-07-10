@@ -17,19 +17,16 @@ namespace FanucDataCollector.Data.Configurations
 
             entity.HasKey(e => e.Id);
 
-            entity.Property(e => e.AttributeKey)
-                .IsRequired()
-                .HasMaxLength(100);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.ProductTypeId).HasColumnName("product_type_id");
+            entity.Property(e => e.AttributeKey).HasColumnName("attribute_key").IsRequired().HasMaxLength(100);
+            entity.Property(e => e.AttributeName).HasColumnName("attribute_name").IsRequired().HasMaxLength(100);
+            entity.Property(e => e.DataType).HasColumnName("data_type").HasMaxLength(50).HasDefaultValue("string");
+            entity.Property(e => e.IsRequired).HasColumnName("is_required").HasDefaultValue(false);
+            entity.Property(e => e.DisplayOrder).HasColumnName("display_order").HasDefaultValue(0);
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at").HasDefaultValueSql("CURRENT_TIMESTAMP");
 
-            entity.Property(e => e.AttributeName)
-                .IsRequired()
-                .HasMaxLength(100);
-
-            entity.Property(e => e.DataType)
-                .HasMaxLength(50)
-                .HasDefaultValue("string");
-
-            entity.HasIndex(e => e.ProductTypeId);
+            entity.HasIndex(e => e.ProductTypeId).HasDatabaseName("idx_product_type");
 
             entity.HasOne(e => e.ProductType)
                 .WithMany(p => p.AttributeDefinitions)

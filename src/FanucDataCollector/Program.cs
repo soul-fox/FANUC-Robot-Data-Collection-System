@@ -7,6 +7,7 @@ using FanucDataCollector.Services.Monitoring;
 using FanucDataCollector.Services.Product;
 using FanucDataCollector.Services.Session;
 using FanucDataCollector.Services.TimeSeries;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -18,8 +19,8 @@ namespace FanucDataCollector
     {
         public static async Task Main(string[] args)
         {
-
-            var builder = Host.CreateApplicationBuilder(args);
+            // 使用WebApplication.CreateBuilder创建应用程序构建器
+            var builder = WebApplication.CreateBuilder(args);
 
 
             // ==================== Serilog 配置 ====================
@@ -35,6 +36,19 @@ namespace FanucDataCollector
             try
             {
                 Log.Information("=== FanucDataCollector 服务启动 ===");
+
+                // ==================== ✅ 新增：Web API 支持 ====================
+                builder.Services.AddControllers();
+                builder.Services.AddEndpointsApiExplorer();
+                builder.Services.AddSwaggerGen(c =>
+                {
+                    c.SwaggerDoc("v1", new Microsoft.OpenApi.Models.OpenApiInfo
+                    {
+                        Title = "FANUC 数据采集系统 API",
+                        Version = "v1",
+                        Description = "产品绑定、数据查询等接口"
+                    });
+                });
 
                 // ==================== 注册服务 ====================
 
@@ -99,7 +113,22 @@ namespace FanucDataCollector
                 builder.Services.AddSingleton<LogContextService>();
 
                 // ==================== 新增：产品绑定服务 ====================
-                builder.Services.AddScoped<IProductBindingServics, ProductBindingService>();
+                builder.Services.AddScoped<IProductBindingService, ProductBindingService>();
+
+                // ==================== 新增：产品管理服务 ====================
+                builder.Services.AddScoped<IProductManagementService, ProductManagementService>();
+
+
+                // ==================== 在 Program.cs 中添加 ====================
+
+                // 添加 Controller 支持
+                builder.Services.AddControllers();
+
+                // 添加 Swagger（可选，便于测试）
+                builder.Services.AddEndpointsApiExplorer();
+                builder.Services.AddSwaggerGen();
+
+                // ==============================================================
 
                 builder.Services.AddSingleton<IActiveSessionStore, ActiveSessionStore>();
                 // 注册 Worker 服务
@@ -120,6 +149,17 @@ namespace FanucDataCollector
                     triggerEngine.StopAsync().GetAwaiter().GetResult();
                 });
 
+
+                // ==================== 配置 HTTP 管道 ====================
+                // 如果需要 Swagger UI
+                if (builder.Environment.IsDevelopment())
+                {
+                    host.UseSwagger();
+                    host.UseSwaggerUI();
+                }
+
+                host.UseRouting();
+                host.MapControllers();  // ✅ 映射 Controller 路由
 
                 await host.RunAsync();
             }

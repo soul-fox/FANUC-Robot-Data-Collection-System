@@ -17,18 +17,12 @@ namespace FanucDataCollector.Data.Configurations
 
             entity.HasKey(e => e.Id);
 
-            entity.Property(e => e.Name)
-                .IsRequired()
-                .HasMaxLength(100);
 
-            entity.Property(e => e.Description)
-                .HasMaxLength(500);
-
-            entity.Property(e => e.LineName)
-                .HasMaxLength(100);
-
-            entity.Property(e => e.CreatedAt)
-                .HasDefaultValueSql("CURRENT_TIMESTAMP");
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.Name).HasColumnName("name").IsRequired().HasMaxLength(100);
+            entity.Property(e => e.Description).HasColumnName("description").HasMaxLength(500);
+            entity.Property(e => e.LineName).HasColumnName("line_name").HasMaxLength(100);
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at").HasDefaultValueSql("CURRENT_TIMESTAMP");
 
             // 一个 ProductType 有多个 ProductAttributeDefinition
             entity.HasMany(e => e.AttributeDefinitions)

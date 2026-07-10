@@ -63,6 +63,7 @@ namespace FanucDataCollector.Data
         public DateTime UpdatedAt { get; set; }
 
         //新增产品关联
+        [Column("product_id")]
         public long? ProductId { get; set; }
 
         /// <summary>

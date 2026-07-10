@@ -53,5 +53,14 @@ namespace FanucDataCollector.Data
 
         [Column("trigger_threshold")]
         public string? TriggerThreshold { get; set; }  // 触发阈值（配合 TriggerOperator 使用）
+
+
+        // ==================== 新增字段 ====================
+
+        [Column("product_acquisition_strategy")]
+        public string? ProductAcquisitionStrategy { get; set; }
+
+        [Column("parameter_mapping")]
+        public string? ParameterMapping { get; set; }
     }
 }

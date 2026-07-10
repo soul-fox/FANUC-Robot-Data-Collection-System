@@ -42,5 +42,20 @@ namespace FanucDataCollector.Services.Events
         /// </summary>
         public string? RecordSignals { get; set; }
         // ===============================================================
+
+
+        // ==================== 新增：产品注入相关配置 ====================
+
+        /// <summary>
+        /// 产品获取策略（JSON配置）
+        /// 示例：{"type": "ReadFromRobot", "productTypeId": 1, "codeTemplate": "{batch_no}-{model}-{weld_seam_no}"}
+        /// </summary>
+        public string? ProductAcquisitionStrategy { get; set; }
+
+        /// <summary>
+        /// 参数映射配置（需要从机器人读取哪些寄存器）
+        /// 格式：JSON 数组 [{"attributeKey": "batch_no", "signalConfigId": 10}, ...]
+        /// </summary>
+        public string? ParameterMapping { get; set; }
     }
 }

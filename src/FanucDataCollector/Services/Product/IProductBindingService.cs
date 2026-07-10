@@ -10,7 +10,7 @@ namespace FanucDataCollector.Services.Product
     /// 产品绑定服务接口，定义了产品绑定相关的操作和方法
     /// 支持主会话和RecordingWindow的产品绑定（包括延迟绑定和继承）
     /// </summary>
-    public interface IProductBindingServics
+    public interface IProductBindingService
     {
         /// <summary>
         /// 将产品绑定到主会话

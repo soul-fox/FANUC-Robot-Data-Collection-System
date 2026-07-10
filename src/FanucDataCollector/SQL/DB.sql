@@ -271,3 +271,17 @@ ADD INDEX `idx_product_id` (`product_id`);
 ALTER TABLE `event_snapshots` 
 ADD COLUMN `product_id` BIGINT NULL AFTER `signal_config_id`,
 ADD INDEX `idx_product_id` (`product_id`);
+
+
+-- ----------------------------
+-- 扩展 trigger_rules 表
+-- ----------------------------
+ALTER TABLE `trigger_rules`
+ADD COLUMN `product_acquisition_strategy` JSON NULL
+COMMENT '产品获取策略配置（JSON）'
+AFTER `record_signals`;
+
+ALTER TABLE `trigger_rules`
+ADD COLUMN `parameter_mapping` JSON NULL
+COMMENT '参数映射配置（从机器人读取哪些寄存器）'
+AFTER `product_acquisition_strategy`;
