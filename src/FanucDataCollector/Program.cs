@@ -118,6 +118,9 @@ namespace FanucDataCollector
                 // ==================== 新增：产品管理服务 ====================
                 builder.Services.AddScoped<IProductManagementService, ProductManagementService>();
 
+                // ==================== 新增：注册产品追溯服务 ====================
+                builder.Services.AddScoped<IProductTraceabilityService, ProductTraceabilityService>();
+
 
                 // ==================== 在 Program.cs 中添加 ====================
 

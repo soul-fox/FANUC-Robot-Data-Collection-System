@@ -117,8 +117,9 @@ namespace FanucDataCollector.Services.Events
             _ = Task.Run(async () => await CheckTimeoutSessionsAsync(_cts.Token), _cts.Token);
         }
 
+        
         /// <summary>
-        /// 从数据库加载启用的触发规则，并缓存到内存中
+        /// 从数据库加载启用的触发规则，并缓存到内存中（优化版：避免 N+1 查询）
         /// </summary>
         private async Task LoadTriggerRulesFromDatabaseAsync()
         {
@@ -132,85 +133,55 @@ namespace FanucDataCollector.Services.Events
                 using var scope = _scopeFactory.CreateScope();
                 var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
 
-                // 查询启用的触发规则
-                var ruleEntities = await dbContext.TriggerRules
-                    .Where(r => r.EnableTrigger)
-                    .ToListAsync();
+                // ✅ 优化：一次性 Join 查询，避免 N+1
+                var ruleDetails = await (
+                    from rule in dbContext.TriggerRules
+                    join signal in dbContext.SignalFanucConfigs on rule.SignalConfigId equals signal.Id
+                    join device in dbContext.DeviceConfigs on signal.DeviceConfigId equals device.Id
+                    where rule.EnableTrigger && rule.DeviceType.ToUpper() == "FANUC"
+                    select new { rule, signal, device }
+                ).ToListAsync();
 
                 _triggerRules.Clear();
 
                 int loadedCount = 0;
-                int skippedCount = 0;
 
-                foreach (var ruleEntity in ruleEntities)
+                foreach (var item in ruleDetails)
                 {
-                    // 根据 device_type + signal_config_id 去查对应的信号信息
-                    if (ruleEntity.DeviceType?.ToUpper() == "FANUC")
+                    var key = $"{item.device.DeviceName}_{item.signal.SignalName}";
+
+                    var triggerRule = new TriggerRule
                     {
-                        // 第一步：先查signal_fanucconfigs
-                        var signalConfig = await dbContext.SignalFanucConfigs
-                            .FirstOrDefaultAsync(s => s.Id == ruleEntity.SignalConfigId);
+                        Id = item.rule.Id,
+                        DeviceType = item.device.DeviceType,
+                        DeviceName = item.device.DeviceName,
+                        SignalConfigId = item.rule.SignalConfigId,
+                        SignalName = item.signal.SignalName,
+                        AddressType = item.signal.AddressType,
+                        Address = item.signal.Address,
+                        RulePurpose = item.rule.RulePurpose ?? "MainSession",
+                        TriggerCondition = item.rule.TriggerCondition,
+                        TriggerOperator = item.rule.TriggerOperator,
+                        TriggerThreshold = item.rule.TriggerThreshold,
+                        TriggerValue = item.rule.TriggerValue,
+                        SessionTimeoutSeconds = item.rule.SessionTimeoutSeconds,
+                        RecordSignals = item.rule.RecordSignals,
+                        ProductAcquisitionStrategy = item.rule.ProductAcquisitionStrategy,
+                        ParameterMapping = item.rule.ParameterMapping
+                    };
 
-                        if (signalConfig == null)
-                        {
-                            skippedCount++;
-                            continue;
-                        }
-
-                        // 第二步：根据device_config_id去查device_configs
-                        var deviceConfig = await dbContext.DeviceConfigs
-                            .FirstOrDefaultAsync(d => d.Id == signalConfig.DeviceConfigId);
-
-                        if (deviceConfig == null)
-                        {
-                            skippedCount++;
-                            continue;
-                        }
-
-                        var key = $"{deviceConfig.DeviceName}_{signalConfig.SignalName}";
-
-                        var triggerRule = new TriggerRule
-                        {
-                            Id = ruleEntity.Id,
-                            DeviceType = deviceConfig.DeviceType,
-                            DeviceName = deviceConfig.DeviceName,
-                            SignalConfigId = ruleEntity.SignalConfigId,
-                            SignalName = signalConfig.SignalName,
-                            AddressType = signalConfig.AddressType,
-                            Address = signalConfig.Address,
-                            RulePurpose = ruleEntity.RulePurpose ?? "MainSession",
-                            TriggerCondition = ruleEntity.TriggerCondition,
-                            TriggerOperator = ruleEntity.TriggerOperator,
-                            TriggerThreshold = ruleEntity.TriggerThreshold,
-                            TriggerValue = ruleEntity.TriggerValue,
-                            SessionTimeoutSeconds = ruleEntity.SessionTimeoutSeconds,
-                            RecordSignals = ruleEntity.RecordSignals,
-
-                            // ✅ 新增字段映射
-                            ProductAcquisitionStrategy = ruleEntity.ProductAcquisitionStrategy,
-                            ParameterMapping = ruleEntity.ParameterMapping
-                        };
-
-                        _triggerRules[key] = triggerRule;
-                        loadedCount++;
-
-                        // ✅ 新增：调试日志（临时）
-                        _logger.LogInformation("【触发规则加载】Id={Id}, DeviceName={DeviceName}, SignalName={SignalName}, Strategy={Strategy}",
-                            ruleEntity.Id, deviceConfig.DeviceName, signalConfig.SignalName,
-                            ruleEntity.ProductAcquisitionStrategy ?? "null");
-                    }
+                    _triggerRules[key] = triggerRule;
+                    loadedCount++;
                 }
 
                 loadContext.Success(new Dictionary<string, object>
                 {
                     ["RulesLoaded"] = loadedCount,
-                    ["RulesSkipped"] = skippedCount,
-                    ["TotalRules"] = ruleEntities.Count
+                    ["QueryOptimized"] = true
                 });
 
                 _logger.LogInformation(LogEvents.ConfigurationLoaded,
-                    "触发规则加载完成，共 {Count} 条（已加载: {Loaded}, 已跳过: {Skipped}）",
-                    ruleEntities.Count, loadedCount, skippedCount);
+                    "触发规则加载完成（优化查询），共 {Count} 条", loadedCount);
             }
             catch (Exception ex)
             {
@@ -278,6 +249,15 @@ namespace FanucDataCollector.Services.Events
                     entity.RecoveryCount += 1;
                     entity.LastRecoveredTime = DateTime.UtcNow;
                     dbContext.Update(entity);
+
+                    // ✅ 新增：恢复触发信号的上一次值，避免误判为上升沿
+                    if (!string.IsNullOrEmpty(entity.StartTriggerSignal))
+                    {
+                        var triggerKey = $"{entity.DeviceName}_{entity.StartTriggerSignal}";
+                        _lastTriggerValues[triggerKey] = true;
+                        _logger.LogDebug("已恢复触发信号状态，Key={Key}, LastValue=true", triggerKey);
+                    }
+
                     recoveredCount++;
 
                     _logger.LogInformation(
@@ -285,12 +265,53 @@ namespace FanucDataCollector.Services.Events
                         entity.SessionId, entity.DeviceName, entity.RecoveryCount);
                 }
 
+
+
+                // ==================== 处理未结束的 Recording Window ====================
+                var runningWindows = await dbContext.EventSnapshots
+                    .Where(e => e.SnapshotType == "RecordingWindow" && e.EndTimestamp == null)
+                    .ToListAsync();
+
+                int abandonedWindowCount = 0;
+
+                foreach (var snapshot in runningWindows)
+                {
+                    // 检查是否超时（使用 24 小时作为默认超时）
+                    var elapsedSeconds = (DateTime.UtcNow - snapshot.StartTimestamp).TotalSeconds;
+
+                    // 标记为异常结束（因服务重启，无法归档历史数据）
+                    snapshot.EndTimestamp = DateTime.UtcNow;
+                    snapshot.DurationSeconds = (int)elapsedSeconds;
+                    snapshot.SnapshotData = System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        Note = "服务重启，RecordingWindow 已自动关闭，未归档 InfluxDB 数据",
+                        Reason = "ServiceRestart",
+                        OriginalStartTime = snapshot.StartTimestamp,
+                        AutoClosedAt = DateTime.UtcNow
+                    });
+
+                    dbContext.Update(snapshot);
+                    abandonedWindowCount++;
+
+                    _logger.LogWarning(
+                        "【RecordingWindow 恢复】服务重启，自动关闭未结束的 RecordingWindow，SnapshotId={Id}, Device={Device}, Duration={Duration}s",
+                        snapshot.Id, snapshot.DeviceType, elapsedSeconds);
+                }
+
+                if (abandonedWindowCount > 0)
+                {
+                    _logger.LogWarning("服务重启时发现 {Count} 个未结束的 Recording Window，已自动关闭", abandonedWindowCount);
+                }
+
+
+
                 await dbContext.SaveChangesAsync();
 
                 recoveryContext.Success(new Dictionary<string, object>
                 {
                     ["RecoveredSessions"] = recoveredCount,
                     ["TimeoutSessions"] = timeoutCount,
+                    ["AbandonedWindows"] = abandonedWindowCount,
                     ["ActiveSessions"] = _activeSessions.Count
                 });
 
@@ -313,30 +334,59 @@ namespace FanucDataCollector.Services.Events
             var key = $"{signalEvent.DeviceName}_{signalEvent.SignalName}";
 
             if (!_triggerRules.TryGetValue(key, out var rule))
-                return; // 该信号不是触发信号
+                return; // 该信号不是触发信号，直接忽略
 
-            // 简化处理：只要当前值为 true，就认为触发
-            bool currentValue = false;
+            // ==================== 第一步：解析当前值 + 更新历史值 ====================
+
+            // 获取上一次的布尔值（默认 false）
+            bool lastBoolValue = _lastTriggerValues.GetOrAdd(key, false);
+
+            // 尝试将当前值转换为布尔值
+            bool currentBoolValue = false;
+            bool isBoolSignal = true;
+
             try
             {
-                currentValue = Convert.ToBoolean(signalEvent.Value);
+                currentBoolValue = Convert.ToBoolean(signalEvent.Value);
             }
             catch
             {
-                return;
+                // 非布尔型信号（如 R 寄存器浮点数）
+                isBoolSignal = false;
             }
 
-            // 获取上一次的值（如果没有记录，则默认为 false）
-            bool lastValue = _lastTriggerValues.GetOrAdd(key, false);
-
-            // 更新当前值到缓存
-            _lastTriggerValues[key] = currentValue;
-
-            // ==================== 主会话触发 ====================
-            if (rule.RulePurpose == "MainSession" && rule.TriggerCondition == "RisingEdge")
+            // 更新历史值（仅布尔型信号才更新）
+            if (isBoolSignal)
             {
-                // 上升沿触发
-                if (!lastValue && currentValue)
+                _lastTriggerValues[key] = currentBoolValue;
+            }
+
+            // ==================== 第二步：判断上升沿 / 下降沿 ====================
+
+            bool isRisingEdge = isBoolSignal && !lastBoolValue && currentBoolValue;  // false → true
+            bool isFallingEdge = isBoolSignal && lastBoolValue && !currentBoolValue;  // true → false
+
+            // 数值型触发条件判断（仅用于启动，不用于关闭）
+            bool numericTriggered = false;
+            if (!isBoolSignal && signalEvent.Value != null)
+            {
+                numericTriggered = EvaluateTriggerCondition(rule, signalEvent.Value, lastBoolValue);
+            }
+
+            // ==================== 第三步：处理主会话（MainSession） ====================
+
+            if (rule.RulePurpose == "MainSession")
+            {
+                // --- 3.1 启动条件 ---
+                bool shouldStart = rule.TriggerCondition switch
+                {
+                    "RisingEdge" => isRisingEdge,
+                    "FallingEdge" => isFallingEdge,
+                    "ValueChanged" => isBoolSignal && (lastBoolValue != currentBoolValue),
+                    _ => numericTriggered   // 数值型：GreaterThan / LessThan 等
+                };
+
+                if (shouldStart)
                 {
                     // 检查该设备是否已有活跃会话
                     var existingSession = _activeSessions.Values
@@ -344,74 +394,85 @@ namespace FanucDataCollector.Services.Events
 
                     if (existingSession == null)
                     {
-                        // ✅ 场景2：启动会话前，先尝试获取产品
+                        // 尝试获取产品 ID
                         long? productId = null;
-
-                        // ✅ 新增：调试日志
-                        _logger.LogInformation("【调试】准备获取产品，rule.ProductAcquisitionStrategy={Strategy}",
-                            rule.ProductAcquisitionStrategy ?? "null");
-
                         if (!string.IsNullOrEmpty(rule.ProductAcquisitionStrategy))
                         {
                             productId = await AcquireProductIdForMainSessionAsync(signalEvent.DeviceName, rule);
-                            // ✅ 新增：调试日志
-                            _logger.LogInformation("【调试】产品获取结果，ProductId={ProductId}", productId?.ToString() ?? "null");
-                        }
-                        else
-                        {
-                            // ✅ 新增：调试日志
-                            _logger.LogWarning("【调试】rule.ProductAcquisitionStrategy 为空或null，跳过产品获取");
                         }
 
-                            // 启动新会话（带产品ID）
-                            await CreateNewSessionAsync(signalEvent, rule, productId);
+                        await CreateNewSessionAsync(signalEvent, rule, productId);
                     }
                     else
                     {
-                        _logger.LogWarning("设备 {Device} 已存在活跃会话 {SessionId}，跳过启动新会话",
+                        _logger.LogWarning(
+                            "设备 {Device} 已存在活跃会话 {SessionId}，跳过启动新会话",
                             signalEvent.DeviceName, existingSession.SessionId);
                     }
                 }
 
-                // 信号变回 false 时结束会话
-                if (lastValue && !currentValue)
+                // --- 3.2 结束条件（固定为下降沿结束，与启动条件无关） ---
+                // 规则：信号由 true 变回 false → 结束该信号对应的会话
+                if (isFallingEdge)
                 {
                     var sessionToEnd = _activeSessions.Values
-                        .FirstOrDefault(s => s.DeviceName == signalEvent.DeviceName &&
-                                             s.TriggerSignalName == signalEvent.SignalName);
+                        .FirstOrDefault(s =>
+                            s.DeviceName == signalEvent.DeviceName &&
+                            s.TriggerSignalName == signalEvent.SignalName);
 
                     if (sessionToEnd != null)
                     {
+                        _logger.LogInformation(
+                            "【信号下降沿】Device={Device}, Signal={Signal}，准备结束会话 {SessionId}",
+                            signalEvent.DeviceName, signalEvent.SignalName, sessionToEnd.SessionId);
+
                         await EndSession(sessionToEnd.SessionId, "SignalReturnedFalse");
                     }
                 }
             }
 
-            // ==================== Recording Window 触发 ====================
+            // ==================== 第四步：处理录制窗口（RecordingWindow） ====================
+
             if (rule.RulePurpose == "RecordingWindow")
             {
-                _logger.LogDebug("【检测到 RecordingWindow 规则】Device={Device}, Signal={Signal}, 当前值={Value}",
-                    signalEvent.DeviceName, signalEvent.SignalName, currentValue);
-
                 var windowKey = $"{signalEvent.DeviceName}_{signalEvent.SignalName}";
 
-                // 开始 Recording Window（上升沿）
-                if (!lastValue && currentValue)
-                {
-                    if (_activeRecordingWindows.ContainsKey(windowKey))
-                    {
-                        _logger.LogWarning("设备 {Device} 的 Recording Window 已存在，跳过创建", signalEvent.DeviceName);
-                        return;
-                    }
+                _logger.LogDebug(
+                    "【RecordingWindow 规则】Device={Device}, Signal={Signal}, 上升沿={Rising}, 下降沿={Falling}",
+                    signalEvent.DeviceName, signalEvent.SignalName, isRisingEdge, isFallingEdge);
 
-                    await StartRecordingWindowAsync(signalEvent, rule);
+                // --- 4.1 启动条件 ---
+                bool shouldStartWindow = rule.TriggerCondition switch
+                {
+                    "RisingEdge" => isRisingEdge,
+                    "FallingEdge" => isFallingEdge,
+                    "ValueChanged" => isBoolSignal && (lastBoolValue != currentBoolValue),
+                    _ => numericTriggered
+                };
+
+                if (shouldStartWindow)
+                {
+                    if (!_activeRecordingWindows.ContainsKey(windowKey))
+                    {
+                        await StartRecordingWindowAsync(signalEvent, rule);
+                    }
+                    else
+                    {
+                        _logger.LogWarning(
+                            "设备 {Device} 的 Recording Window 已存在，跳过创建",
+                            signalEvent.DeviceName);
+                    }
                 }
 
-                // 结束 Recording Window（下降沿）
-                if (lastValue && !currentValue)
+                // --- 4.2 结束条件（下降沿结束窗口） ---
+                if (isFallingEdge)
                 {
                     if (_activeRecordingWindows.TryGetValue(windowKey, out var window))
                     {
+                        _logger.LogInformation(
+                            "【信号下降沿】Device={Device}, Signal={Signal}，准备结束 RecordingWindow {SnapshotId}",
+                            signalEvent.DeviceName, signalEvent.SignalName, window.SnapshotId);
+
                         await EndRecordingWindowAsync(window);
                     }
                 }
@@ -506,7 +567,27 @@ namespace FanucDataCollector.Services.Events
             public string TriggerSignalName { get; set; } = string.Empty;
             public DateTime StartTime { get; set; }
 
-            public long? ProductId { get; set; }  // 新增，支持直接绑定产品
+            // ✅ 线程安全的 ProductId 读写
+            private long? _productId;
+            private readonly object _productIdLock = new object();
+
+            public long? ProductId
+            {
+                get
+                {
+                    lock (_productIdLock)
+                    {
+                        return _productId;
+                    }
+                }
+                set
+                {
+                    lock (_productIdLock)
+                    {
+                        _productId = value;
+                    }
+                }
+            }
         }
 
         /// <summary>
@@ -560,6 +641,43 @@ namespace FanucDataCollector.Services.Events
                         _logger.LogWarning("会话超时检查完成，检查 {Checked} 个会话，发现 {Timeout} 个超时",
                             checkedCount, timeoutCount);
                     }
+
+
+                    // ==================== 检查 Recording Window 超时 ====================
+                    int windowCheckedCount = 0;
+                    int windowTimeoutCount = 0;
+
+                    foreach (var window in _activeRecordingWindows.Values.ToList())
+                    {
+                        windowCheckedCount++;
+                        var ruleKey = $"{window.DeviceName}_{window.TriggerSignalName}";
+
+                        if (_triggerRules.TryGetValue(ruleKey, out var rule))
+                        {
+                            var elapsedSeconds = (now - window.StartTime).TotalSeconds;
+
+                            // 使用规则配置的超时时间，默认 24 小时
+                            var timeoutSeconds = rule.SessionTimeoutSeconds > 0
+                                ? rule.SessionTimeoutSeconds
+                                : 86400;
+
+                            if (elapsedSeconds > timeoutSeconds)
+                            {
+                                windowTimeoutCount++;
+                                _logger.LogWarning(LogEvents.SessionTimeout,
+                                    "Recording Window 超时，SnapshotId={Id}, Device={Device}, Duration={Duration:F0}s, Timeout={Timeout}s",
+                                    window.SnapshotId, window.DeviceName, elapsedSeconds, timeoutSeconds);
+
+                                await EndRecordingWindowAsync(window);
+                            }
+                        }
+                    }
+
+                    if (windowTimeoutCount > 0)
+                    {
+                        _logger.LogWarning("Recording Window 超时检查完成，检查 {Checked} 个窗口，发现 {Timeout} 个超时",
+                            windowCheckedCount, windowTimeoutCount);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -595,50 +713,75 @@ namespace FanucDataCollector.Services.Events
 
                 string sessionId = activeSession?.SessionId ?? string.Empty;
 
-                // ✅ 策略3：如果配置了产品获取策略，则动态查询产品
-                if (!productId.HasValue && !string.IsNullOrEmpty(rule.ProductAcquisitionStrategy))
+                // ==================== 产品绑定策略（修复版） ====================
+                string productSource = "未绑定";
+
+                // ✅ 策略1：配置了产品获取策略 → 读机器人参数查询产品
+                if (!string.IsNullOrEmpty(rule.ProductAcquisitionStrategy)
+                    && !string.IsNullOrEmpty(rule.ParameterMapping))
                 {
-                    _logger.LogInformation("【RecordingWindow-策略1】检测到产品获取策略配置，开始从机器人读取参数");
+                    _logger.LogInformation(
+                        "【RecordingWindow-策略1】检测到产品获取策略，开始从机器人读取参数，Device={Device}",
+                        signalEvent.DeviceName);
 
-                    productId = await AcquireProductFromParametersAsync(signalEvent.DeviceName, rule);
-
-                    // ✅ 如果成功获取产品，同时回写到主会话中（如果存在主会话）
-                    if (productId.HasValue && activeSession != null && !activeSession.ProductId.HasValue)
-                    {
-                        await bindingService.BindProductToSessionAsync(
-                            activeSession.SessionId,
-                            productId.Value,
-                            source: "RecordingWindowTriggered");
-
-                        _logger.LogInformation(
-                            "【RecordingWindow 创建产品并回写主会话】SessionId={SessionId}, ProductId={ProductId}",
-                            activeSession.SessionId, productId.Value);
-                    }
-                }
-
-                // ✅ 策略2：如果没有配置策略，尝试继承主会话产品
-                if (!productId.HasValue && activeSession != null)
-                {
-                    productId = activeSession.ProductId;  // 优先从内存读取
+                    productId = await AcquireProductFromParametersAsync(
+                        signalEvent.DeviceName,
+                        rule,
+                        scope);
 
                     if (productId.HasValue)
                     {
+                        productSource = "机器人参数匹配";
+
+                        // 成功获取产品后，若主会话存在且未绑定产品，则回写
+                        if (activeSession != null && !activeSession.ProductId.HasValue)
+                        {
+                            await bindingService.BindProductToSessionAsync(
+                                activeSession.SessionId,
+                                productId.Value,
+                                source: "RecordingWindowTriggered");
+
+                            _logger.LogInformation(
+                                "【RecordingWindow 回写主会话】SessionId={SessionId}, ProductId={ProductId}",
+                                activeSession.SessionId, productId.Value);
+                        }
+                    }
+                    else
+                    {
+                        _logger.LogWarning(
+                            "【RecordingWindow-策略1-未匹配】未找到匹配产品，Device={Device}",
+                            signalEvent.DeviceName);
+                    }
+                }
+                // ✅ 策略2：未配置策略但有主会话 → 直接继承主会话产品（不进入获取方法）
+                else if (activeSession != null)
+                {
+                    if (activeSession.ProductId.HasValue)
+                    {
+                        productId = activeSession.ProductId;
+                        productSource = "继承主会话";
+
                         _logger.LogInformation(
-                            "【RecordingWindow-策略2-继承】未配置产品获取策略，从主会话继承产品，SessionId={SessionId}, ProductId={ProductId}",
+                            "【RecordingWindow-策略2-继承】从主会话继承产品，" +
+                            "SessionId={SessionId}, ProductId={ProductId}",
                             activeSession.SessionId, productId.Value);
                     }
                     else
                     {
-                        _logger.LogInformation(
-                            "【RecordingWindow-策略2-跳过】主会话未绑定产品，RecordingWindow 将不绑定产品");
+                        productSource = "主会话未绑定产品";
+
+                        _logger.LogDebug(
+                            "【RecordingWindow-策略2-跳过】主会话未绑定产品，RecordingWindow 不绑定产品");
                     }
                 }
-
-                // ✅ 策略3：如果既没有配置策略，也没有主会话，则不绑定产品
-                if (!productId.HasValue && activeSession == null)
+                // ✅ 策略3：无策略且无主会话 → 不绑定产品
+                else
                 {
-                    _logger.LogInformation(
-                        "【RecordingWindow-策略3-跳过】无主会话且未配置产品获取策略，RecordingWindow 将不绑定产品");
+                    productSource = "无策略无主会话";
+
+                    _logger.LogDebug(
+                        "【RecordingWindow-策略3-跳过】无主会话且未配置产品获取策略，" +
+                        "RecordingWindow 不绑定产品");
                 }
 
                 // 在 event_snapshots 表中创建一条 Recording Window 记录
@@ -692,7 +835,7 @@ namespace FanucDataCollector.Services.Events
                     ["AssociatedSessionId"] = sessionId,
                     ["RecordSignalCount"] = window.RecordSignalConfigIds.Count,
                     ["ProductId"] = productId?.ToString() ?? "null",  // ✅ 新增日志
-                    ["ProductSource"] = DetermineProductSource(productId, activeSession, rule)
+                    ["ProductSource"] = productSource
                 });
 
                 // ✅ 优化后的日志输出
@@ -704,7 +847,7 @@ namespace FanucDataCollector.Services.Events
                     signalEvent.SignalName,
                     sessionId == "" ? "无主会话" : sessionId,
                     productId?.ToString() ?? "未绑定",
-                    DetermineProductSource(productId, activeSession, rule),  // ✅ 新增
+                    productSource,
                     window.RecordSignalConfigIds.Count);
 
                 UpdateHealthSessionStats(signalEvent.DeviceName);  // ✅ 新增
@@ -774,14 +917,25 @@ namespace FanucDataCollector.Services.Events
                     // 执行 Flux 查询
                     var queryApi = _influxClient.GetQueryApi();
 
+                    var startTimeUtc = window.StartTime.Kind == DateTimeKind.Utc
+    ? window.StartTime
+    : window.StartTime.ToUniversalTime();
+
+                    var endTimeUtc = endTime.Kind == DateTimeKind.Utc
+                        ? endTime
+                        : endTime.ToUniversalTime();
+
                     var fluxQuery = $@"
 from(bucket: ""robot_data"")
-  |> range(start: {window.StartTime:yyyy-MM-ddTHH:mm:ssZ}, stop: {endTime:yyyy-MM-ddTHH:mm:ssZ})
+  |> range(start: {startTimeUtc:yyyy-MM-ddTHH:mm:ss.fffZ}, stop: {endTimeUtc:yyyy-MM-ddTHH:mm:ss.fffZ})
   |> filter(fn: (r) => r._measurement == ""robot_signal"")
   |> filter(fn: (r) => r.snapshot_id == ""{window.SnapshotId}"")
   |> keep(columns: [""_time"", ""device_name"", ""signal_name"", ""address_type"", ""_value"", ""is_alarm""])
   |> sort(columns: [""_time""])
 ";
+
+                    _logger.LogDebug("【Flux 查询】SnapshotId={Id}, StartTime={Start}, EndTime={End}",
+                        window.SnapshotId, startTimeUtc, endTimeUtc);
 
                     var org = _influxOptions?.Organization ?? "fanuc";
                     var tables = await queryApi.QueryAsync(fluxQuery, org);
@@ -844,8 +998,11 @@ from(bucket: ""robot_data"")
                 });
 
                 _logger.LogInformation(LogEvents.RecordingWindowEnded,
-                    "【Recording Window 结束并归档】SnapshotId={SnapshotId}, Device={Device}, Duration={Duration}s, DataPoints={Count}",
-                    window.SnapshotId, window.DeviceName, entity.DurationSeconds, window.ProductId?.ToString() ?? "未绑定", dataPoints.Count);
+    "【Recording Window 结束并归档】SnapshotId={SnapshotId}, Device={Device}, " +
+    "Duration={Duration}s, ProductId={ProductId}, DataPoints={Count}",
+    window.SnapshotId, window.DeviceName, entity.DurationSeconds,
+    window.ProductId?.ToString() ?? "未绑定",
+    dataPoints.Count);
 
                 UpdateHealthSessionStats(window.DeviceName);  // ✅ 新增
             }
@@ -894,8 +1051,10 @@ from(bucket: ""robot_data"")
                     endContext.Success();
 
                     _logger.LogInformation(LogEvents.SessionEnded,
-                        "【会话结束】SessionId={SessionId}, Device={Device}, TriggerSignal={Signal}, Duration={Duration:F1}s, Reason={Reason}",
-                        sessionId, session.DeviceName, session.TriggerSignalName, duration, reason, session.ProductId?.ToString() ?? "未绑定");
+     "【会话结束】SessionId={SessionId}, Device={Device}, TriggerSignal={Signal}, " +
+     "Duration={Duration:F1}s, Reason={Reason}, ProductId={ProductId}",
+     sessionId, session.DeviceName, session.TriggerSignalName, duration, reason,
+     session.ProductId?.ToString() ?? "未绑定");
 
                     UpdateHealthSessionStats(session.DeviceName);  // ✅ 新增
                 }
@@ -1015,7 +1174,7 @@ from(bucket: ""robot_data"")
                     case "READFROMROBOT":
                         // 从机器人/PLC 读取参数
                         _logger.LogInformation("【调试-Step7】匹配到 ReadFromRobot 策略，开始读取参数");
-                        return await AcquireProductFromParametersAsync(deviceName, rule);
+                        return await AcquireProductFromParametersAsync(deviceName, rule, scope);
 
                     case "INHERITFROMMESSYSTEM":
                         // 从 MES 系统继承（预留接口）
@@ -1040,34 +1199,45 @@ from(bucket: ""robot_data"")
         /// <summary>
         /// 从机器人参数动态创建产品（场景3：RecordingWindow 触发时）
         /// </summary>
-        private async Task<long?> AcquireProductFromParametersAsync(string deviceName, TriggerRule rule)
+        private async Task<long?> AcquireProductFromParametersAsync(string deviceName, TriggerRule rule, IServiceScope existingScope)
         {
             try
             {
-                // 提前检查：如果没有参数映射配置，则直接返回，不输出警告
-                if (string.IsNullOrEmpty(rule.ParameterMapping))
+                // ✅ 防护1：未配置策略
+                if (string.IsNullOrEmpty(rule.ProductAcquisitionStrategy))
                 {
+                    _logger.LogDebug(
+                "【产品获取跳过】未配置产品获取策略，Device={Device}", deviceName);
                     return null;
                 }
 
-                using var scope = _scopeFactory.CreateScope();
-                var productService = scope.ServiceProvider.GetRequiredService<IProductManagementService>();
-                var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
-                var robotManager = scope.ServiceProvider.GetRequiredService<FanucRobotManager>();
+                // ✅ 防护2：未配置参数映射
+                if (string.IsNullOrEmpty(rule.ParameterMapping))
+                {
+                    _logger.LogDebug(
+                        "【产品获取跳过】未配置参数映射，Device={Device}", deviceName);
+                    return null;
+                }
+
+                // ✅ 替换为（复用传入的 scope）：
+                var productService = existingScope.ServiceProvider.GetRequiredService<IProductManagementService>();
+                var dbContext = existingScope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
+                var robotManager = existingScope.ServiceProvider.GetRequiredService<FanucRobotManager>();
 
                 // 解析策略配置
-                var strategy = System.Text.Json.JsonSerializer.Deserialize<ProductAcquisitionConfig>(rule.ProductAcquisitionStrategy ?? "{}", new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                var strategy = System.Text.Json.JsonSerializer.Deserialize<ProductAcquisitionConfig>(rule.ProductAcquisitionStrategy,new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
                 if (strategy == null || strategy.ProductTypeId == 0)
                 {
-                    _logger.LogWarning("产品获取策略解析失败或未指定 ProductTypeId");
+                    _logger.LogDebug("【产品获取跳过】策略配置解析失败或未指定 ProductTypeId，Device={Device}", deviceName);
                     return null;
                 }
 
                 // 解析参数映射
-                var parameterMappings = System.Text.Json.JsonSerializer.Deserialize<List<ParameterMapping>>(rule.ParameterMapping);
+                var parameterMappings = System.Text.Json.JsonSerializer.Deserialize<List<ParameterMapping>>(rule.ParameterMapping, new System.Text.Json.JsonSerializerOptions{PropertyNameCaseInsensitive = true });
                 if (parameterMappings == null || !parameterMappings.Any())
                 {
-                    _logger.LogWarning("参数映射列表为空");
+                    _logger.LogDebug(
+                "【产品获取跳过】参数映射列表为空，Device={Device}", deviceName);
                     return null;
                 }
 
@@ -1257,21 +1427,89 @@ from(bucket: ""robot_data"")
         }
 
 
+
         /// <summary>
-        /// 判断产品来源（用于日志输出）
+        /// 评估触发条件（支持布尔型和数值型）
         /// </summary>
-        private string DetermineProductSource(long? productId, ProcessSession? activeSession, TriggerRule rule)
+        /// <param name="rule">触发规则</param>
+        /// <param name="currentValue">当前信号值</param>
+        /// <param name="lastBoolValue">上一次的布尔值（用于上升沿/下降沿判断）</param>
+        /// <returns>是否满足触发条件</returns>
+        private bool EvaluateTriggerCondition(TriggerRule rule, object? currentValue, bool lastBoolValue)
         {
-            if (!productId.HasValue)
-                return "无产品";
+            if (currentValue == null) return false;
 
-            if (!string.IsNullOrEmpty(rule.ProductAcquisitionStrategy))
-                return "查询匹配";
+            // ==================== 数值型触发（GreaterThan / LessThan / Equals / Between） ====================
+            if (rule.TriggerOperator != null && double.TryParse(currentValue?.ToString(), out double numericValue))
+            {
+                _logger.LogDebug("【触发评估-数值型】Signal={Signal}, Operator={Operator}, Value={Value}, Threshold={Threshold}",
+                    rule.SignalName, rule.TriggerOperator, numericValue, rule.TriggerThreshold);
 
-            if (activeSession != null && activeSession.ProductId == productId)
-                return "继承主会话";
+                switch (rule.TriggerOperator.ToUpper())
+                {
+                    case "GREATERTHAN":
+                        if (double.TryParse(rule.TriggerThreshold, out var gtThreshold))
+                        {
+                            return numericValue > gtThreshold;
+                        }
+                        break;
 
-            return "未知";
+                    case "LESSTHAN":
+                        if (double.TryParse(rule.TriggerThreshold, out var ltThreshold))
+                        {
+                            return numericValue < ltThreshold;
+                        }
+                        break;
+
+                    case "EQUALS":
+                        if (double.TryParse(rule.TriggerValue, out var eqValue))
+                        {
+                            return Math.Abs(numericValue - eqValue) < 0.0001; // 浮点数比较容差
+                        }
+                        break;
+
+                    case "BETWEEN":
+                        // TriggerThreshold 格式：min,max
+                        if (!string.IsNullOrEmpty(rule.TriggerThreshold))
+                        {
+                            var parts = rule.TriggerThreshold.Split(',');
+                            if (parts.Length == 2 &&
+                                double.TryParse(parts[0], out var min) &&
+                                double.TryParse(parts[1], out var max))
+                            {
+                                return numericValue >= min && numericValue <= max;
+                            }
+                        }
+                        break;
+                }
+
+                _logger.LogWarning("数值型触发条件配置错误，Operator={Operator}, Threshold={Threshold}",
+                    rule.TriggerOperator, rule.TriggerThreshold);
+                return false;
+            }
+
+            // ==================== 布尔型触发（RisingEdge / FallingEdge / ValueChanged） ====================
+            bool currentBool;
+            try
+            {
+                currentBool = Convert.ToBoolean(currentValue);
+            }
+            catch
+            {
+                _logger.LogWarning("无法将值转换为布尔型，Value={Value}", currentValue);
+                return false;
+            }
+
+            _logger.LogDebug("【触发评估-布尔型】Signal={Signal}, Condition={Condition}, LastValue={Last}, CurrentValue={Current}",
+                rule.SignalName, rule.TriggerCondition, lastBoolValue, currentBool);
+
+            return rule.TriggerCondition switch
+            {
+                "RisingEdge" => !lastBoolValue && currentBool,
+                "FallingEdge" => lastBoolValue && !currentBool,
+                "ValueChanged" => lastBoolValue != currentBool,
+                _ => false
+            };
         }
 
 
@@ -1293,8 +1531,32 @@ from(bucket: ""robot_data"")
             {
                 _cts?.Cancel();
 
-                // 结束所有活跃会话
-                _logger.LogInformation("正在结束 {Count} 个活跃会话...", _activeSessions.Count);
+                // ==================== 步骤 1：先结束所有 Recording Window（数据归档优先） ====================
+                _logger.LogInformation("【停止步骤 1/2】正在结束 {Count} 个 Recording Window...", _activeRecordingWindows.Count);
+
+                var endWindowTasks = _activeRecordingWindows.Values
+                    .Select(w => EndRecordingWindowAsync(w))
+                    .ToList();
+
+                if (endWindowTasks.Any())
+                {
+                    var allWindowsTask = Task.WhenAll(endWindowTasks);
+                    var timeoutTask = Task.Delay(TimeSpan.FromSeconds(8)); // 增加超时时间到 8 秒
+
+                    var completedTask = await Task.WhenAny(allWindowsTask, timeoutTask);
+
+                    if (completedTask == allWindowsTask)
+                    {
+                        _logger.LogInformation("✅ 所有 Recording Window 已正常归档");
+                    }
+                    else
+                    {
+                        _logger.LogWarning("⚠️  部分 Recording Window 未在 8 秒内归档完成");
+                    }
+                }
+
+                // ==================== 步骤 2：再结束所有主会话 ====================
+                _logger.LogInformation("【停止步骤 2/2】正在结束 {Count} 个活跃会话...", _activeSessions.Count);
 
                 var endSessionTasks = _activeSessions.Values
                     .Select(s => EndSession(s.SessionId, "ServiceStopping"))
@@ -1314,30 +1576,6 @@ from(bucket: ""robot_data"")
                     else
                     {
                         _logger.LogWarning("⚠️  部分会话未在 5 秒内结束");
-                    }
-                }
-
-                // 结束所有 Recording Window
-                _logger.LogInformation("正在结束 {Count} 个 Recording Window...", _activeRecordingWindows.Count);
-
-                var endWindowTasks = _activeRecordingWindows.Values
-                    .Select(w => EndRecordingWindowAsync(w))
-                    .ToList();
-
-                if (endWindowTasks.Any())
-                {
-                    var allWindowsTask = Task.WhenAll(endWindowTasks);
-                    var timeoutTask = Task.Delay(TimeSpan.FromSeconds(5));
-
-                    var completedTask = await Task.WhenAny(allWindowsTask, timeoutTask);
-
-                    if (completedTask == allWindowsTask)
-                    {
-                        _logger.LogInformation("✅ 所有 Recording Window 已正常结束");
-                    }
-                    else
-                    {
-                        _logger.LogWarning("⚠️  部分 Recording Window 未在 5 秒内结束");
                     }
                 }
 
