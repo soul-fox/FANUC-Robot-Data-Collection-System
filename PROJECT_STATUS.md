@@ -1506,3 +1506,320 @@ GET /api/products/{productId}/time-series
 
 ---
 （以上为新增内容，追加于原第21章末尾）
+
+
+## 23. B阶段收尾与C阶段规划（2026-07-11 更新）
+
+### 23.1 本次开发内容总结
+
+本次开发集中完成了以下工作，标志着 **B阶段（产品关联与追溯）正式收尾**：
+
+---
+
+#### 23.1.1 EventTriggerEngine 系列 Bug 修复
+
+**已修复的问题：**
+
+| 编号 | 问题描述 | 严重程度 |
+|------|----------|----------|
+| Bug1 | `EndSession` 日志参数数量不匹配，ProductId 未输出 | 中 |
+| Bug2 | `EndRecordingWindowAsync` 日志参数数量不匹配 | 中 |
+| Bug3 | 服务重启后 `_lastTriggerValues` 未同步，可能误判上升沿 | 高 |
+| Bug4 | `StopAsync` 中 RecordingWindow 与 Session 并发归档，顺序错误 | 中 |
+| Bug5 | `RecoverRunningSessionsAsync` 未处理未结束的 RecordingWindow | 中 |
+| Bug6 | 非布尔值触发条件（GreaterThan/LessThan等）未实现 | 中 |
+| 额外 | 主会话信号变 false 后无法关闭主会话 | 高 |
+
+**核心修复：`ProcessSignalChangedEventAsync` 重构**
+
+修复前的错误逻辑：
+- 使用 `EvaluateTriggerCondition` 统一拦截，信号变为 false 时直接 return，导致结束会话逻辑永远无法执行。
+
+修复后的正确逻辑：
+- `isRisingEdge` / `isFallingEdge` 独立判断
+- 启动逻辑：由 `TriggerCondition` 配置决定
+- 结束逻辑：固定检测 `isFallingEdge`，与启动条件无关
+- 两者独立判断，互不干扰
+
+```csharp
+// 修复后的核心逻辑
+bool isRisingEdge  = isBoolSignal && !lastBoolValue && currentBoolValue;
+bool isFallingEdge = isBoolSignal && lastBoolValue  && !currentBoolValue;
+
+// 启动：由规则配置决定
+bool shouldStart = rule.TriggerCondition switch
+{
+    "RisingEdge"  => isRisingEdge,
+    "FallingEdge" => isFallingEdge,
+    _             => numericTriggered
+};
+
+// 结束：固定检测下降沿（与启动条件独立）
+if (isFallingEdge)
+{
+    await EndSession(sessionToEnd.SessionId, "SignalReturnedFalse");
+}
+```
+
+**新增风险修复：**
+
+| 编号 | 风险描述 | 修复方式 |
+|------|----------|----------|
+| 风险1 | LoadTriggerRules N+1 查询 | 改为 Join 一次查询 |
+| 风险2 | 策略注释混乱 | 统一为策略1/2/3命名 |
+| 风险3 | Scope 双层嵌套 | existingScope 参数传递复用 |
+| 风险4 | RecordingWindow 无超时保护 | CheckTimeoutSessionsAsync 增加窗口超时检查 |
+| 风险5 | ProcessSession.ProductId 非线程安全 | 增加 lock 保护 |
+| 风险6 | Flux 查询时间格式不精确 | 统一使用 yyyy-MM-ddTHH:mm:ss.fffZ |
+
+#### 23.1.2 P0-1：场景4误导性警告修复
+
+**问题：** `StartRecordingWindowAsync` 在未配置产品获取策略时，仍然进入 `AcquireProductFromParametersAsync` 方法，导致日志输出：
+
+```text
+产品获取策略解析失败或未指定 ProductTypeId
+```
+
+**修复方案：**
+
+- 在 `StartRecordingWindowAsync` 中通过 else if 链提前判断，无策略时直接走继承逻辑，不进入获取方法
+- `AcquireProductFromParametersAsync` 开头增加双重防护：策略为空 → 直接返回 null（Debug 级日志）；参数映射为空 → 直接返回 null（Debug 级日志）
+- 引入明确的 `productSource` 变量替代 `DetermineProductSource()` 方法，日志可精确显示产品来源
+
+**修复后产品来源日志：**
+
+```text
+机器人参数匹配   → 策略1：有配置，从机器人读取参数查询产品
+继承主会话       → 策略2：无配置，从活跃主会话继承产品
+主会话未绑定产品 → 策略2降级：主会话存在但未绑定
+无策略无主会话   → 策略3：两者都没有，不绑定产品
+```
+
+#### 23.1.3 P0-2：ProductBindingController 完整重写
+
+**原版本问题：** 无参数校验、无重复绑定规则、错误响应不统一。
+
+**新版本改进：**
+
+新增统一响应模型：
+
+```csharp
+ApiResponse<T>         // 带数据的响应
+ApiResponse            // 无数据的响应
+ErrorCodes             // 错误码常量
+```
+
+新增完整请求模型（含 DataAnnotations 校验）：
+
+```csharp
+BindProductToSessionRequest  // 含 OverrideStrategy + FinishedSessionStrategy
+BindProductToWindowRequest   // 含 OverrideStrategy
+```
+
+**新增业务规则：**
+
+| 规则 | 默认策略 | 可配置策略 |
+|------|----------|------------|
+| 重复绑定（会话已有产品） | Reject（409） | Override（允许覆盖） |
+| 已结束会话绑定 | Reject（409） | Allow（允许补绑） |
+| 会话不存在 | 404 | - |
+| 快照不存在 | 404 | - |
+
+**新增接口：**
+
+```text
+POST /api/products/bind-to-session          → 绑定到主会话
+POST /api/products/bind-to-recording-window → 绑定到录制窗口
+GET  /api/products/{productCode}            → 查询产品详情
+POST /api/products/search                   → 按属性组合搜索产品
+```
+
+#### 23.1.4 B6：产品追溯系统（核心功能完成）
+
+新增服务：`IProductTraceabilityService` / `ProductTraceabilityService`
+
+**核心能力：**
+
+1. **GetFullTraceAsync**：产品全生命周期追溯报告
+   - 产品基本信息 + 动态属性
+   - 关联主会话列表（SessionSummaryDto，纯 DTO，无循环引用）
+   - 关联快照/录制窗口列表（SnapshotSummaryDto，纯 DTO）
+   - 完整时间线（按时间升序，包含所有关键事件节点）
+   - 统计摘要（会话数/录制窗口数/报警次数）
+
+2. **GetTimeSeriesDataAsync**：InfluxDB 时序数据查询
+   - 自动根据时间跨度推荐聚合窗口
+   - 支持手动指定聚合窗口（5s/10s/30s/1m/5m/10m/30m/1h）
+   - 支持信号名称过滤
+   - 30 秒查询超时保护，超时返回 408
+   - 最大返回 20,000 条数据，防止内存溢出
+   - 时间范围不超过 24 小时限制
+
+**关键技术决策：**
+
+- 永远不将 EF 实体直接暴露给 API 层（防止循环引用）
+- 统一使用 DTO 映射，`AsNoTracking()` 提升查询性能
+- InfluxDB 追溯：先查 MySQL 获取 sessionIds + snapshotIds，再用 OR 条件拼装 Flux 查询，覆盖主会话和录制窗口两种数据
+
+**聚合窗口自动推荐规则：**
+
+| 查询时间跨度 | 自动推荐窗口 | 预计返回点数（10信号） |
+|--------------|--------------|------------------------|
+| ≤ 2 分钟 | 原始数据 | ~2,400 条 |
+| ≤ 10 分钟 | 5s | ~1,200 条 |
+| ≤ 30 分钟 | 10s | ~1,800 条 |
+| ≤ 1 小时 | 30s | ~1,200 条 |
+| ≤ 4 小时 | 1m | ~2,400 条 |
+| ≤ 12 小时 | 5m | ~1,440 条 |
+| > 12 小时 | 10m | ~1,440 条 |
+
+**新增追溯 API：**
+
+```text
+GET /api/traceability/products/{productId}/report
+    → 产品全生命周期追溯报告（MySQL）
+
+GET /api/traceability/products/{productId}/timeseries
+    ?startTime=2026-07-11T00:00:00Z
+    &endTime=2026-07-11T04:00:00Z
+    &aggregateWindow=1m
+    &signalNames=R1,R2
+    &maxPoints=5000
+    → 产品时序数据（InfluxDB）
+```
+
+### 23.2 当前各模块完成度（2026-07-11 更新）
+
+| 模块 | 完成度 | 说明 |
+|------|--------|------|
+| 设备采集（FANUC 全信号类型） | ✅ 100% | DI/DO/GI/GO/UI/UO/R/PR 全覆盖 |
+| STA 线程 + FRRJIF | ✅ 100% | 稳定运行 |
+| 重连机制（指数退避） | ✅ 100% | 最大 60 秒 |
+| InfluxDB 写入（批量+重试） | ✅ 100% | 稳定 |
+| 事件触发引擎 | ✅ 95% | Bug 全部修复，非布尔触发已支持 |
+| 会话管理（主会话+录制窗口） | ✅ 95% | 含重启恢复、超时检查 |
+| 选择性归档（record_signals） | ✅ 95% | 精准归档配置信号 |
+| 健康监控（4项优化） | ✅ 100% | 完整 |
+| 优雅停止 | ✅ 100% | 先归档窗口再结束会话 |
+| 产品基础表结构与 Entity | ✅ 100% | EAV 模型 |
+| 产品与会话绑定 | ✅ 100% | 含继承、回写 |
+| 产品属性读写服务 | ✅ 100% | CRUD + 动态属性 |
+| 产品注入与绑定（B5） | ✅ 95% | 三种策略均已验证 |
+| 产品追溯系统（B6） | ✅ 90% | 核心功能完成 |
+| Web API（产品绑定+追溯） | ✅ 90% | 含参数校验、统一响应 |
+| 前端 Dashboard | ❌ 0% | C 阶段目标 |
+| SignalR 实时推送 | ❌ 0% | C 阶段目标 |
+| 报警展示 | ❌ 0% | C 阶段目标 |
+
+### 23.3 B 阶段遗留待优化项（P2，不阻塞 C 阶段）
+
+以下内容暂缓，在 C 阶段开发过程中视情况补充：
+
+1. **产品属性唯一性数据库约束**
+
+```sql
+-- 同一产品的同一属性只能有一条值
+UNIQUE KEY uk_product_attribute_value (product_id, attribute_definition_id);
+-- 同一产品类型下属性 Key 不重复
+UNIQUE KEY uk_product_type_attribute (product_type_id, attribute_key);
+```
+
+2. **EAV 属性匹配查询性能优化**  
+   当前 `FindByAttributesAsync` 先加载全部产品到内存再过滤，数据量增大后需改为 SQL 端 EXISTS 子查询。
+
+3. **产品状态机**  
+   当前状态为普通字符串，后续建议限制合法转换路径：
+
+```text
+Created → Running → Finished
+                  → Aborted
+                  → Failed
+```
+
+4. **API 鉴权与调用审计**
+
+### 23.4 C 阶段规划：前端 Web Dashboard
+
+B 阶段完成后，系统已具备完整的数据采集、事件触发、产品追溯后端能力。C 阶段的目标是将这些能力可视化，构建本地 Kiosk 模式的 Web Dashboard。
+
+#### 23.4.1 技术选型（已在架构决策中锁定）
+
+- 前端框架：Vue 3 + Element Plus + ECharts
+- 实时通信：SignalR（.NET 8 内置）
+- 部署模式：本地 Kiosk（浏览器全屏，随系统自启动）
+
+#### 23.4.2 C 阶段功能模块
+
+**C1：SignalR 实时数据推送（后端）**
+
+在现有 `FanucCollector` 采集循环中，每个采集周期结束后，通过 SignalR Hub 向前端推送实时信号数据。
+
+```csharp
+// 需新增
+public class DataCollectionHub : Hub { }
+
+// 在 FanucCollector 中注入并推送
+await _hubContext.Clients.All.SendAsync("SignalUpdated", new {
+    DeviceName = ...,
+    Timestamp  = ...,
+    Signals    = pointsToWrite
+});
+```
+
+**C2：前端页面规划**
+
+| 页面 | 核心内容 |
+|------|----------|
+| 实时监控页 | 各机器人连接状态、当前信号值、实时趋势图（ECharts） |
+| 报警页 | 实时报警列表、历史报警查询、报警确认 |
+| 产品追溯页 | 按产品编码/属性搜索、生命周期时间线、时序数据图表 |
+| 配置管理页 | 设备配置、信号配置、触发规则配置（动态修改不重启） |
+| 系统健康页 | CPU/内存/GC、采集成功率、重连次数等健康指标展示 |
+
+**C3：配置动态加载（热更新）**
+
+当前触发规则在启动时一次性从数据库加载到内存。前端修改配置后，需要触发 `EventTriggerEngine.LoadTriggerRulesFromDatabaseAsync()` 重新加载，无需重启服务。
+
+新增 API：
+
+```text
+POST /api/config/reload-trigger-rules → 热重载触发规则
+POST /api/config/reload-device-config → 热重载设备配置（可能需要重连）
+```
+
+#### 23.4.3 C 阶段实施顺序
+
+| 子阶段 | 内容 | 预估工作量 |
+|--------|------|------------|
+| C1 | SignalR Hub + 后端实时推送 | 1天 |
+| C2 | Vue 3 项目初始化 + 路由 + 布局 | 0.5天 |
+| C3 | 实时监控页（SignalR 接收 + ECharts） | 2天 |
+| C4 | 产品追溯页（调用 B6 API + 时间线展示） | 2天 |
+| C5 | 报警页（实时 + 历史） | 1天 |
+| C6 | 配置管理页（设备/信号/触发规则 CRUD） | 2天 |
+| C7 | 系统健康页 | 1天 |
+| C8 | Kiosk 模式自启动配置 | 0.5天 |
+
+### 23.5 下一步立即行动
+
+根据以上规划，建议下一步按以下顺序推进：
+
+1. **C1：SignalR 后端集成（1天）**
+   - 在 `Program.cs` 注册 SignalR
+   - 新建 `DataCollectionHub`
+   - 在 `FanucCollector` 中注入 `IHubContext` 并推送数据
+   - 验证：用 Postman WebSocket 客户端验收推送效果
+
+2. **C2~C3：实时监控前端（2~3天）**
+   - Vue 3 项目初始化
+   - 连接 SignalR，接收实时数据
+   - ECharts 实时趋势图
+
+3. **C4：产品追溯前端（2天）**
+   - 调用 `/api/traceability/products/{id}/report`
+   - 时间线可视化组件
+   - 调用 `/api/traceability/products/{id}/timeseries`
+   - ECharts 历史趋势图（含聚合选择）
+
+后续 C5~C8 按顺序推进。
+
