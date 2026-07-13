@@ -11,6 +11,8 @@ using System.Diagnostics;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.SignalR;
+using FanucDataCollector.Hubs;
 
 namespace FanucDataCollector.Services.Fanuc
 {
@@ -24,6 +26,7 @@ namespace FanucDataCollector.Services.Fanuc
         private readonly HealthMetricsService _healthMetrics;
         private readonly ExceptionHandlingService _exceptionHandler;
         private readonly LogContextService _logContext;
+        private readonly IHubContext<DataCollectionHub, IDataCollectionClient> _hubContext;
 
         public FanucCollector(
             ILogger<FanucCollector> logger,
@@ -33,7 +36,8 @@ namespace FanucDataCollector.Services.Fanuc
             EventTriggerEngine eventTriggerEngine,
             HealthMetricsService healthMetrics,
             ExceptionHandlingService exceptionHandler,
-            LogContextService logContext)
+            LogContextService logContext,
+            IHubContext<DataCollectionHub, IDataCollectionClient> hubContext)
         {
             _logger = logger;
             _robotManager = robotManager;
@@ -43,6 +47,7 @@ namespace FanucDataCollector.Services.Fanuc
             _healthMetrics = healthMetrics;
             _exceptionHandler = exceptionHandler;
             _logContext = logContext;
+            _hubContext = hubContext;
         }
 
         public async Task StartAsync(DeviceConfigDto config, CancellationToken stoppingToken)
@@ -470,6 +475,14 @@ namespace FanucDataCollector.Services.Fanuc
                     // ==================== 写入 InfluxDB（增强版） ====================
                     if (pointsToWrite.Any())
                     {
+                        // ==================== 新增：先推送到前端 ====================
+                        await PublishRealtimeDataAsync(
+                            fanucConfig,
+                            pointsToWrite,
+                            stoppingToken);
+                        // =======================================================
+
+
                         using var writeContext = _logContext.BeginNestedOperation(
                             "InfluxDBWrite",
                             fanucConfig.DeviceName,
@@ -609,6 +622,88 @@ namespace FanucDataCollector.Services.Fanuc
                 "PR_JOINT" or "PR_WORLD" => "0,0,0,0,0,0",
                 _ => 0
             };
+        }
+
+
+        // ==================== SignalR 实时推送 ====================
+
+        /// <summary>
+        /// 将一个采集周期的数据批量推送给前端
+        /// SignalR 推送失败不能中断设备采集
+        /// </summary>
+        private async Task PublishRealtimeDataAsync(
+            FanucConfig config,
+            IReadOnlyCollection<TimeSeriesPoint> points,
+            CancellationToken cancellationToken)
+        {
+            if (points.Count == 0) return;
+
+            try
+            {
+                var payload = new RealtimeSignalBatchDto
+                {
+                    DeviceName = config.DeviceName,
+                    DeviceType = config.DeviceType,
+                    Timestamp = DateTime.UtcNow,
+                    Signals = points.Select(point =>
+                    {
+                        int.TryParse(
+                            point.Tags.GetValueOrDefault("address"),
+                            out var address);
+
+                        object? value = null;
+
+                        if (point.Fields.TryGetValue("value", out var numericValue))
+                        {
+                            value = numericValue;
+                        }
+                        else if (point.Fields.TryGetValue("value_str", out var stringValue))
+                        {
+                            value = stringValue;
+                        }
+
+                        return new RealtimeSignalValueDto
+                        {
+                            SignalName = point.Tags.GetValueOrDefault("signal_name") ?? "",
+                            AddressType = point.Tags.GetValueOrDefault("address_type") ?? "",
+                            Address = address,
+                            AddressRaw = null,  // FANUC 暂不使用复杂地址
+                            Value = value,
+                            IsAlarm = string.Equals(
+                                point.Tags.GetValueOrDefault("is_alarm"),
+                                "true",
+                                StringComparison.OrdinalIgnoreCase),
+                            SessionId = point.Tags.GetValueOrDefault("session_id"),
+                            SnapshotId = point.Tags.GetValueOrDefault("snapshot_id"),
+                            SignalTimestamp = null  // 可选：如果需要精确信号时间，可从 point.Timestamp 获取
+                        };
+                    }).ToList()
+                };
+
+                var groupName = DataCollectionHub.GetDeviceGroupName(config.DeviceName);
+
+                await _hubContext.Clients.Group(groupName).ReceiveSignalData(payload);
+                // 临时：向所有前端广播（不使用设备分组）
+                //await _hubContext.Clients.All.ReceiveSignalData(payload);
+
+                _logger.LogTrace(
+                    "[SignalR] 推送实时数据成功，Device={Device}, SignalCount={Count}",
+                    config.DeviceName,
+                    payload.Signals.Count);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // 服务停止时不作为异常处理
+            }
+            catch (Exception ex)
+            {
+                // SignalR 失败不应中断机器人采集和 InfluxDB 写入
+                _logger.LogWarning(
+                    ex,
+                    "[SignalR] 推送实时数据失败，Device={Device}, PointCount={Count}",
+                    config.DeviceName,
+                    points.Count);
+            }
         }
     }
 }

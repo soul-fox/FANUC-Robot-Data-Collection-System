@@ -1,0 +1,18 @@
+﻿namespace FanucDataCollector.Hubs
+{
+    /// <summary>
+    /// 服务端可以调用的前端方法（通用，不依赖设备类型）
+    /// </summary>
+    public interface IDataCollectionClient
+    {
+        /// <summary>
+        /// 推送一个采集周期的实时信号
+        /// </summary>
+        Task ReceiveSignalData(RealtimeSignalBatchDto data);
+
+        /// <summary>
+        /// 推送设备连接状态
+        /// </summary>
+        Task ReceiveConnectionStatus(DeviceConnectionStatusDto status);
+    }
+}

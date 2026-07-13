@@ -12,6 +12,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Serilog;
+using FanucDataCollector.Hubs;
 
 namespace FanucDataCollector
 {
@@ -49,6 +50,17 @@ namespace FanucDataCollector
                         Description = "产品绑定、数据查询等接口"
                     });
                 });
+
+                // ==================== SignalR配置 ====================
+                builder.Services.AddSignalR(Options =>
+                {
+                    Options.EnableDetailedErrors = builder.Environment.IsDevelopment();
+                    Options.KeepAliveInterval = TimeSpan.FromSeconds(15);
+                    Options.ClientTimeoutInterval = TimeSpan.FromSeconds(30);
+                });
+
+
+
 
                 // ==================== 注册服务 ====================
 
@@ -163,6 +175,7 @@ namespace FanucDataCollector
 
                 host.UseRouting();
                 host.MapControllers();  // ✅ 映射 Controller 路由
+                host.MapHub<DataCollectionHub>("/hubs/datacollection");  // ✅ 映射 SignalR Hub
 
                 await host.RunAsync();
             }
