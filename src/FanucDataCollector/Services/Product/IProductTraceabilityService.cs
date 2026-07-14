@@ -108,6 +108,10 @@ namespace FanucDataCollector.Services.Product
         public int? DurationSeconds { get; set; }
         public string? Description { get; set; }
         public bool HasSnapshotData { get; set; } // 是否已归档数据（不返回原始JSON节省带宽）
+
+        //新增：归档的时间数据（json字符串，前端可直接解析）
+        //仅RecordingWindow类型且已归档时才有值
+        public string? SnapshotData { get; set; }
     }
 
     /// <summary>

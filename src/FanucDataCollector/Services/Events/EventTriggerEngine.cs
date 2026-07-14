@@ -946,11 +946,11 @@ from(bucket: ""robot_data"")
                         {
                             dataPoints.Add(new
                             {
-                                Time = record.GetTime(),
+                                Time = record.GetTime()?.ToDateTimeUtc().ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),   // ← 核心修复
                                 SignalName = record.GetValueByKey("signal_name")?.ToString(),
                                 AddressType = record.GetValueByKey("address_type")?.ToString(),
                                 Value = record.GetValue(),
-                                IsAlarm = record.GetValueByKey("is_alarm")?.ToString()
+                                IsAlarm = string.Equals(record.GetValueByKey("is_alarm")?.ToString(), "true", StringComparison.OrdinalIgnoreCase)
                             });
                         }
                     }

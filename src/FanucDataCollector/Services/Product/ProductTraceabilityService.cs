@@ -101,7 +101,10 @@ namespace FanucDataCollector.Services.Product
                 EndTimestamp = s.EndTimestamp,
                 DurationSeconds = s.DurationSeconds,
                 Description = s.Description,
-                HasSnapshotData = !string.IsNullOrEmpty(s.SnapshotData)
+                HasSnapshotData = !string.IsNullOrEmpty(s.SnapshotData),
+
+                //新增：仅RecorddingWindow 类型才传递完整JSON （节省带宽）
+                SnapshotData = s.SnapshotType == "RecordingWindow"? s.SnapshotData : null
             }).ToList();
 
             // 7. 构建时间线
