@@ -93,7 +93,7 @@ namespace FanucDataCollector.Services.Monitoring
     }
 
     /// <summary>
-    /// 全局系统指标
+    /// 全局系统指标（内部状态，Uptime 为 TimeSpan）
     /// </summary>
     public class SystemHealthMetrics
     {
@@ -109,6 +109,24 @@ namespace FanucDataCollector.Services.Monitoring
         public DateTime StartTime { get; set; }
 
         // ==================== GC 信息 ====================
+        public long Gen0Collections { get; set; }
+        public long Gen1Collections { get; set; }
+        public long Gen2Collections { get; set; }
+        public long TotalMemoryMB { get; set; }
+    }
+
+    /// <summary>
+    /// 系统健康指标对外快照（API 返回；Uptime 为秒数，对齐前端）
+    /// </summary>
+    public class SystemHealthSnapshot
+    {
+        public long WorkingSetMemoryMB { get; set; }
+        public long PrivateMemoryMB { get; set; }
+        public double CpuUsagePercent { get; set; }
+        public int ThreadCount { get; set; }
+        public int HandleCount { get; set; }
+        public double Uptime { get; set; }
+        public DateTime StartTime { get; set; }
         public long Gen0Collections { get; set; }
         public long Gen1Collections { get; set; }
         public long Gen2Collections { get; set; }

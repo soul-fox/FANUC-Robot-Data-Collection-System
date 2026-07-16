@@ -1,0 +1,30 @@
+---
+description: FANUC 数据采集系统多设备架构约束（前后端共用认知）
+alwaysApply: true
+---
+
+# 多设备采集系统架构约束
+
+本仓库与前端 `fanuc-dashboard` 是同一套大型工业数据采集系统。
+
+## 业务前提
+
+- 将对接**多种设备**，包括但不限于：机器人（如 FANUC）、PLC（如西门子 S7）、以及其他工业协议设备（如 Modbus 等）。
+- 设计与实现时**禁止**把界面、API、数据表、采集逻辑写死为「仅 FANUC 机器人」；FANUC 是当前已实现类型，不是唯一类型。
+
+## 分层约定
+
+| 层级 | 约定 |
+|------|------|
+| 设备主配置 | 通用表/模型（`device_configs` / `DeviceConfigDto`），用 `DeviceType` 区分 FANUC / SIEMENS_S7 / … |
+| 信号地址配置 | **按设备类型分表**（已有 `signal_fanucconfigs` / `FanucSignalConfig`；西门子等后续 `SignalSiemensConfigs`） |
+| 触发规则 / 会话 / 产品 | 尽量通用，通过设备与信号 ID 关联，勿绑死 FANUC 地址语义 |
+| ConfigController | 信号 CRUD 内按设备类型路由到对应 DbSet；不支持的类型返回明确错误码/文案 |
+| Worker / Collector | 按 `DeviceType` 选择对应采集实现 |
+
+## 改配置/信号相关功能时
+
+1. 先查设备的 `DeviceType`，再读写对应信号表。
+2. 新增设备类型时：补 Options 实体 + EF 配置 + DbSet + Collector + API 分支。
+3. 不要在 `FanucSignalConfig` 上堆其它品牌专用字段。
+4. API 响应与日志需标明设备类型，便于前端区分「空表」与「类型未支持」。

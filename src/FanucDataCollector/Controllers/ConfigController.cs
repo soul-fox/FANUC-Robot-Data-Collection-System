@@ -232,23 +232,49 @@ namespace FanucDataCollector.Controllers
         // ==================== 信号配置 CRUD ====================
 
         /// <summary>
-        /// 获取指定设备的所有信号配置
+        /// 获取指定设备的所有信号配置（当前：FANUC 读 signal_fanucconfigs；其它类型明确提示）
         /// </summary>
         [HttpGet("devices/{deviceId}/signals")]
         public async Task<IActionResult> GetDeviceSignals(long deviceId)
         {
             try
             {
-                var signals = await _dbContext.SignalFanucConfigs
-                    .Where(s => s.DeviceConfigId == deviceId)
-                    .OrderBy(s => s.SignalName)
-                    .ToListAsync();
+                var device = await _dbContext.DeviceConfigs.FindAsync(deviceId);
+                if (device == null)
+                {
+                    return NotFound(new
+                    {
+                        success = false,
+                        message = $"设备 ID {deviceId} 不存在"
+                    });
+                }
+
+                var deviceType = (device.DeviceType ?? string.Empty).Trim().ToUpperInvariant();
+
+                // 多设备扩展点：按 DeviceType 分发表；目前仅 FANUC 有信号表
+                if (deviceType is "FANUC" or "")
+                {
+                    var signals = await _dbContext.SignalFanucConfigs
+                        .Where(s => s.DeviceConfigId == deviceId)
+                        .OrderBy(s => s.Id)
+                        .ToListAsync();
+
+                    return Ok(new
+                    {
+                        success = true,
+                        data = signals,
+                        message = $"获取成功，共 {signals.Count} 个信号",
+                        deviceType = string.IsNullOrEmpty(deviceType) ? "FANUC" : device.DeviceType
+                    });
+                }
 
                 return Ok(new
                 {
                     success = true,
-                    data = signals,
-                    message = $"获取成功，共 {signals.Count} 个信号"
+                    data = Array.Empty<object>(),
+                    message = $"设备类型 {device.DeviceType} 的信号配置尚未接入（仅 FANUC 已支持），请勿当作“查询失败”",
+                    deviceType = device.DeviceType,
+                    supported = false
                 });
             }
             catch (Exception ex)
@@ -270,12 +296,43 @@ namespace FanucDataCollector.Controllers
         {
             try
             {
+                var device = await _dbContext.DeviceConfigs.FindAsync(deviceId);
+                if (device == null)
+                {
+                    return NotFound(new
+                    {
+                        success = false,
+                        message = $"设备 ID {deviceId} 不存在"
+                    });
+                }
+
+                var deviceType = (device.DeviceType ?? string.Empty).Trim().ToUpperInvariant();
+                if (deviceType is not ("FANUC" or ""))
+                {
+                    return BadRequest(new
+                    {
+                        success = false,
+                        message = $"设备类型 {device.DeviceType} 暂不支持在信号表中写入，请等待对应类型信号模型接入"
+                    });
+                }
+
+                if (signal == null || string.IsNullOrWhiteSpace(signal.SignalName))
+                {
+                    return BadRequest(new
+                    {
+                        success = false,
+                        message = "信号名称不能为空"
+                    });
+                }
+
+                signal.Id = 0;
                 signal.DeviceConfigId = deviceId;
 
                 await _dbContext.SignalFanucConfigs.AddAsync(signal);
                 await _dbContext.SaveChangesAsync();
 
-                _logger.LogInformation("创建信号成功: {SignalName}", signal.SignalName);
+                _logger.LogInformation("创建信号成功: {SignalName}, DeviceId={DeviceId}, Type={Type}",
+                    signal.SignalName, deviceId, device.DeviceType);
 
                 return Ok(new
                 {
@@ -386,6 +443,266 @@ namespace FanucDataCollector.Controllers
             }
         }
 
+        // ==================== 触发规则 CRUD ====================
+
+        /// <summary>
+        /// 获取全部触发规则
+        /// </summary>
+        [HttpGet("trigger-rules")]
+        public async Task<IActionResult> GetTriggerRules()
+        {
+            try
+            {
+                var rules = await _dbContext.TriggerRules
+                    .OrderBy(r => r.Id)
+                    .ToListAsync();
+
+                return Ok(new
+                {
+                    success = true,
+                    data = rules,
+                    message = $"获取成功，共 {rules.Count} 条规则"
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "获取触发规则列表失败");
+                return StatusCode(500, new
+                {
+                    success = false,
+                    message = $"获取触发规则失败: {ex.Message}"
+                });
+            }
+        }
+
+        /// <summary>
+        /// 获取单条触发规则
+        /// </summary>
+        [HttpGet("trigger-rules/{id:long}")]
+        public async Task<IActionResult> GetTriggerRule(long id)
+        {
+            try
+            {
+                var rule = await _dbContext.TriggerRules.FindAsync(id);
+                if (rule == null)
+                {
+                    return NotFound(new
+                    {
+                        success = false,
+                        message = $"触发规则 ID {id} 不存在"
+                    });
+                }
+
+                return Ok(new
+                {
+                    success = true,
+                    data = rule
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "获取触发规则失败, ID={Id}", id);
+                return StatusCode(500, new
+                {
+                    success = false,
+                    message = $"获取触发规则失败: {ex.Message}"
+                });
+            }
+        }
+
+        /// <summary>
+        /// 创建触发规则
+        /// </summary>
+        [HttpPost("trigger-rules")]
+        public async Task<IActionResult> CreateTriggerRule([FromBody] TriggerRuleEntity rule)
+        {
+            try
+            {
+                if (rule == null)
+                {
+                    return BadRequest(new { success = false, message = "请求体不能为空" });
+                }
+
+                if (string.IsNullOrWhiteSpace(rule.DeviceType))
+                {
+                    return BadRequest(new { success = false, message = "设备类型不能为空" });
+                }
+
+                if (rule.SignalConfigId <= 0)
+                {
+                    return BadRequest(new { success = false, message = "信号配置 ID 无效" });
+                }
+
+                // 当前 FANUC 信号表校验；后续按多设备类型扩展
+                var deviceType = rule.DeviceType.Trim().ToUpperInvariant();
+                if (deviceType is "FANUC" or "")
+                {
+                    var signalExists = await _dbContext.SignalFanucConfigs
+                        .AnyAsync(s => s.Id == rule.SignalConfigId);
+                    if (!signalExists)
+                    {
+                        return BadRequest(new
+                        {
+                            success = false,
+                            message = $"信号配置 ID {rule.SignalConfigId} 不存在"
+                        });
+                    }
+                }
+
+                var now = DateTime.UtcNow;
+                rule.Id = 0;
+                rule.DeviceType = rule.DeviceType.Trim();
+                rule.RulePurpose = string.IsNullOrWhiteSpace(rule.RulePurpose)
+                    ? "MainSession"
+                    : rule.RulePurpose;
+                rule.TriggerCondition = string.IsNullOrWhiteSpace(rule.TriggerCondition)
+                    ? "RisingEdge"
+                    : rule.TriggerCondition;
+                if (rule.SessionTimeoutSeconds <= 0)
+                {
+                    rule.SessionTimeoutSeconds = 300;
+                }
+                rule.CreatedAt = now;
+                rule.UpdatedAt = now;
+
+                await _dbContext.TriggerRules.AddAsync(rule);
+                await _dbContext.SaveChangesAsync();
+
+                _logger.LogInformation(
+                    "创建触发规则成功: Id={Id}, Purpose={Purpose}, SignalId={SignalId}",
+                    rule.Id, rule.RulePurpose, rule.SignalConfigId);
+
+                return Ok(new
+                {
+                    success = true,
+                    data = rule,
+                    message = "触发规则创建成功"
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "创建触发规则失败");
+                return StatusCode(500, new
+                {
+                    success = false,
+                    message = $"创建触发规则失败: {ex.Message}"
+                });
+            }
+        }
+
+        /// <summary>
+        /// 更新触发规则
+        /// </summary>
+        [HttpPut("trigger-rules/{id:long}")]
+        public async Task<IActionResult> UpdateTriggerRule(long id, [FromBody] TriggerRuleEntity rule)
+        {
+            try
+            {
+                var existing = await _dbContext.TriggerRules.FindAsync(id);
+                if (existing == null)
+                {
+                    return NotFound(new
+                    {
+                        success = false,
+                        message = $"触发规则 ID {id} 不存在"
+                    });
+                }
+
+                if (rule == null)
+                {
+                    return BadRequest(new { success = false, message = "请求体不能为空" });
+                }
+
+                if (rule.SignalConfigId <= 0)
+                {
+                    return BadRequest(new { success = false, message = "信号配置 ID 无效" });
+                }
+
+                existing.DeviceType = string.IsNullOrWhiteSpace(rule.DeviceType)
+                    ? existing.DeviceType
+                    : rule.DeviceType.Trim();
+                existing.SignalConfigId = rule.SignalConfigId;
+                existing.EnableTrigger = rule.EnableTrigger;
+                existing.RulePurpose = string.IsNullOrWhiteSpace(rule.RulePurpose)
+                    ? existing.RulePurpose
+                    : rule.RulePurpose;
+                existing.TriggerCondition = string.IsNullOrWhiteSpace(rule.TriggerCondition)
+                    ? existing.TriggerCondition
+                    : rule.TriggerCondition;
+                existing.TriggerOperator = rule.TriggerOperator;
+                existing.TriggerThreshold = rule.TriggerThreshold;
+                existing.TriggerValue = rule.TriggerValue;
+                existing.RecordSignals = rule.RecordSignals;
+                existing.SessionTimeoutSeconds = rule.SessionTimeoutSeconds > 0
+                    ? rule.SessionTimeoutSeconds
+                    : existing.SessionTimeoutSeconds;
+                existing.Description = rule.Description;
+                existing.ProductAcquisitionStrategy = rule.ProductAcquisitionStrategy;
+                existing.ParameterMapping = rule.ParameterMapping;
+                existing.UpdatedAt = DateTime.UtcNow;
+
+                await _dbContext.SaveChangesAsync();
+
+                _logger.LogInformation("更新触发规则成功: Id={Id}", id);
+
+                return Ok(new
+                {
+                    success = true,
+                    data = existing,
+                    message = "触发规则更新成功"
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "更新触发规则失败, ID={Id}", id);
+                return StatusCode(500, new
+                {
+                    success = false,
+                    message = $"更新触发规则失败: {ex.Message}"
+                });
+            }
+        }
+
+        /// <summary>
+        /// 删除触发规则
+        /// </summary>
+        [HttpDelete("trigger-rules/{id:long}")]
+        public async Task<IActionResult> DeleteTriggerRule(long id)
+        {
+            try
+            {
+                var rule = await _dbContext.TriggerRules.FindAsync(id);
+                if (rule == null)
+                {
+                    return NotFound(new
+                    {
+                        success = false,
+                        message = $"触发规则 ID {id} 不存在"
+                    });
+                }
+
+                _dbContext.TriggerRules.Remove(rule);
+                await _dbContext.SaveChangesAsync();
+
+                _logger.LogInformation("删除触发规则成功: Id={Id}", id);
+
+                return Ok(new
+                {
+                    success = true,
+                    message = "触发规则删除成功"
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "删除触发规则失败, ID={Id}", id);
+                return StatusCode(500, new
+                {
+                    success = false,
+                    message = $"删除触发规则失败: {ex.Message}"
+                });
+            }
+        }
+
         // ==================== 触发规则热重载 ====================
 
         /// <summary>
@@ -396,9 +713,7 @@ namespace FanucDataCollector.Controllers
         {
             try
             {
-                // 调用 EventTriggerEngine 的重新加载方法
-                // 注意：需要在 EventTriggerEngine 中新增此方法
-                // await _eventTriggerEngine.ReloadRulesAsync();
+                await _eventTriggerEngine.ReloadRulesAsync();
 
                 _logger.LogInformation("触发规则热重载完成");
 

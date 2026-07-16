@@ -117,7 +117,14 @@ namespace FanucDataCollector.Services.Events
             _ = Task.Run(async () => await CheckTimeoutSessionsAsync(_cts.Token), _cts.Token);
         }
 
-        
+        /// <summary>
+        /// 热重载触发规则（配置 API 调用，无需重启服务）
+        /// </summary>
+        public Task ReloadRulesAsync()
+        {
+            return LoadTriggerRulesFromDatabaseAsync();
+        }
+
         /// <summary>
         /// 从数据库加载启用的触发规则，并缓存到内存中（优化版：避免 N+1 查询）
         /// </summary>

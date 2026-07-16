@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Text;
@@ -129,6 +130,53 @@ namespace FanucDataCollector.Services.Monitoring
             var metrics = GetOrCreateDeviceMetrics(deviceName);
             metrics.ActiveSessionsCount = activeSessions;
             metrics.ActiveRecordingWindowsCount = activeWindows;
+        }
+
+        // ==================== 对外查询（供 HealthController 使用） ====================
+
+        /// <summary>
+        /// 获取当前系统健康指标（先刷新再返回快照）
+        /// </summary>
+        public SystemHealthSnapshot GetCurrentSystemMetrics()
+        {
+            CollectSystemMetrics();
+
+            return new SystemHealthSnapshot
+            {
+                WorkingSetMemoryMB = _systemMetrics.WorkingSetMemoryMB,
+                PrivateMemoryMB = _systemMetrics.PrivateMemoryMB,
+                CpuUsagePercent = Math.Round(_systemMetrics.CpuUsagePercent, 2),
+                ThreadCount = _systemMetrics.ThreadCount,
+                HandleCount = _systemMetrics.HandleCount,
+                // 前端按秒数解析
+                Uptime = Math.Round(_systemMetrics.Uptime.TotalSeconds, 0),
+                StartTime = _systemMetrics.StartTime,
+                Gen0Collections = _systemMetrics.Gen0Collections,
+                Gen1Collections = _systemMetrics.Gen1Collections,
+                Gen2Collections = _systemMetrics.Gen2Collections,
+                TotalMemoryMB = _systemMetrics.TotalMemoryMB
+            };
+        }
+
+        /// <summary>
+        /// 获取全部设备健康指标
+        /// </summary>
+        public List<DeviceHealthMetrics> GetAllDeviceMetrics()
+        {
+            return _deviceMetrics.Values
+                .OrderBy(m => m.DeviceName)
+                .ToList();
+        }
+
+        /// <summary>
+        /// 获取单个设备健康指标（不存在返回 null）
+        /// </summary>
+        public DeviceHealthMetrics? GetDeviceMetrics(string deviceName)
+        {
+            if (string.IsNullOrWhiteSpace(deviceName))
+                return null;
+
+            return _deviceMetrics.TryGetValue(deviceName, out var metrics) ? metrics : null;
         }
 
         // ==================== 系统指标收集 ====================
