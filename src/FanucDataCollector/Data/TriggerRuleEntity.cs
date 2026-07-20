@@ -62,5 +62,9 @@ namespace FanucDataCollector.Data
 
         [Column("parameter_mapping")]
         public string? ParameterMapping { get; set; }
+
+        // ==================== 新增：动态阈值报警配置 ====================
+        [Column("alarm_config")]
+        public string? AlarmConfig { get; set; }
     }
 }

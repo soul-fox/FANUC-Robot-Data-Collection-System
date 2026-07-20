@@ -124,6 +124,10 @@ namespace FanucDataCollector
                 // ==================== 新增：上下文日志 ====================
                 builder.Services.AddSingleton<LogContextService>();
 
+                // ==================== 新增：注册报警服务 ====================
+                builder.Services.AddSingleton<AlarmService>();
+                // ================================================================
+
                 // ==================== 新增：产品绑定服务 ====================
                 builder.Services.AddScoped<IProductBindingService, ProductBindingService>();
 

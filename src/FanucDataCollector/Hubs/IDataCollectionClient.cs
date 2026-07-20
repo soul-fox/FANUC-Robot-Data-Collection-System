@@ -14,5 +14,10 @@
         /// 推送设备连接状态
         /// </summary>
         Task ReceiveConnectionStatus(DeviceConnectionStatusDto status);
+
+        /// <summary>
+        /// 推送报警事件
+        /// </summary>
+        Task ReceiveAlarm(AlarmEventDto alarm);
     }
 }

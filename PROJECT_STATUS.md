@@ -1823,3 +1823,174 @@ POST /api/config/reload-device-config → 热重载设备配置（可能需要�
 
 后续 C5~C8 按顺序推进。
 
+---
+
+## 24. C 阶段落地进展与业务能力增强（2026-07-20 新增）
+
+> 本章为增量记录，不修改前文历史章节。覆盖 2026-07 中下旬：前端 Dashboard 主链路落地、动态报警阈值模型重构、产品追溯与报警体验修复、配置页产品字段补齐、数据导出等。
+
+### 24.1 总体结论
+
+- **C 阶段前端主链路已基本可用**：Vue 3 + Element Plus + ECharts + SignalR 的本地 Dashboard 已对接后端 API。
+- **报警阈值运行模型已按现场语义重构**：捕获（更新设定值）与监控开启（开始比对）分离，且二者可绑定同一触发规则。
+- **产品追溯时序空曲线问题已定位并修复**（UTC 时间无 `Z` 被按本地时区二次转换）。
+- **触发规则页已补齐产品获取配置 UI**（`product_acquisition_strategy` / `parameter_mapping`）。
+- **产品追溯页、报警页已支持多格式导出**（Excel/CSV/JSON）。
+
+配套前端仓库：`fanuc-dashboard`（与本后端通过 `/api`、`/hubs` 联调）。
+
+### 24.2 前端 Dashboard（C 阶段）落地范围
+
+| 页面 | 状态 | 说明 |
+|------|------|------|
+| 实时监控 | ✅ | SignalR 接收信号，趋势图展示 |
+| 报警管理 | ✅ | 实时/历史/统计；详情含报警前后信号趋势 |
+| 产品追溯 | ✅ | 按产品 ID + 可选时间筛主会话；过程时间线 + 记录窗口归档 + 过程曲线 |
+| 配置管理 | ✅ | 设备 / 信号 / 触发规则 / 报警阈值 / 产品类型 |
+| 系统健康 | ✅ | 对接健康指标接口展示 |
+
+相关后端支撑（此前规划中标为未完成、现已落地的部分）：
+
+- `DataCollectionHub` + 采集侧推送
+- `AlarmController` + `AlarmService` 查询/确认/统计/趋势/`{id}/signal-trend`
+- `ProductTraceabilityController` 报告与时序
+- `ConfigController` 设备/信号/触发规则 CRUD + 热重载
+
+### 24.3 动态报警阈值：捕获与监控开启分离（重要）
+
+#### 24.3.1 现场语义（已对齐）
+
+```text
+A 信号（瞬时事件 / 记录窗口）
+  → 仅更新阈值设定值（CaptureOnly）
+  → 该过程不报警
+
+B 信号（记录窗口，如焊接开始）
+  → 作为「监控开启」窗口
+  → 窗口活跃期间才比对过程量并报警
+
+A 与 B 可以是同一条触发规则（同一信号既更新设定值又开启监控）
+```
+
+#### 24.3.2 配置模型变更
+
+`AlarmConfiguration`（`trigger_rules.alarm_config` JSON）新增：
+
+| 字段 | 含义 |
+|------|------|
+| `AlarmRole` | `Monitor` / `CaptureOnly` |
+| `AlarmEnableTriggerRuleId` | 监控开启所绑定的 **RecordingWindow** 触发规则 ID |
+| `ThresholdSourceSignalConfigId` | 多设备友好的阈值来源信号 ID（优先于 FANUC 地址回退字段） |
+| `ThresholdOffsetMode` | `Absolute` / `Percent` |
+| `ThresholdOffset` | 绝对值带宽或百分比带宽 |
+
+设备级监控项存放于 `RulePurpose = RecordingWindowAlarm` 的规则中；捕获项写入被绑定的瞬时/记录触发规则的 `AlarmConfig`（`CaptureOnly`）。
+
+#### 24.3.3 运行时行为（`EventTriggerEngine` + `FanucCollector`）
+
+1. 捕获规则触发 → `CapturePendingThresholdsFromRuleAsync` 写入设备级暂存中心值 `_pendingThresholdCenters`，**不锁存 Monitor、不报警**。
+2. 监控开启规则对应的 RecordingWindow 启动 → 仅当 Monitor 配置的 `AlarmEnableTriggerRuleId == 当前窗口规则 Id` 时，才 `LatchThresholdsAsync`。
+3. 采集循环中仅对活跃窗口的 `LatchedThresholds` 做比对；边沿去重后写入报警快照（`AlarmService.RecordAlarmSnapshotAsync`）。
+4. 若捕获与开启为同一规则：窗口启动时先捕获再锁存，随后在该窗口内监控。
+
+#### 24.3.4 配置热加载注意点
+
+- 报警阈值页保存后必须热加载触发规则，否则引擎仍使用旧 `AlarmConfig`（表现为「怎么都不报警」）。
+- 已处理：
+  - 前端报警阈值保存成功后调用 `POST /api/config/reload-trigger-rules`
+  - 后端 `ConfigController` 在触发规则创建/更新/删除后自动 `ReloadRulesAsync`
+- MySQL JSON 列不可写入空字符串：`record_signals` / `alarm_config` 等需写合法 JSON 或 `null`（已在前后端做规范化）。
+
+### 24.4 子事件产品继承策略（已落地）
+
+RecordingWindow / InstantEvent 产品解析统一为：
+
+1. **优先继承**活跃主会话的 `ProductId`
+2. 若主会话未绑定，再按本规则的 `product_acquisition_strategy` + `parameter_mapping` 匹配（并可回写主会话）
+
+避免子事件各自抢绑导致主会话产品不一致。
+
+### 24.5 产品追溯时序曲线修复（时区）
+
+#### 问题
+
+- 会话时间从 MySQL/API 返回常为 `2026-07-18T04:09:22`（无时区后缀）。
+- 前端原样传入 `timeseries` 查询时，ASP.NET 按本地时区解析后再转 UTC，查询窗口偏移（例如 +6h / +8h），Influx 返回 0 点。
+- 同窗口带 `Z` 查询可正常返回数千点。
+
+#### 修复
+
+- 后端：`timeseries` 的 `startTime`/`endTime` 改为字符串入参，无时区时按 **UTC** 解析（`AssumeUniversal`）。
+- 前端追溯页：请求时序时对无 `Z` 的会话时间补 `Z` / 按 UTC ISO 发送。
+- 标签查不到时，仍保留按设备名 + 时间窗回退查询（采集点未必带 `session_id`）。
+
+### 24.6 触发规则页：产品字段 UI（前端）
+
+触发规则配置页已支持编辑并回写：
+
+- `product_acquisition_strategy`：获取方式、产品类型、匹配策略、未找到策略、编码模板
+- `parameter_mapping`：属性键 ↔ 信号配置 ID 映射表
+
+列表增加「产品获取」状态列；详情抽屉展示 JSON。对应后端字段此前已存在，本章补齐的是**前端可配置能力**。
+
+### 24.7 数据导出（前端）
+
+产品追溯页、报警页支持用户自选格式导出：
+
+| 格式 | 说明 |
+|------|------|
+| Excel (.xls) | SpreadsheetML，多工作表，Excel 可直接打开 |
+| CSV | UTF-8 + BOM |
+| JSON | 多表结构 |
+
+追溯可选范围：产品信息 / 主会话 / 过程时间线 / 记录与瞬时事件 / 报警 / 归档明细 / 过程曲线点。  
+报警可选范围：实时全部 / 勾选 / 未确认；历史为当前查询结果。
+
+实现为浏览器端导出，不依赖新增后端导出接口。
+
+### 24.8 多设备架构约束（持续有效）
+
+前后端共用约定（见仓库 `.cursor/rules/multi-device-architecture.mdc`）：
+
+- 设备主配置通用（`device_configs` + `DeviceType`）
+- 信号地址按设备类型分表（当前完整实现 FANUC；西门子等预留）
+- 触发规则 / 会话 / 产品尽量通过信号配置 ID 关联，避免写死 FANUC 地址语义
+- 报警阈值来源优先 `ThresholdSourceSignalConfigId`
+
+### 24.9 建议验收清单（上传 GitHub 后联调）
+
+1. 报警阈值页配置 Monitor + 监控开启规则（AUTO）+ 可选捕获规则（ESTOP）→ 保存 → 确认热加载成功。
+2. ESTOP 触发仅见「阈值暂存」，`LatchedThresholds=0`；AUTO 窗口启动见「启用监控 / 阈值锁存」，超限出现报警。
+3. 产品追溯：查询有会话的产品 ID，过程曲线非空；导出 Excel/CSV/JSON 可下载。
+4. 报警页：历史查询后导出；详情趋势图有数据（注意 UTC）。
+5. 触发规则主会话：编辑产品获取策略与参数映射，热重载后主会话可正确匹配产品。
+
+### 24.10 仍待后续项（不阻塞本批提交）
+
+- Siemens / Modbus 等设备采集实现（仍为扩展预留）
+- 产品 EAV 查询性能与唯一性约束（前文 P2）
+- API 鉴权与调用审计
+- 前端多语言（评估可做，建议独立迭代）
+- Kiosk 自启动与正式工控机部署固化
+
+### 24.11 本章涉及的主要文件（便于 Code Review）
+
+**后端（本仓库）**
+
+- `Services/Events/TriggerRule.cs`（`AlarmConfiguration` 扩展）
+- `Services/Events/EventTriggerEngine.cs`（捕获/锁存/开启规则过滤/产品继承）
+- `Services/Fanuc/FanucCollector.cs`（窗口内动态阈值比对）
+- `Services/Monitoring/AlarmService.cs` + `Controllers/AlarmController.cs`
+- `Services/Product/ProductTraceabilityService.cs` + `Controllers/ProductTraceabilityController.cs`
+- `Controllers/ConfigController.cs`（JSON 列规范化 + 规则变更后热加载）
+
+**前端（`fanuc-dashboard`）**
+
+- `views/Config/AlarmThresholdConfig.vue`、`TriggerRuleConfig.vue`
+- `views/Traceability/index.vue`、`views/Alarm/index.vue`
+- `components/ExportDialog.vue`、`utils/exportFile.ts`
+
+---
+
+（第 24 章完 · 2026-07-20）
+

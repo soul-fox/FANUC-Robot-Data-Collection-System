@@ -55,7 +55,17 @@ namespace FanucDataCollector.Services.Fanuc
         /// </summary>
         public async Task<bool> ConnectAsync(string ip)
         {
-            if (_isConnected) return true;
+            lock (_lock)
+            {
+                if (_isConnected) return true;
+
+                // 清理上次失败连接残留的 Core，防止 FRRJIf 连接槽被占用
+                if (_core != null)
+                {
+                    ReleaseCoreResources();
+                }
+            }
+
             _ip = ip;
 
             var tcs = new TaskCompletionSource<bool>();
@@ -108,12 +118,20 @@ namespace FanucDataCollector.Services.Fanuc
                     else
                     {
                         _logger.LogWarning("【真实连接失败】机器人连接失败 → IP: {IP}", ip);
+                        lock (_lock)
+                        {
+                            ReleaseCoreResources();
+                        }
                         tcs.SetResult(false);
                     }
                 }
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "【真实连接异常】IP: {IP}", ip);
+                    lock (_lock)
+                    {
+                        ReleaseCoreResources();
+                    }
                     tcs.SetResult(false);
                 }
             });
@@ -148,26 +166,47 @@ namespace FanucDataCollector.Services.Fanuc
         }
 
         /// <summary>
-        /// 断开连接
+        /// 断开连接（含连接失败后的残留资源清理）
         /// </summary>
         public void Disconnect()
         {
             lock (_lock)
             {
-                if (!_isConnected || _core == null) return;
+                if (_core == null && !_isConnected)
+                    return;
 
                 try
                 {
-                    _core.Disconnect();
-                    _core = null;
-                    _isConnected = false;
-                    _logger.LogInformation("【已断开】机器人连接已关闭 → IP: {IP}", _ip);
+                    if (_isConnected && _core != null)
+                    {
+                        _core.Disconnect();
+                        _logger.LogInformation("【已断开】机器人连接已关闭 → IP: {IP}", _ip);
+                    }
                 }
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "断开机器人连接时发生异常");
                 }
+                finally
+                {
+                    ReleaseCoreResources();
+                }
             }
+        }
+
+        /// <summary>
+        /// 释放 FRRJIf Core 及相关缓存，避免失败重连时占用连接槽
+        /// </summary>
+        private void ReleaseCoreResources()
+        {
+            _core = null;
+            _dataTable = null;
+            _dataNumReg = null;
+            _dataPosReg_Joint = null;
+            _dataPosReg_World = null;
+            _numRegs.Clear();
+            _posRegs.Clear();
+            _isConnected = false;
         }
 
         /// <summary>

@@ -27,6 +27,7 @@ namespace FanucDataCollector.Services.Fanuc
         private readonly ExceptionHandlingService _exceptionHandler;
         private readonly LogContextService _logContext;
         private readonly IHubContext<DataCollectionHub, IDataCollectionClient> _hubContext;
+        private readonly AlarmService _alarmService;  // 新增
 
         public FanucCollector(
             ILogger<FanucCollector> logger,
@@ -37,7 +38,8 @@ namespace FanucDataCollector.Services.Fanuc
             HealthMetricsService healthMetrics,
             ExceptionHandlingService exceptionHandler,
             LogContextService logContext,
-            IHubContext<DataCollectionHub, IDataCollectionClient> hubContext)
+            IHubContext<DataCollectionHub, IDataCollectionClient> hubContext,
+            AlarmService alarmService)  // 新增参数
         {
             _logger = logger;
             _robotManager = robotManager;
@@ -48,6 +50,7 @@ namespace FanucDataCollector.Services.Fanuc
             _exceptionHandler = exceptionHandler;
             _logContext = logContext;
             _hubContext = hubContext;
+            _alarmService = alarmService;  // 新增赋值
         }
 
         public async Task StartAsync(DeviceConfigDto config, CancellationToken stoppingToken)
@@ -348,11 +351,15 @@ namespace FanucDataCollector.Services.Fanuc
                         }
 
                         // ==================== 数据校验 ====================
+                        double numericValue = 0.0;
+                        bool isNumeric = false;
+
                         if (value is IConvertible convertible &&
                             signal.AddressType?.ToUpper() != "PR_JOINT" &&
                             signal.AddressType?.ToUpper() != "PR_WORLD")
                         {
-                            double numericValue = convertible.ToDouble(null);
+                            numericValue = convertible.ToDouble(null);
+                            isNumeric = true;
 
                             if (signal.MinValue.HasValue && numericValue < signal.MinValue.Value)
                             {
@@ -387,6 +394,70 @@ namespace FanucDataCollector.Services.Fanuc
                                 isAlarm = true;
                             }
                         }
+
+                        // ==================== 动态阈值报警判断（RecordingWindow 锁存阈值） ====================
+                        if (isNumeric)
+                        {
+                            var alarmWindows = _eventTriggerEngine.GetActiveRecordingWindows(fanucConfig.DeviceName);
+
+                            foreach (var window in alarmWindows)
+                            {
+                                if (!window.LatchedThresholds.TryGetValue(signal.Id, out double latchedThreshold))
+                                    continue;
+
+                                if (!window.AlarmConfigurations.TryGetValue(signal.Id, out var alarmConfig))
+                                    continue;
+
+                                double? latchedHighThreshold = window.LatchedHighThresholds.TryGetValue(signal.Id, out var high)
+                                    ? high
+                                    : null;
+
+                                bool conditionMet = EvaluateAlarmCondition(
+                                    currentValue: numericValue,
+                                    threshold: latchedThreshold,
+                                    highThreshold: latchedHighThreshold,
+                                    condition: alarmConfig.Condition,
+                                    thresholdOffset: alarmConfig.ThresholdOffset);
+
+                                if (conditionMet)
+                                {
+                                    isAlarm = true;
+
+                                    // 边沿去重：仅从正常→报警时落库/推送，避免每个采集周期刷库
+                                    if (window.ActiveAlarmSignals.TryAdd(signal.Id, 0))
+                                    {
+                                        _logger.LogWarning(
+                                            "【报警触发】Device={Device}, Signal={Signal}, Value={Value:F2}, Threshold={Threshold:F2}, Condition={Condition}",
+                                            fanucConfig.DeviceName, signal.SignalName, numericValue, latchedThreshold, alarmConfig.Condition);
+
+                                        var windowCapture = window;
+                                        var signalCapture = signal;
+                                        var valueCapture = numericValue;
+                                        var thresholdCapture = latchedThreshold;
+                                        var configCapture = alarmConfig;
+
+                                        _ = Task.Run(async () =>
+                                        {
+                                            try
+                                            {
+                                                await _alarmService.RecordAlarmSnapshotAsync(
+                                                    windowCapture, signalCapture, valueCapture, thresholdCapture, configCapture);
+                                            }
+                                            catch (Exception ex)
+                                            {
+                                                _logger.LogError(ex, "记录报警快照失败");
+                                            }
+                                        });
+                                    }
+
+                                    break;
+                                }
+
+                                // 条件恢复：允许下次再次边沿触发
+                                window.ActiveAlarmSignals.TryRemove(signal.Id, out _);
+                            }
+                        }
+                        // ==================================================================================
 
                         // ==================== 构建 InfluxDB 写入值 ====================
                         string fieldName;
@@ -612,6 +683,66 @@ namespace FanucDataCollector.Services.Fanuc
         }
 
         // ==================== 辅助方法 ====================
+
+        /// <summary>
+        /// 评估报警条件是否满足
+        /// </summary>
+        private bool EvaluateAlarmCondition(
+            double currentValue,
+            double threshold,
+            double? highThreshold,
+            string condition,
+            double thresholdOffset)
+        {
+            return condition switch
+            {
+                "GreaterThan" => currentValue > threshold,
+                "LessThan" => currentValue < threshold,
+                "Equals" => Math.Abs(currentValue - threshold) < 0.001,
+                "NotEquals" => Math.Abs(currentValue - threshold) >= 0.001,
+                "GreaterThanOrEqual" => currentValue >= threshold,
+                "LessThanOrEqual" => currentValue <= threshold,
+                "OutsideRange" => EvaluateOutsideRange(currentValue, threshold, highThreshold, thresholdOffset),
+                _ => false
+            };
+        }
+
+        /// <summary>
+        /// OutsideRange：优先使用已锁存上下限；否则用 threshold ± |offset|
+        /// </summary>
+        private static bool EvaluateOutsideRange(
+            double currentValue,
+            double lowThreshold,
+            double? highThreshold,
+            double thresholdOffset)
+        {
+            double low = lowThreshold;
+            double high;
+
+            if (highThreshold.HasValue)
+            {
+                high = highThreshold.Value;
+            }
+            else if (Math.Abs(thresholdOffset) > double.Epsilon)
+            {
+                var half = Math.Abs(thresholdOffset);
+                low = lowThreshold - half;
+                high = lowThreshold + half;
+            }
+            else
+            {
+                return false;
+            }
+
+            if (high < low)
+                (low, high) = (high, low);
+
+            if (Math.Abs(high - low) < double.Epsilon)
+                return false;
+
+            return currentValue < low || currentValue > high;
+        }
+
         private object GetDefaultValue(string? addressType)
         {
             return addressType?.ToUpper() switch

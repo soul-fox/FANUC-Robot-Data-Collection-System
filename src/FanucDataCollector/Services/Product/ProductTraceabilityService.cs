@@ -145,23 +145,28 @@ namespace FanucDataCollector.Services.Product
         // ================================================================
 
         public async Task<TimeSeriesQueryResult> GetTimeSeriesDataAsync(
-    long productId,
-    DateTime? startTime = null,
-    DateTime? endTime = null,
-    List<string>? signalNames = null,
-    string? aggregateWindow = null,
-    int maxPoints = 5000,
-    CancellationToken ct = default)
+            long productId,
+            DateTime? startTime = null,
+            DateTime? endTime = null,
+            List<string>? signalNames = null,
+            string? aggregateWindow = null,
+            int maxPoints = 5000,
+            CancellationToken ct = default)
         {
-            // ==================== 参数防护 ====================
             maxPoints = Math.Clamp(maxPoints, 100, 20000);
 
-            // 1. 获取产品关联的 SessionIds 和 SnapshotIds
-            var sessionIds = await _dbContext.ProductionCycleSessions
+            var sessions = await _dbContext.ProductionCycleSessions
                 .AsNoTracking()
                 .Where(s => s.ProductId == productId)
-                .Select(s => s.SessionId)
+                .Select(s => new { s.SessionId, s.DeviceName, s.StartTime, s.EndTime })
                 .ToListAsync(ct);
+
+            var sessionIds = sessions.Select(s => s.SessionId).ToList();
+            var deviceNames = sessions
+                .Select(s => s.DeviceName)
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
 
             var snapshotIds = await _dbContext.EventSnapshots
                 .AsNoTracking()
@@ -175,10 +180,10 @@ namespace FanucDataCollector.Services.Product
                 SnapshotIds = snapshotIds
             };
 
-            if (!sessionIds.Any() && !snapshotIds.Any())
+            if (!sessionIds.Any() && !snapshotIds.Any() && !deviceNames.Any())
             {
                 _logger.LogWarning(
-                    "产品 {ProductId} 未关联任何会话或快照，无法查询时序数据", productId);
+                    "产品 {ProductId} 未关联任何会话/快照/设备，无法查询时序数据", productId);
                 return result;
             }
 
@@ -188,7 +193,6 @@ namespace FanucDataCollector.Services.Product
                 return result;
             }
 
-            // ==================== 时间范围处理 ====================
             if (!startTime.HasValue || !endTime.HasValue)
             {
                 var product = await _dbContext.Products
@@ -199,15 +203,12 @@ namespace FanucDataCollector.Services.Product
                 endTime ??= product?.EndTime ?? DateTime.UtcNow;
             }
 
-            var startUtc = startTime.Value.Kind == DateTimeKind.Utc
-                ? startTime.Value
-                : startTime.Value.ToUniversalTime();
+            // MySQL 读出的时间常为 Unspecified，实际按 UTC 写入，不能再 ToUniversalTime
+            var startUtc = AsUtcTimestamp(startTime.Value);
+            var endUtc = AsUtcTimestamp(endTime.Value);
+            if (endUtc <= startUtc)
+                endUtc = startUtc.AddMinutes(1);
 
-            var endUtc = endTime.Value.Kind == DateTimeKind.Utc
-                ? endTime.Value
-                : endTime.Value.ToUniversalTime();
-
-            // 时间范围不能超过 24 小时（防止误操作）
             if ((endUtc - startUtc).TotalHours > 24)
             {
                 _logger.LogWarning(
@@ -216,7 +217,6 @@ namespace FanucDataCollector.Services.Product
                 startUtc = endUtc.AddHours(-24);
             }
 
-            // ==================== 自动推荐聚合窗口 ====================
             var querySpanMinutes = (endUtc - startUtc).TotalMinutes;
             var resolvedAggregate = ResolveAggregateWindow(aggregateWindow, querySpanMinutes);
 
@@ -224,126 +224,57 @@ namespace FanucDataCollector.Services.Product
             result.AggregateWindow = resolvedAggregate;
             result.QueryRangeUtc = $"{startUtc:yyyy-MM-ddTHH:mm:ssZ} ~ {endUtc:yyyy-MM-ddTHH:mm:ssZ}";
 
-            _logger.LogInformation(
-                "产品追溯时序查询开始 ProductId={ProductId} | " +
-                "时间范围={Start}~{End} | 时长={Span:F1}min | " +
-                "聚合窗口={Agg} | 最大点数={Max}",
-                productId,
-                startUtc.ToString("HH:mm:ss"),
-                endUtc.ToString("HH:mm:ss"),
-                querySpanMinutes,
-                resolvedAggregate ?? "原始",
-                maxPoints);
+            var bucket = _influxOptions?.Bucket ?? "robot_data";
+            var org = _influxOptions?.Organization ?? "fanuc";
 
-            // ==================== 构建 Flux OR 过滤 ====================
-            var orFilters = new List<string>();
-            foreach (var sid in sessionIds) orFilters.Add($"r.session_id == \"{sid}\"");
-            foreach (var snapId in snapshotIds) orFilters.Add($"r.snapshot_id == \"{snapId}\"");
-            var orCondition = string.Join("\n      or ", orFilters);
+            // 策略1：按 session_id / snapshot_id 标签查（精确关联产品）
+            var tagFilters = new List<string>();
+            foreach (var sid in sessionIds)
+                tagFilters.Add($"r.session_id == \"{EscapeFlux(sid)}\"");
+            foreach (var snapId in snapshotIds)
+                tagFilters.Add($"r.snapshot_id == \"{EscapeFlux(snapId)}\"");
 
-            // ==================== 构建 Flux 查询 ====================
-            string fluxQuery;
+            List<TimeSeriesDataPointDto> dataPoints = new();
+            string queryMode = "none";
 
-            if (resolvedAggregate != null)
-            {
-                // ── 聚合查询（推荐用于长时间范围） ──────────────────────
-                fluxQuery = $@"
-from(bucket: ""{_influxOptions?.Bucket ?? "robot_data"}"")
-  |> range(
-      start: {startUtc:yyyy-MM-ddTHH:mm:ss.fffZ},
-      stop:  {endUtc:yyyy-MM-ddTHH:mm:ss.fffZ}
-  )
-  |> filter(fn: (r) => r._measurement == ""robot_signal"")
-  |> filter(fn: (r) =>
-      {orCondition}
-  )
-  |> filter(fn: (r) => r._field == ""value"")";
-
-                if (signalNames != null && signalNames.Any())
-                {
-                    var signalFilter = string.Join(" or ",
-                        signalNames.Select(s => $"r.signal_name == \"{s}\""));
-                    fluxQuery += $"\n  |> filter(fn: (r) => {signalFilter})";
-                }
-
-                fluxQuery += $@"
-  |> aggregateWindow(
-      every: {resolvedAggregate},
-      fn: mean,
-      createEmpty: false
-  )
-  |> keep(columns: [""_time"", ""device_name"", ""signal_name"", ""_value"",
-                    ""session_id"", ""snapshot_id""])
-  |> sort(columns: [""_time""])
-  |> limit(n: {maxPoints})";
-            }
-            else
-            {
-                // ── 原始数据查询（仅用于短时间范围） ────────────────────
-                fluxQuery = $@"
-from(bucket: ""{_influxOptions?.Bucket ?? "robot_data"}"")
-  |> range(
-      start: {startUtc:yyyy-MM-ddTHH:mm:ss.fffZ},
-      stop:  {endUtc:yyyy-MM-ddTHH:mm:ss.fffZ}
-  )
-  |> filter(fn: (r) => r._measurement == ""robot_signal"")
-  |> filter(fn: (r) =>
-      {orCondition}
-  )";
-
-                if (signalNames != null && signalNames.Any())
-                {
-                    var signalFilter = string.Join(" or ",
-                        signalNames.Select(s => $"r.signal_name == \"{s}\""));
-                    fluxQuery += $"\n  |> filter(fn: (r) => {signalFilter})";
-                }
-
-                fluxQuery += $@"
-  |> keep(columns: [""_time"", ""device_name"", ""signal_name"", ""_value"",
-                    ""is_alarm"", ""session_id"", ""snapshot_id""])
-  |> sort(columns: [""_time""])
-  |> limit(n: {maxPoints})";
-            }
-
-            _logger.LogDebug("Flux 查询语句:\n{FluxQuery}", fluxQuery);
-
-            // ==================== 执行查询（带超时保护） ====================
-            var dataPoints = new List<TimeSeriesDataPointDto>();
-
-            // 超时时间：最多等待 30 秒
             using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
 
             try
             {
-                var queryApi = _influxClient.GetQueryApi();
-                var org = _influxOptions?.Organization ?? "fanuc";
-                var tables = await queryApi.QueryAsync(fluxQuery, org, linkedCts.Token);
-
-                foreach (var table in tables)
+                if (tagFilters.Count > 0)
                 {
-                    foreach (var record in table.Records)
-                    {
-                        dataPoints.Add(new TimeSeriesDataPointDto
-                        {
-                            Time = record.GetTime()?.ToDateTimeUtc() ?? DateTime.UtcNow,
-                            DeviceName = record.GetValueByKey("device_name")?.ToString() ?? "",
-                            SignalName = record.GetValueByKey("signal_name")?.ToString() ?? "",
-                            Value = record.GetValue(),
-                            IsAlarm = record.GetValueByKey("is_alarm")?.ToString()?.ToLower() == "true",
-                            SessionId = record.GetValueByKey("session_id")?.ToString(),
-                            SnapshotId = record.GetValueByKey("snapshot_id")?.ToString()
-                        });
-                    }
+                    var tagCondition = string.Join("\n      or ", tagFilters);
+                    var fluxByTag = BuildProductTimeSeriesFlux(
+                        bucket, startUtc, endUtc, tagCondition, signalNames, resolvedAggregate, maxPoints);
+                    dataPoints = await ExecuteTimeSeriesQueryAsync(fluxByTag, org, linkedCts.Token);
+                    queryMode = "session_or_snapshot_tag";
                 }
 
-                // 检查是否达到 limit 上限（可能被截断）
+                // 策略2：标签点为空时，按主会话设备 + 时间窗回退
+                // （采集点未必都打了 session_id：无活跃会话、或标签未带上等）
+                if (dataPoints.Count == 0 && deviceNames.Count > 0)
+                {
+                    var deviceCondition = string.Join(
+                        "\n      or ",
+                        deviceNames.Select(d => $"r.device_name == \"{EscapeFlux(d)}\""));
+                    var fluxByDevice = BuildProductTimeSeriesFlux(
+                        bucket, startUtc, endUtc, deviceCondition, signalNames, resolvedAggregate, maxPoints);
+                    dataPoints = await ExecuteTimeSeriesQueryAsync(fluxByDevice, org, linkedCts.Token);
+                    queryMode = "device_name_fallback";
+
+                    _logger.LogWarning(
+                        "产品追溯时序标签查询为空，已按设备回退 ProductId={ProductId}, Devices={Devices}, Points={Count}",
+                        productId, string.Join(",", deviceNames), dataPoints.Count);
+                }
+
                 result.IsTruncated = dataPoints.Count >= maxPoints;
 
                 _logger.LogInformation(
-                    "产品追溯时序查询完成 ProductId={ProductId} | " +
-                    "数据点数={Count} | 是否截断={Truncated} | 是否聚合={Aggregated}",
-                    productId, dataPoints.Count, result.IsTruncated, result.IsAggregated);
+                    "产品追溯时序查询完成 ProductId={ProductId} | Mode={Mode} | " +
+                    "数据点数={Count} | 是否截断={Truncated} | 是否聚合={Aggregated} | Range={Range}",
+                    productId, queryMode, dataPoints.Count, result.IsTruncated, result.IsAggregated,
+                    result.QueryRangeUtc);
             }
             catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
             {
@@ -365,6 +296,97 @@ from(bucket: ""{_influxOptions?.Bucket ?? "robot_data"}"")
             result.PointCount = dataPoints.Count;
             result.DataPoints = dataPoints;
             return result;
+        }
+
+        private static DateTime AsUtcTimestamp(DateTime dt) =>
+            dt.Kind switch
+            {
+                DateTimeKind.Utc => dt,
+                DateTimeKind.Local => dt.ToUniversalTime(),
+                _ => DateTime.SpecifyKind(dt, DateTimeKind.Utc)
+            };
+
+        private static string EscapeFlux(string value) =>
+            value.Replace("\\", "\\\\").Replace("\"", "\\\"");
+
+        private static string BuildProductTimeSeriesFlux(
+            string bucket,
+            DateTime startUtc,
+            DateTime endUtc,
+            string identityCondition,
+            List<string>? signalNames,
+            string? resolvedAggregate,
+            int maxPoints)
+        {
+            var flux = $@"
+from(bucket: ""{EscapeFlux(bucket)}"")
+  |> range(
+      start: {startUtc:yyyy-MM-ddTHH:mm:ss.fffZ},
+      stop:  {endUtc:yyyy-MM-ddTHH:mm:ss.fffZ}
+  )
+  |> filter(fn: (r) => r._measurement == ""robot_signal"")
+  |> filter(fn: (r) =>
+      {identityCondition}
+  )
+  |> filter(fn: (r) => r._field == ""value"")
+";
+
+            if (signalNames != null && signalNames.Any())
+            {
+                var signalFilter = string.Join(" or ",
+                    signalNames.Select(s => $"r.signal_name == \"{EscapeFlux(s)}\""));
+                flux += $"\n  |> filter(fn: (r) => {signalFilter})";
+            }
+
+            if (resolvedAggregate != null)
+            {
+                flux += $@"
+  |> aggregateWindow(
+      every: {resolvedAggregate},
+      fn: mean,
+      createEmpty: false
+  )
+";
+            }
+
+            flux += $@"
+  |> keep(columns: [""_time"", ""device_name"", ""signal_name"", ""_value"",
+                    ""is_alarm"", ""session_id"", ""snapshot_id""])
+  |> sort(columns: [""_time""])
+  |> limit(n: {maxPoints})
+";
+            return flux;
+        }
+
+        private async Task<List<TimeSeriesDataPointDto>> ExecuteTimeSeriesQueryAsync(
+            string fluxQuery,
+            string org,
+            CancellationToken ct)
+        {
+            var dataPoints = new List<TimeSeriesDataPointDto>();
+            _logger.LogDebug("Flux 查询语句:\n{FluxQuery}", fluxQuery);
+
+            var queryApi = _influxClient!.GetQueryApi();
+            var tables = await queryApi.QueryAsync(fluxQuery, org, ct);
+
+            foreach (var table in tables)
+            {
+                foreach (var record in table.Records)
+                {
+                    dataPoints.Add(new TimeSeriesDataPointDto
+                    {
+                        Time = record.GetTime()?.ToDateTimeUtc() ?? DateTime.UtcNow,
+                        DeviceName = record.GetValueByKey("device_name")?.ToString() ?? "",
+                        SignalName = record.GetValueByKey("signal_name")?.ToString() ?? "",
+                        Value = record.GetValue(),
+                        IsAlarm = record.GetValueByKey("is_alarm")?.ToString()?.ToLower() == "true",
+                        SessionId = record.GetValueByKey("session_id")?.ToString(),
+                        SnapshotId = record.GetValueByKey("snapshot_id")?.ToString()
+                    });
+                }
+            }
+
+            return dataPoints;
         }
 
         /// <summary>

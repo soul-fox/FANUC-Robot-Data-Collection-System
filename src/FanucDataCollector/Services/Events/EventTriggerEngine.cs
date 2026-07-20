@@ -14,6 +14,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using static FanucDataCollector.Services.Events.TriggerRule;
 
 namespace FanucDataCollector.Services.Events
 {
@@ -33,6 +34,14 @@ namespace FanucDataCollector.Services.Events
         // 缓存触发规则（Key = DeviceName_SignalName）
         private readonly ConcurrentDictionary<string, TriggerRule> _triggerRules = new();
 
+        // 设备级报警规则（RulePurpose = RecordingWindowAlarm），与触发规则分离，避免覆盖 MainSession/RecordingWindow
+        private readonly ConcurrentDictionary<string, List<TriggerRule>> _deviceAlarmRules = new(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly System.Text.Json.JsonSerializerOptions AlarmJsonOptions = new()
+        {
+            PropertyNameCaseInsensitive = true
+        };
+
         // 通过共享存储访问
         private ConcurrentDictionary<string, ProcessSession> _activeSessions => _activeSessionStore.ActiveSessions;
 
@@ -42,9 +51,23 @@ namespace FanucDataCollector.Services.Events
         // 正在进行的 Recording Window（Key = deviceName + "_" + triggerSignalName）
         private readonly ConcurrentDictionary<string, RecordingWindow> _activeRecordingWindows = new();
 
+        /// <summary>
+        /// 设备级暂存设定中心值（Key1=DeviceName, Key2=MonitoredSignalConfigId）。
+        /// 由 InstantEvent / 小记录窗口的 CaptureOnly 配置写入，供后续 Monitor 锁存使用。
+        /// </summary>
+        private readonly ConcurrentDictionary<string, ConcurrentDictionary<long, double>> _pendingThresholdCenters
+            = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// InstantEvent 数值条件边沿去重（避免条件持续为真时重复触发）
+        /// </summary>
+        private readonly ConcurrentDictionary<string, bool> _lastInstantNumericActive = new();
+
         private readonly InfluxDB.Client.InfluxDBClient? _influxClient;
 
         private readonly InfluxDBOptions? _influxOptions;
+
+        private readonly FanucRobotManager _robotManager;
 
        
 
@@ -55,6 +78,7 @@ namespace FanucDataCollector.Services.Events
             LogContextService logContext,  // 新增
             HealthMetricsService healthMetrics,  // 新增
             IActiveSessionStore activeSessionStore,  // 新增
+            FanucRobotManager robotManager,
             InfluxDB.Client.InfluxDBClient? inflxClient = null,
             InfluxDBOptions? influxOptions = null)
         {
@@ -65,6 +89,7 @@ namespace FanucDataCollector.Services.Events
             _influxOptions = influxOptions;
             _healthMetrics = healthMetrics;
             _activeSessionStore = activeSessionStore;
+            _robotManager = robotManager;
 
             // 从接口获取 InMemoryEventPublisher 的 Reader
             if (publisher is InMemoryEventPublisher inMemoryPublisher)
@@ -150,8 +175,10 @@ namespace FanucDataCollector.Services.Events
                 ).ToListAsync();
 
                 _triggerRules.Clear();
+                _deviceAlarmRules.Clear();
 
                 int loadedCount = 0;
+                int alarmRuleCount = 0;
 
                 foreach (var item in ruleDetails)
                 {
@@ -174,8 +201,24 @@ namespace FanucDataCollector.Services.Events
                         SessionTimeoutSeconds = item.rule.SessionTimeoutSeconds,
                         RecordSignals = item.rule.RecordSignals,
                         ProductAcquisitionStrategy = item.rule.ProductAcquisitionStrategy,
-                        ParameterMapping = item.rule.ParameterMapping
+                        ParameterMapping = item.rule.ParameterMapping,
+                        AlarmConfig = item.rule.AlarmConfig
                     };
+
+                    // RecordingWindowAlarm 不进触发字典，避免覆盖同信号的 MainSession/RecordingWindow
+                    if (string.Equals(triggerRule.RulePurpose, "RecordingWindowAlarm", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _deviceAlarmRules.AddOrUpdate(
+                            triggerRule.DeviceName,
+                            _ => new List<TriggerRule> { triggerRule },
+                            (_, list) =>
+                            {
+                                list.Add(triggerRule);
+                                return list;
+                            });
+                        alarmRuleCount++;
+                        continue;
+                    }
 
                     _triggerRules[key] = triggerRule;
                     loadedCount++;
@@ -184,11 +227,13 @@ namespace FanucDataCollector.Services.Events
                 loadContext.Success(new Dictionary<string, object>
                 {
                     ["RulesLoaded"] = loadedCount,
+                    ["AlarmRulesLoaded"] = alarmRuleCount,
                     ["QueryOptimized"] = true
                 });
 
                 _logger.LogInformation(LogEvents.ConfigurationLoaded,
-                    "触发规则加载完成（优化查询），共 {Count} 条", loadedCount);
+                    "触发规则加载完成（优化查询），触发规则 {Count} 条，设备报警规则 {AlarmCount} 条",
+                    loadedCount, alarmRuleCount);
             }
             catch (Exception ex)
             {
@@ -484,6 +529,34 @@ namespace FanucDataCollector.Services.Events
                     }
                 }
             }
+
+            // ==================== 第五步：瞬时事件（InstantEvent） ====================
+            if (string.Equals(rule.RulePurpose, "InstantEvent", StringComparison.OrdinalIgnoreCase))
+            {
+                bool shouldFireInstant = false;
+                if (isBoolSignal)
+                {
+                    shouldFireInstant = rule.TriggerCondition switch
+                    {
+                        "RisingEdge" => isRisingEdge,
+                        "FallingEdge" => isFallingEdge,
+                        "ValueChanged" => lastBoolValue != currentBoolValue,
+                        _ => isRisingEdge
+                    };
+                }
+                else
+                {
+                    // 数值条件：仅在「未满足 → 满足」边沿触发一次
+                    var wasActive = _lastInstantNumericActive.GetOrAdd(key, false);
+                    shouldFireInstant = numericTriggered && !wasActive;
+                    _lastInstantNumericActive[key] = numericTriggered;
+                }
+
+                if (shouldFireInstant)
+                {
+                    await HandleInstantEventAsync(signalEvent, rule);
+                }
+            }
         }
 
         /// <summary>
@@ -605,12 +678,54 @@ namespace FanucDataCollector.Services.Events
             public long SnapshotId { get; set; }
             public string SessionId { get; set; } = string.Empty;
             public string DeviceName { get; set; } = string.Empty;
+            public string DeviceType { get; set; } = string.Empty;
             public string TriggerSignalName { get; set; } = string.Empty;
             public DateTime StartTime { get; set; }
             public List<long> RecordSignalConfigIds { get; set; } = new();
 
             //新增，支持直接绑定产品
             public long? ProductId { get; set; }
+
+            //============== 动态阈值报警相关 ==================
+            /// <summary>
+            /// 锁存的阈值（Key = MonitoredSignalConfigId, Value = 锁存的阈值；OutsideRange 时为下限）
+            /// </summary>
+            public Dictionary<long, double> LatchedThresholds { get; set; } = new();
+
+            /// <summary>
+            /// OutsideRange 锁存上限（Key = MonitoredSignalConfigId）
+            /// </summary>
+            public Dictionary<long, double> LatchedHighThresholds { get; set; } = new();
+
+            /// <summary>
+            /// 关联的报警规则 ID 列表
+            /// </summary>
+            public List<long> AlarmRuleIds { get; set; } = new();
+
+            /// <summary>
+            /// 报警配置缓存（Key = MonitoredSignalConfigId, Value = AlarmConfiguration）
+            /// </summary>
+            public Dictionary<long, AlarmConfiguration> AlarmConfigurations { get; set; } = new();
+
+            /// <summary>
+            /// 当前处于报警态的监控信号（边沿去重：进入报警时记录，恢复后移除）
+            /// </summary>
+            public ConcurrentDictionary<long, byte> ActiveAlarmSignals { get; set; } = new();
+
+            /// <summary>
+            /// 是否已锁定（窗口结束后为 true）
+            /// </summary>
+            public bool IsLocked { get; set; } = false;
+
+            /// <summary>
+            /// 结束时间
+            /// </summary>
+            public DateTime? EndTime { get; set; }
+
+            /// <summary>
+            /// 窗口是否激活
+            /// </summary>
+            public bool IsActive => !IsLocked && !EndTime.HasValue;
         }
 
         /// <summary>
@@ -720,76 +835,16 @@ namespace FanucDataCollector.Services.Events
 
                 string sessionId = activeSession?.SessionId ?? string.Empty;
 
-                // ==================== 产品绑定策略（修复版） ====================
-                string productSource = "未绑定";
-
-                // ✅ 策略1：配置了产品获取策略 → 读机器人参数查询产品
-                if (!string.IsNullOrEmpty(rule.ProductAcquisitionStrategy)
-                    && !string.IsNullOrEmpty(rule.ParameterMapping))
-                {
-                    _logger.LogInformation(
-                        "【RecordingWindow-策略1】检测到产品获取策略，开始从机器人读取参数，Device={Device}",
-                        signalEvent.DeviceName);
-
-                    productId = await AcquireProductFromParametersAsync(
-                        signalEvent.DeviceName,
-                        rule,
-                        scope);
-
-                    if (productId.HasValue)
-                    {
-                        productSource = "机器人参数匹配";
-
-                        // 成功获取产品后，若主会话存在且未绑定产品，则回写
-                        if (activeSession != null && !activeSession.ProductId.HasValue)
-                        {
-                            await bindingService.BindProductToSessionAsync(
-                                activeSession.SessionId,
-                                productId.Value,
-                                source: "RecordingWindowTriggered");
-
-                            _logger.LogInformation(
-                                "【RecordingWindow 回写主会话】SessionId={SessionId}, ProductId={ProductId}",
-                                activeSession.SessionId, productId.Value);
-                        }
-                    }
-                    else
-                    {
-                        _logger.LogWarning(
-                            "【RecordingWindow-策略1-未匹配】未找到匹配产品，Device={Device}",
-                            signalEvent.DeviceName);
-                    }
-                }
-                // ✅ 策略2：未配置策略但有主会话 → 直接继承主会话产品（不进入获取方法）
-                else if (activeSession != null)
-                {
-                    if (activeSession.ProductId.HasValue)
-                    {
-                        productId = activeSession.ProductId;
-                        productSource = "继承主会话";
-
-                        _logger.LogInformation(
-                            "【RecordingWindow-策略2-继承】从主会话继承产品，" +
-                            "SessionId={SessionId}, ProductId={ProductId}",
-                            activeSession.SessionId, productId.Value);
-                    }
-                    else
-                    {
-                        productSource = "主会话未绑定产品";
-
-                        _logger.LogDebug(
-                            "【RecordingWindow-策略2-跳过】主会话未绑定产品，RecordingWindow 不绑定产品");
-                    }
-                }
-                // ✅ 策略3：无策略且无主会话 → 不绑定产品
-                else
-                {
-                    productSource = "无策略无主会话";
-
-                    _logger.LogDebug(
-                        "【RecordingWindow-策略3-跳过】无主会话且未配置产品获取策略，" +
-                        "RecordingWindow 不绑定产品");
-                }
+                // ==================== 产品绑定（主会话优先继承） ====================
+                var (resolvedProductId, productSource) = await ResolveProductForChildEventAsync(
+                    signalEvent.DeviceName,
+                    rule,
+                    activeSession,
+                    scope,
+                    bindingService,
+                    writeBackToSession: true,
+                    eventLabel: "RecordingWindow");
+                productId = resolvedProductId;
 
                 // 在 event_snapshots 表中创建一条 Recording Window 记录
                 var entity = new EventSnapshotEntity
@@ -814,6 +869,7 @@ namespace FanucDataCollector.Services.Events
                     SnapshotId = entity.Id,
                     SessionId = sessionId,
                     DeviceName = signalEvent.DeviceName,
+                    DeviceType = rule.DeviceType ?? "Unknown",
                     TriggerSignalName = signalEvent.SignalName,
                     StartTime = DateTime.UtcNow,
                     ProductId = productId //保存到内存
@@ -833,6 +889,19 @@ namespace FanucDataCollector.Services.Events
                     }
                 }
 
+                // CaptureOnly：先写入设备暂存设定值（本窗口不因此报警；可与监控开启为同一规则）
+                await CapturePendingThresholdsFromRuleAsync(rule, signalEvent.DeviceName);
+
+                // 仅当本窗口规则被配置为「监控开启规则」时才锁存并开始比对
+                var alarmSources = ResolveAlarmConfigSources(rule)
+                    .Where(s => !IsCaptureOnly(s.Config))
+                    .ToList();
+                if (alarmSources.Count > 0)
+                {
+                    await LatchThresholdsAsync(window, alarmSources, signalEvent.DeviceName);
+                }
+                // ========================================================================
+
                 var windowKey = $"{signalEvent.DeviceName}_{signalEvent.SignalName}";
                 _activeRecordingWindows[windowKey] = window;
 
@@ -842,20 +911,25 @@ namespace FanucDataCollector.Services.Events
                     ["AssociatedSessionId"] = sessionId,
                     ["RecordSignalCount"] = window.RecordSignalConfigIds.Count,
                     ["ProductId"] = productId?.ToString() ?? "null",  // ✅ 新增日志
-                    ["ProductSource"] = productSource
+                    ["ProductSource"] = productSource,
+                    ["AlarmRulesCount"] = window.AlarmRuleIds.Count,  // 新增
+                    ["LatchedThresholdsCount"] = window.LatchedThresholds.Count  // 新增
                 });
 
                 // ✅ 优化后的日志输出
                 _logger.LogInformation(LogEvents.RecordingWindowStarted,
                     "【Recording Window 开始】SnapshotId={SnapshotId}, Device={Device}, TriggerSignal={Signal}, " +
-                    "AssociatedSession={SessionId}, ProductId={ProductId}, ProductSource={Source}, RecordSignals={Count}",
+                    "AssociatedSession={SessionId}, ProductId={ProductId}, ProductSource={Source}, RecordSignals={Count}, " +
+                    "AlarmRules={AlarmCount}, LatchedThresholds={ThresholdCount}",
                     entity.Id,
                     signalEvent.DeviceName,
                     signalEvent.SignalName,
                     sessionId == "" ? "无主会话" : sessionId,
                     productId?.ToString() ?? "未绑定",
                     productSource,
-                    window.RecordSignalConfigIds.Count);
+                    window.RecordSignalConfigIds.Count,
+                    window.AlarmRuleIds.Count,
+                    window.LatchedThresholds.Count);
 
                 UpdateHealthSessionStats(signalEvent.DeviceName);  // ✅ 新增
             }
@@ -1529,6 +1603,608 @@ from(bucket: ""robot_data"")
 
 
 
+
+
+
+
+        // ==================== 动态阈值报警相关方法 ====================
+
+        private sealed class AlarmConfigSource
+        {
+            public long RuleId { get; init; }
+            public string Source { get; init; } = string.Empty;
+            public AlarmConfiguration Config { get; init; } = null!;
+        }
+
+        /// <summary>
+        /// 解析本记录窗口应启用的 Monitor 配置。
+        /// 仅匹配 AlarmEnableTriggerRuleId == 当前 RecordingWindow 规则 ID 的项；
+        /// CaptureOnly 永不在此返回（只更新暂存，不开启监控）。
+        /// </summary>
+        private List<AlarmConfigSource> ResolveAlarmConfigSources(TriggerRule recordingWindowRule)
+        {
+            var windowRuleId = recordingWindowRule.Id;
+            var sources = new List<AlarmConfigSource>();
+
+            // 1) 设备级 RecordingWindowAlarm：按「监控开启规则」过滤
+            if (_deviceAlarmRules.TryGetValue(recordingWindowRule.DeviceName, out var deviceRules) && deviceRules.Count > 0)
+            {
+                foreach (var alarmRule in deviceRules)
+                {
+                    foreach (var config in ParseAlarmConfigurations(alarmRule.AlarmConfig).Where(c => !IsCaptureOnly(c)))
+                    {
+                        if (!IsAlarmEnabledForWindow(config, windowRuleId))
+                            continue;
+
+                        sources.Add(new AlarmConfigSource
+                        {
+                            RuleId = alarmRule.Id,
+                            Source = "DeviceRecordingWindowAlarm",
+                            Config = config
+                        });
+                    }
+                }
+            }
+
+            // 2) 当前 RecordingWindow 规则自身挂的 Monitor（非 CaptureOnly），且开启规则指向自己或未填（兼容旧数据视为本窗口）
+            foreach (var config in ParseAlarmConfigurations(recordingWindowRule.AlarmConfig).Where(c => !IsCaptureOnly(c)))
+            {
+                if (config.AlarmEnableTriggerRuleId is > 0 &&
+                    config.AlarmEnableTriggerRuleId.Value != windowRuleId)
+                    continue;
+
+                // 避免与设备级重复（同一监控信号）
+                if (sources.Any(s => s.Config.MonitoredSignalConfigId == config.MonitoredSignalConfigId))
+                    continue;
+
+                sources.Add(new AlarmConfigSource
+                {
+                    RuleId = recordingWindowRule.Id,
+                    Source = "RecordingWindow",
+                    Config = config
+                });
+            }
+
+            if (sources.Count > 0)
+            {
+                _logger.LogInformation(
+                    "【报警规则】窗口 RuleId={WindowRuleId} Signal={Signal} 启用监控 {Count} 项",
+                    windowRuleId, recordingWindowRule.SignalName, sources.Count);
+            }
+            else
+            {
+                var configuredEnables = new List<string>();
+                if (_deviceAlarmRules.TryGetValue(recordingWindowRule.DeviceName, out var listed) && listed.Count > 0)
+                {
+                    foreach (var alarmRule in listed)
+                    {
+                        foreach (var config in ParseAlarmConfigurations(alarmRule.AlarmConfig).Where(c => !IsCaptureOnly(c)))
+                        {
+                            configuredEnables.Add(
+                                $"signal={config.MonitoredSignalConfigId},enableRule={config.AlarmEnableTriggerRuleId?.ToString() ?? "null"}");
+                        }
+                    }
+                }
+
+                _logger.LogInformation(
+                    "【报警规则】窗口 RuleId={WindowRuleId} Signal={Signal} 无匹配监控项→不报警。" +
+                    "已配置Monitor=[{Configured}]（需 AlarmEnableTriggerRuleId 等于本窗口规则ID；保存后需热加载规则）",
+                    windowRuleId,
+                    recordingWindowRule.SignalName,
+                    configuredEnables.Count > 0 ? string.Join("; ", configuredEnables) : "无");
+            }
+
+            return sources;
+        }
+
+        /// <summary>
+        /// Monitor 配置是否在本记录窗口开启：必须显式配置 AlarmEnableTriggerRuleId 且等于当前窗口规则。
+        /// </summary>
+        private static bool IsAlarmEnabledForWindow(AlarmConfiguration config, long windowRuleId)
+        {
+            return config.AlarmEnableTriggerRuleId is > 0
+                   && config.AlarmEnableTriggerRuleId.Value == windowRuleId;
+        }
+
+        /// <summary>
+        /// 解析 AlarmConfig JSON（支持单对象或数组）
+        /// </summary>
+        private List<AlarmConfiguration> ParseAlarmConfigurations(string? alarmConfigJson)
+        {
+            if (string.IsNullOrWhiteSpace(alarmConfigJson))
+                return new List<AlarmConfiguration>();
+
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(alarmConfigJson);
+                if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Array)
+                {
+                    return System.Text.Json.JsonSerializer.Deserialize<List<AlarmConfiguration>>(
+                               alarmConfigJson, AlarmJsonOptions)
+                           ?? new List<AlarmConfiguration>();
+                }
+
+                var single = System.Text.Json.JsonSerializer.Deserialize<AlarmConfiguration>(
+                    alarmConfigJson, AlarmJsonOptions);
+                return single != null
+                    ? new List<AlarmConfiguration> { single }
+                    : new List<AlarmConfiguration>();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "【报警规则】AlarmConfig JSON 解析失败");
+                return new List<AlarmConfiguration>();
+            }
+        }
+
+        /// <summary>
+        /// 锁存动态阈值（在 RecordingWindow 启动时调用）
+        /// </summary>
+        private static bool IsCaptureOnly(AlarmConfiguration config)
+        {
+            return string.Equals(config.AlarmRole, "CaptureOnly", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsPercentOffset(AlarmConfiguration config)
+        {
+            return string.Equals(config.ThresholdOffsetMode, "Percent", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// 按偏移模式将中心值转换为最终阈值（单侧）或上下限（OutsideRange）
+        /// </summary>
+        private static (double threshold, double? highThreshold) ApplyOffsetToCenter(
+            double center,
+            AlarmConfiguration alarmConfig,
+            bool isOutsideRange)
+        {
+            if (isOutsideRange)
+            {
+                double half = IsPercentOffset(alarmConfig)
+                    ? Math.Abs(center * alarmConfig.ThresholdOffset / 100.0)
+                    : Math.Abs(alarmConfig.ThresholdOffset);
+                return (center - half, center + half);
+            }
+
+            double single = IsPercentOffset(alarmConfig)
+                ? center * (1.0 + alarmConfig.ThresholdOffset / 100.0)
+                : center + alarmConfig.ThresholdOffset;
+            return (single, null);
+        }
+
+        private void SetPendingThresholdCenter(string deviceName, long monitoredSignalConfigId, double center)
+        {
+            var deviceMap = _pendingThresholdCenters.GetOrAdd(
+                deviceName,
+                _ => new ConcurrentDictionary<long, double>());
+            deviceMap[monitoredSignalConfigId] = center;
+            _logger.LogInformation(
+                "【阈值暂存】Device={Device}, MonitoredSignal={SignalId}, Center={Center:F2}",
+                deviceName, monitoredSignalConfigId, center);
+        }
+
+        private bool TryGetPendingThresholdCenter(string deviceName, long monitoredSignalConfigId, out double center)
+        {
+            center = 0;
+            if (!_pendingThresholdCenters.TryGetValue(deviceName, out var deviceMap))
+                return false;
+            return deviceMap.TryGetValue(monitoredSignalConfigId, out center);
+        }
+
+        /// <summary>
+        /// 从规则 AlarmConfig 中提取 CaptureOnly 项，读取来源信号并写入设备暂存
+        /// </summary>
+        private async Task CapturePendingThresholdsFromRuleAsync(TriggerRule rule, string deviceName)
+        {
+            var configs = ParseAlarmConfigurations(rule.AlarmConfig)
+                .Where(IsCaptureOnly)
+                .ToList();
+            if (configs.Count == 0)
+                return;
+
+            foreach (var config in configs)
+            {
+                if (config.MonitoredSignalConfigId <= 0)
+                {
+                    _logger.LogWarning("【阈值捕获】RuleId={RuleId} 未配置 MonitoredSignalConfigId，跳过", rule.Id);
+                    continue;
+                }
+
+                if (!string.Equals(config.ThresholdSourceType, "FromSignal", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(config.ThresholdSourceType, "Static", StringComparison.OrdinalIgnoreCase))
+                {
+                    _logger.LogWarning("【阈值捕获】RuleId={RuleId} 不支持的 ThresholdSourceType={Type}",
+                        rule.Id, config.ThresholdSourceType);
+                    continue;
+                }
+
+                double? center = null;
+                if (string.Equals(config.ThresholdSourceType, "Static", StringComparison.OrdinalIgnoreCase))
+                {
+                    center = config.ThresholdStaticValue;
+                }
+                else
+                {
+                    center = await ReadThresholdSourceValueAsync(deviceName, rule.DeviceType, config);
+                }
+
+                if (!center.HasValue)
+                {
+                    _logger.LogWarning("【阈值捕获】RuleId={RuleId} 未能得到中心值，跳过", rule.Id);
+                    continue;
+                }
+
+                SetPendingThresholdCenter(deviceName, config.MonitoredSignalConfigId, center.Value);
+            }
+        }
+
+        /// <summary>
+        /// 读取阈值来源值（优先信号配置 ID，兼容 FANUC 地址；其它设备类型预留扩展点）
+        /// </summary>
+        private async Task<double?> ReadThresholdSourceValueAsync(
+            string deviceName,
+            string? deviceType,
+            AlarmConfiguration alarmConfig)
+        {
+            var type = (deviceType ?? string.Empty).ToUpperInvariant();
+
+            // 多设备：优先通过信号配置 ID 解析地址语义
+            if (alarmConfig.ThresholdSourceSignalConfigId is > 0)
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
+
+                if (type is "" or "FANUC")
+                {
+                    var signal = await dbContext.SignalFanucConfigs
+                        .AsNoTracking()
+                        .FirstOrDefaultAsync(s => s.Id == alarmConfig.ThresholdSourceSignalConfigId.Value);
+                    if (signal == null)
+                    {
+                        _logger.LogWarning(
+                            "【阈值读取】信号配置不存在，SignalConfigId={Id}, DeviceType={DeviceType}",
+                            alarmConfig.ThresholdSourceSignalConfigId, deviceType ?? "FANUC");
+                        return null;
+                    }
+
+                    return await ReadFanucAddressAsync(deviceName, signal.AddressType, signal.Address);
+                }
+
+                // 后续 SIEMENS_S7 / Modbus：在此按类型查对应信号表并调用对应 Communication
+                _logger.LogWarning(
+                    "【阈值读取】设备类型 {DeviceType} 的信号读取尚未接入，SignalConfigId={Id}",
+                    deviceType, alarmConfig.ThresholdSourceSignalConfigId);
+                return null;
+            }
+
+            // FANUC 兼容：直接使用地址字段
+            if (!string.IsNullOrEmpty(alarmConfig.ThresholdSourceAddressType)
+                && alarmConfig.ThresholdSourceAddress.HasValue)
+            {
+                if (type is not ("" or "FANUC"))
+                {
+                    _logger.LogWarning(
+                        "【阈值读取】地址字段仅为 FANUC 兼容回退，DeviceType={DeviceType} 请改用 ThresholdSourceSignalConfigId",
+                        deviceType);
+                    return null;
+                }
+
+                return await ReadFanucAddressAsync(
+                    deviceName,
+                    alarmConfig.ThresholdSourceAddressType,
+                    alarmConfig.ThresholdSourceAddress.Value);
+            }
+
+            _logger.LogWarning("【阈值读取】未配置 ThresholdSourceSignalConfigId 或地址字段");
+            return null;
+        }
+
+        private async Task<double?> ReadFanucAddressAsync(string deviceName, string? addressType, int address)
+        {
+            var communication = _robotManager.Get(deviceName);
+            if (communication == null || !communication.IsConnected)
+            {
+                _logger.LogWarning("【阈值读取】设备未连接，Device={Device}", deviceName);
+                return null;
+            }
+
+            try
+            {
+                return (addressType ?? string.Empty).ToUpperInvariant() switch
+                {
+                    "R" => await communication.ReadRAsync(address),
+                    "GI" => await communication.ReadGIAsync(address),
+                    "GO" => await communication.ReadGOAsync(address),
+                    "DI" => await communication.ReadDIAsync(address) ? 1.0 : 0.0,
+                    "DO" => await communication.ReadDOAsync(address) ? 1.0 : 0.0,
+                    _ => null
+                };
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "【阈值读取】FANUC 读取失败，Address={Type}[{Addr}]", addressType, address);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 瞬时事件：写库快照 + 可选产品绑定 + CaptureOnly 更新暂存设定值
+        /// </summary>
+        private async Task HandleInstantEventAsync(SignalChangedEvent signalEvent, TriggerRule rule)
+        {
+            using var op = _logContext.BeginOperation("InstantEvent", signalEvent.DeviceName, new Dictionary<string, object>
+            {
+                ["RuleId"] = rule.Id,
+                ["TriggerSignal"] = signalEvent.SignalName
+            });
+
+            try
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
+
+                var activeSession = _activeSessions.Values
+                    .FirstOrDefault(s => s.DeviceName.Equals(signalEvent.DeviceName, StringComparison.OrdinalIgnoreCase));
+
+                var bindingService = scope.ServiceProvider.GetRequiredService<IProductBindingService>();
+                var (productId, productSource) = await ResolveProductForChildEventAsync(
+                    signalEvent.DeviceName,
+                    rule,
+                    activeSession,
+                    scope,
+                    bindingService,
+                    writeBackToSession: true,
+                    eventLabel: "InstantEvent");
+
+                var entity = new EventSnapshotEntity
+                {
+                    SessionId = activeSession?.SessionId ?? string.Empty,
+                    DeviceType = rule.DeviceType ?? "Unknown",
+                    SignalConfigId = rule.SignalConfigId,
+                    SnapshotType = "Instant",
+                    EventType = "InstantTrigger",
+                    TriggerSignalName = signalEvent.SignalName,
+                    StartTimestamp = DateTime.UtcNow,
+                    EndTimestamp = DateTime.UtcNow,
+                    DurationSeconds = 0,
+                    Description = string.IsNullOrWhiteSpace(rule.AlarmConfig)
+                        ? $"InstantEvent by {signalEvent.SignalName}"
+                        : $"InstantEvent by {signalEvent.SignalName} (含设定值捕获)",
+                    ProductId = productId,
+                    SnapshotData = System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        TriggerValue = signalEvent.Value?.ToString(),
+                        RuleId = rule.Id,
+                        RulePurpose = rule.RulePurpose,
+                        ProductSource = productSource
+                    }),
+                    CreatedAt = DateTime.UtcNow
+                };
+
+                await dbContext.EventSnapshots.AddAsync(entity);
+                await dbContext.SaveChangesAsync();
+
+                await CapturePendingThresholdsFromRuleAsync(rule, signalEvent.DeviceName);
+
+                op.Success(new Dictionary<string, object>
+                {
+                    ["SnapshotId"] = entity.Id,
+                    ["ProductId"] = productId?.ToString() ?? "null",
+                    ["ProductSource"] = productSource
+                });
+
+                _logger.LogInformation(
+                    "【InstantEvent】SnapshotId={SnapshotId}, Device={Device}, Signal={Signal}, ProductId={ProductId}, ProductSource={Source}",
+                    entity.Id, signalEvent.DeviceName, signalEvent.SignalName,
+                    productId?.ToString() ?? "未绑定", productSource);
+            }
+            catch (Exception ex)
+            {
+                op.Failure(ex);
+                _logger.LogError(ex, "处理 InstantEvent 失败，Device={Device}, Signal={Signal}",
+                    signalEvent.DeviceName, signalEvent.SignalName);
+            }
+        }
+
+        /// <summary>
+        /// 子事件（RecordingWindow / InstantEvent）产品解析：
+        /// 1) 有活跃主会话且已绑定产品 → 优先继承；
+        /// 2) 否则若规则配置了获取策略 → 读参数匹配，并可回写主会话；
+        /// 3) 仍无则保持未绑定。
+        /// </summary>
+        private async Task<(long? ProductId, string ProductSource)> ResolveProductForChildEventAsync(
+            string deviceName,
+            TriggerRule rule,
+            ProcessSession? activeSession,
+            IServiceScope scope,
+            IProductBindingService bindingService,
+            bool writeBackToSession,
+            string eventLabel)
+        {
+            // 优先继承主会话产品（主会话下的记录/瞬时事件统一走这条）
+            if (activeSession?.ProductId.HasValue == true)
+            {
+                _logger.LogInformation(
+                    "【{Event}-继承主会话】SessionId={SessionId}, ProductId={ProductId}, Device={Device}",
+                    eventLabel, activeSession.SessionId, activeSession.ProductId.Value, deviceName);
+                return (activeSession.ProductId, "继承主会话");
+            }
+
+            long? productId = null;
+            var productSource = activeSession != null ? "主会话未绑定产品" : "无主会话";
+
+            var canAcquire = !string.IsNullOrEmpty(rule.ProductAcquisitionStrategy)
+                             && !string.IsNullOrEmpty(rule.ParameterMapping);
+
+            if (canAcquire)
+            {
+                _logger.LogInformation(
+                    "【{Event}-策略获取】主会话无产品或无主会话，尝试参数匹配，Device={Device}",
+                    eventLabel, deviceName);
+
+                productId = await AcquireProductFromParametersAsync(deviceName, rule, scope);
+                if (productId.HasValue)
+                {
+                    productSource = "机器人参数匹配";
+
+                    if (writeBackToSession
+                        && activeSession != null
+                        && !activeSession.ProductId.HasValue)
+                    {
+                        await bindingService.BindProductToSessionAsync(
+                            activeSession.SessionId,
+                            productId.Value,
+                            source: $"{eventLabel}Triggered");
+
+                        _logger.LogInformation(
+                            "【{Event} 回写主会话】SessionId={SessionId}, ProductId={ProductId}",
+                            eventLabel, activeSession.SessionId, productId.Value);
+                    }
+                }
+                else
+                {
+                    _logger.LogWarning(
+                        "【{Event}-策略未匹配】未找到产品，Device={Device}, 当前来源={Source}",
+                        eventLabel, deviceName, productSource);
+                }
+            }
+            else if (activeSession != null)
+            {
+                _logger.LogDebug(
+                    "【{Event}】主会话未绑定产品且本规则无获取策略，不绑定产品，Device={Device}",
+                    eventLabel, deviceName);
+            }
+
+            return (productId, productSource);
+        }
+
+        private async Task LatchThresholdsAsync(
+            RecordingWindow window,
+            List<AlarmConfigSource> alarmSources,
+            string deviceName)
+        {
+            var latchedThresholds = new Dictionary<long, double>();
+            var latchedHighThresholds = new Dictionary<long, double>();
+            var alarmConfigurations = new Dictionary<long, AlarmConfiguration>();
+
+            foreach (var source in alarmSources)
+            {
+                try
+                {
+                    var alarmConfig = source.Config;
+                    if (alarmConfig.MonitoredSignalConfigId <= 0)
+                    {
+                        _logger.LogWarning("【阈值锁存】RuleId={RuleId} 未配置 MonitoredSignalConfigId，跳过", source.RuleId);
+                        continue;
+                    }
+
+                    double? threshold = null;
+                    double? highThreshold = null;
+                    var isOutsideRange = string.Equals(alarmConfig.Condition, "OutsideRange", StringComparison.OrdinalIgnoreCase);
+
+                    if (string.Equals(alarmConfig.ThresholdSourceType, "Static", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (isOutsideRange)
+                        {
+                            var low = alarmConfig.ThresholdLowValue ?? alarmConfig.ThresholdStaticValue;
+                            var high = alarmConfig.ThresholdHighValue;
+                            if (!low.HasValue || !high.HasValue)
+                            {
+                                _logger.LogWarning(
+                                    "【阈值锁存】OutsideRange 静态双阈值不完整，RuleId={RuleId}，跳过",
+                                    source.RuleId);
+                                continue;
+                            }
+
+                            threshold = low.Value;
+                            highThreshold = high.Value;
+                        }
+                        else
+                        {
+                            if (!alarmConfig.ThresholdStaticValue.HasValue)
+                            {
+                                _logger.LogWarning("【阈值锁存】静态阈值未配置，RuleId={RuleId}，跳过", source.RuleId);
+                                continue;
+                            }
+
+                            threshold = alarmConfig.ThresholdStaticValue.Value;
+                        }
+
+                        _logger.LogInformation(
+                            "【阈值锁存-静态】RuleId={RuleId}, Source={Source}, MonitoredSignal={SignalId}, Threshold={Threshold}, High={High}",
+                            source.RuleId, source.Source, alarmConfig.MonitoredSignalConfigId,
+                            threshold, highThreshold?.ToString() ?? "-");
+                    }
+                    else if (string.Equals(alarmConfig.ThresholdSourceType, "FromSignal", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // 优先使用 InstantEvent / 小窗口事先捕获的暂存中心值
+                        double center;
+                        string centerSource;
+                        if (TryGetPendingThresholdCenter(deviceName, alarmConfig.MonitoredSignalConfigId, out var pending))
+                        {
+                            center = pending;
+                            centerSource = "Pending";
+                        }
+                        else
+                        {
+                            var readValue = await ReadThresholdSourceValueAsync(
+                                deviceName, window.DeviceType, alarmConfig);
+                            if (!readValue.HasValue)
+                            {
+                                _logger.LogWarning("【阈值锁存】动态阈值读取失败，跳过本次规则，RuleId={RuleId}", source.RuleId);
+                                continue;
+                            }
+
+                            center = readValue.Value;
+                            centerSource = "LiveRead";
+                        }
+
+                        (threshold, highThreshold) = ApplyOffsetToCenter(center, alarmConfig, isOutsideRange);
+
+                        _logger.LogInformation(
+                            "【阈值锁存-动态】RuleId={RuleId}, Source={Source}, CenterSource={CenterSource}, " +
+                            "MonitoredSignal={SignalId}, Center={Center:F2}, OffsetMode={Mode}, Offset={Offset:F2}, " +
+                            "Threshold={Threshold:F2}, High={High}",
+                            source.RuleId, source.Source, centerSource,
+                            alarmConfig.MonitoredSignalConfigId, center,
+                            alarmConfig.ThresholdOffsetMode, alarmConfig.ThresholdOffset,
+                            threshold.Value, highThreshold?.ToString("F2") ?? "-");
+                    }
+                    else
+                    {
+                        _logger.LogWarning(
+                            "【阈值锁存】未知 ThresholdSourceType={Type}，RuleId={RuleId}，跳过",
+                            alarmConfig.ThresholdSourceType, source.RuleId);
+                        continue;
+                    }
+
+                    if (!threshold.HasValue)
+                        continue;
+
+                    latchedThresholds[alarmConfig.MonitoredSignalConfigId] = threshold.Value;
+                    if (highThreshold.HasValue)
+                        latchedHighThresholds[alarmConfig.MonitoredSignalConfigId] = highThreshold.Value;
+
+                    alarmConfigurations[alarmConfig.MonitoredSignalConfigId] = alarmConfig;
+                    if (!window.AlarmRuleIds.Contains(source.RuleId))
+                        window.AlarmRuleIds.Add(source.RuleId);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "【阈值锁存】处理规则 ID={RuleId} 时发生异常", source.RuleId);
+                }
+            }
+
+            window.LatchedThresholds = latchedThresholds;
+            window.LatchedHighThresholds = latchedHighThresholds;
+            window.AlarmConfigurations = alarmConfigurations;
+
+            _logger.LogInformation(
+                "【阈值锁存完成】SnapshotId={SnapshotId}, 锁存 {Count} 个阈值",
+                window.SnapshotId, latchedThresholds.Count);
+        }
+
+        // ============================================================
 
         public async Task StopAsync()
         {

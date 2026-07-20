@@ -3,6 +3,7 @@ using FanucDataCollector.Services.Product;
 using Microsoft.AspNetCore.Mvc;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Threading.Tasks;
 
 namespace FanucDataCollector.Controllers
@@ -75,8 +76,8 @@ namespace FanucDataCollector.Controllers
         /// 例如：R1,R2,DO1
         /// </param>
         /// <param name="startTime">
-        /// 查询起始时间（不传=自动使用产品开始时间）
-        /// 格式：2026-07-11T08:00:00（北京时间）或 2026-07-11T00:00:00Z（UTC）
+        /// 查询起始时间（不传=自动使用产品开始时间）。
+        /// 无时区后缀时按 UTC 解析（与库内会话时间一致），例如 2026-07-11T00:00:00 或 …Z / +08:00。
         /// </param>
         /// <param name="endTime">
         /// 查询结束时间（不传=自动使用产品结束时间）
@@ -97,13 +98,28 @@ namespace FanucDataCollector.Controllers
         public async Task<IActionResult> GetTimeSeriesData(
             long productId,
             [FromQuery] string? signalNames = null,
-            [FromQuery] DateTime? startTime = null,
-            [FromQuery] DateTime? endTime = null,
+            [FromQuery] string? startTime = null,
+            [FromQuery] string? endTime = null,
             [FromQuery] string? aggregateWindow = null,
             [FromQuery] int maxPoints = 5000)
         {
+            // 用字符串接参：避免 DateTime 无 Z 时被绑成本地时区再 ToUniversalTime 导致窗口漂移
+            if (!TryParseUtcQueryTime(startTime, out var startUtc, out var startError))
+            {
+                return BadRequest(ApiResponse.Fail(
+                    startError ?? "startTime 格式无效",
+                    ErrorCodes.InvalidParameter));
+            }
+
+            if (!TryParseUtcQueryTime(endTime, out var endUtc, out var endError))
+            {
+                return BadRequest(ApiResponse.Fail(
+                    endError ?? "endTime 格式无效",
+                    ErrorCodes.InvalidParameter));
+            }
+
             // ==================== 参数校验 ====================
-            if (startTime.HasValue && endTime.HasValue && startTime >= endTime)
+            if (startUtc.HasValue && endUtc.HasValue && startUtc >= endUtc)
             {
                 return BadRequest(ApiResponse.Fail(
                     "startTime 必须早于 endTime",
@@ -122,8 +138,8 @@ namespace FanucDataCollector.Controllers
                 "Signals={Signals} | Start={Start} | End={End} | " +
                 "Aggregate={Agg} | MaxPoints={Max}",
                 productId, signalNames ?? "全部",
-                startTime?.ToString("HH:mm:ss") ?? "自动",
-                endTime?.ToString("HH:mm:ss") ?? "自动",
+                startUtc?.ToString("yyyy-MM-ddTHH:mm:ssZ") ?? "自动",
+                endUtc?.ToString("yyyy-MM-ddTHH:mm:ssZ") ?? "自动",
                 aggregateWindow ?? "自动",
                 maxPoints);
 
@@ -137,8 +153,8 @@ namespace FanucDataCollector.Controllers
 
                 var result = await _traceService.GetTimeSeriesDataAsync(
                     productId,
-                    startTime,
-                    endTime,
+                    startUtc,
+                    endUtc,
                     signalList,
                     aggregateWindow,
                     maxPoints);
@@ -164,6 +180,33 @@ namespace FanucDataCollector.Controllers
                     "服务器内部错误",
                     ErrorCodes.InternalError));
             }
+        }
+
+        /// <summary>
+        /// 解析查询时间：无时区按 UTC；带 Z / 偏移则换算为 UTC。
+        /// </summary>
+        private static bool TryParseUtcQueryTime(
+            string? value,
+            out DateTime? utc,
+            out string? error)
+        {
+            utc = null;
+            error = null;
+            if (string.IsNullOrWhiteSpace(value))
+                return true;
+
+            if (DateTimeOffset.TryParse(
+                    value,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                    out var dto))
+            {
+                utc = dto.UtcDateTime;
+                return true;
+            }
+
+            error = $"无法解析时间：{value}";
+            return false;
         }
     }
 }

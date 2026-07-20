@@ -562,11 +562,16 @@ namespace FanucDataCollector.Controllers
                 {
                     rule.SessionTimeoutSeconds = 300;
                 }
+                rule.ProductAcquisitionStrategy = NormalizeJsonColumn(rule.ProductAcquisitionStrategy);
+                rule.ParameterMapping = NormalizeJsonColumn(rule.ParameterMapping);
+                rule.RecordSignals = NormalizeJsonColumn(rule.RecordSignals);
                 rule.CreatedAt = now;
                 rule.UpdatedAt = now;
 
                 await _dbContext.TriggerRules.AddAsync(rule);
                 await _dbContext.SaveChangesAsync();
+
+                await _eventTriggerEngine.ReloadRulesAsync();
 
                 _logger.LogInformation(
                     "创建触发规则成功: Id={Id}, Purpose={Purpose}, SignalId={SignalId}",
@@ -632,16 +637,24 @@ namespace FanucDataCollector.Controllers
                 existing.TriggerOperator = rule.TriggerOperator;
                 existing.TriggerThreshold = rule.TriggerThreshold;
                 existing.TriggerValue = rule.TriggerValue;
-                existing.RecordSignals = rule.RecordSignals;
+                // MySQL JSON 列不能写空字符串
+                existing.RecordSignals = NormalizeJsonColumn(rule.RecordSignals);
                 existing.SessionTimeoutSeconds = rule.SessionTimeoutSeconds > 0
                     ? rule.SessionTimeoutSeconds
                     : existing.SessionTimeoutSeconds;
                 existing.Description = rule.Description;
-                existing.ProductAcquisitionStrategy = rule.ProductAcquisitionStrategy;
-                existing.ParameterMapping = rule.ParameterMapping;
+                existing.ProductAcquisitionStrategy = NormalizeJsonColumn(rule.ProductAcquisitionStrategy);
+                existing.ParameterMapping = NormalizeJsonColumn(rule.ParameterMapping);
+                // 仅在请求显式携带 AlarmConfig 时更新，避免触发规则页保存时清空报警阈值页配置
+                if (rule.AlarmConfig != null)
+                {
+                    existing.AlarmConfig = NormalizeJsonColumn(rule.AlarmConfig);
+                }
                 existing.UpdatedAt = DateTime.UtcNow;
 
                 await _dbContext.SaveChangesAsync();
+
+                await _eventTriggerEngine.ReloadRulesAsync();
 
                 _logger.LogInformation("更新触发规则成功: Id={Id}", id);
 
@@ -683,6 +696,8 @@ namespace FanucDataCollector.Controllers
 
                 _dbContext.TriggerRules.Remove(rule);
                 await _dbContext.SaveChangesAsync();
+
+                await _eventTriggerEngine.ReloadRulesAsync();
 
                 _logger.LogInformation("删除触发规则成功: Id={Id}", id);
 
@@ -731,6 +746,25 @@ namespace FanucDataCollector.Controllers
                     success = false,
                     message = $"热重载失败: {ex.Message}"
                 });
+            }
+        }
+
+        /// <summary>
+        /// MySQL JSON 列不能写入空字符串；无效/空白统一为 null。
+        /// </summary>
+        private static string? NormalizeJsonColumn(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return null;
+
+            try
+            {
+                using var _ = System.Text.Json.JsonDocument.Parse(value);
+                return value;
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                return null;
             }
         }
     }

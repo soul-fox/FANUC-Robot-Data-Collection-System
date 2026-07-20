@@ -285,3 +285,15 @@ ALTER TABLE `trigger_rules`
 ADD COLUMN `parameter_mapping` JSON NULL
 COMMENT '参数映射配置（从机器人读取哪些寄存器）'
 AFTER `product_acquisition_strategy`;
+
+
+
+
+
+-- ----------------------------
+-- 扩展 trigger_rules 表
+-- ----------------------------
+ALTER TABLE trigger_rules ADD COLUMN alarm_config TEXT;
+
+
+

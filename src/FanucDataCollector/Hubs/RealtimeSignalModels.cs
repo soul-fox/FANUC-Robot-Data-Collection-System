@@ -96,4 +96,70 @@
         public DateTime Timestamp { get; set; } = DateTime.UtcNow;
         public string? Reason { get; set; }  // 如："InitialConnection" / "Reconnected" / "NetworkError"
     }
+
+    /// <summary>
+    /// 报警事件（SignalR 推送用）
+    /// </summary>
+    public class AlarmEventDto
+    {
+        /// <summary>
+        /// 报警 ID
+        /// </summary>
+        public long Id { get; set; }
+
+        /// <summary>
+        /// 设备名称
+        /// </summary>
+        public string DeviceName { get; set; } = string.Empty;
+
+        /// <summary>
+        /// 信号名称
+        /// </summary>
+        public string SignalName { get; set; } = string.Empty;
+
+        /// <summary>
+        /// 当前值
+        /// </summary>
+        public double CurrentValue { get; set; }
+
+        /// <summary>
+        /// 阈值
+        /// </summary>
+        public double Threshold { get; set; }
+
+        /// <summary>
+        /// 报警条件
+        /// </summary>
+        public string Condition { get; set; } = string.Empty;
+
+        /// <summary>
+        /// 是否动态阈值
+        /// </summary>
+        public bool IsDynamic { get; set; }
+
+        /// <summary>
+        /// 报警时间
+        /// </summary>
+        public DateTime AlarmTime { get; set; }
+
+        /// <summary>
+        /// 会话 ID
+        /// </summary>
+        public string SessionId { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Recording Window ID
+        /// </summary>
+        public long RecordingWindowId { get; set; }
+
+        /// <summary>
+        /// 报警级别（Low / Medium / High / Critical）
+        /// </summary>
+        public string Severity { get; set; } = "Medium";
+
+        /// <summary>
+        /// 描述
+        /// </summary>
+        public string? Description { get; set; }
+    }
 }
