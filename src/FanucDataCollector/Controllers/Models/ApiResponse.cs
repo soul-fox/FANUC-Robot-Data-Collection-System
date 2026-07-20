@@ -57,5 +57,11 @@
         public const string ProductNotFound = "PRODUCT_NOT_FOUND";
         public const string DuplicateProduct = "DUPLICATE_PRODUCT";
         public const string InternalError = "INTERNAL_ERROR";
+        public const string DeviceNotFound = "DEVICE_NOT_FOUND";
+        public const string DeviceNotConnected = "DEVICE_NOT_CONNECTED";
+        public const string WriteFailed = "WRITE_FAILED";
+        public const string WriteTimeout = "WRITE_TIMEOUT";
+        public const string WriteQueueFull = "WRITE_QUEUE_FULL";
+        public const string UnsupportedAddressType = "UNSUPPORTED_ADDRESS_TYPE";
     }
 }

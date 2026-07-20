@@ -37,6 +37,10 @@ namespace FanucDataCollector.Services.Events
         // 设备级报警规则（RulePurpose = RecordingWindowAlarm），与触发规则分离，避免覆盖 MainSession/RecordingWindow
         private readonly ConcurrentDictionary<string, List<TriggerRule>> _deviceAlarmRules = new(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>热加载合并：多请求只跑最新一轮，避免串行阻塞配置 API。</summary>
+        private int _reloadEpoch;
+        private readonly SemaphoreSlim _reloadMutex = new(1, 1);
+
         private static readonly System.Text.Json.JsonSerializerOptions AlarmJsonOptions = new()
         {
             PropertyNameCaseInsensitive = true
@@ -143,11 +147,55 @@ namespace FanucDataCollector.Services.Events
         }
 
         /// <summary>
-        /// 热重载触发规则（配置 API 调用，无需重启服务）
+        /// 热重载触发规则（可 await；内部合并并发请求，只执行最新一轮加载）
         /// </summary>
         public Task ReloadRulesAsync()
         {
-            return LoadTriggerRulesFromDatabaseAsync();
+            return ReloadRulesCoalescedAsync();
+        }
+
+        /// <summary>
+        /// 配置变更后通知热加载：不阻塞 HTTP 响应，后台合并执行。
+        /// </summary>
+        public void NotifyRulesChanged()
+        {
+            _ = ReloadRulesCoalescedAsync().ContinueWith(
+                t =>
+                {
+                    if (t.IsFaulted)
+                        _logger.LogError(t.Exception?.GetBaseException(), "后台热加载触发规则失败");
+                },
+                TaskContinuationOptions.OnlyOnFaulted);
+        }
+
+        private async Task ReloadRulesCoalescedAsync()
+        {
+            var epoch = Interlocked.Increment(ref _reloadEpoch);
+            await _reloadMutex.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                // 等待期间若又有更新，循环加载直到追上最新 epoch
+                while (true)
+                {
+                    var seen = Volatile.Read(ref _reloadEpoch);
+                    await LoadTriggerRulesFromDatabaseAsync().ConfigureAwait(false);
+                    if (seen == Volatile.Read(ref _reloadEpoch))
+                        break;
+
+                    _logger.LogDebug(
+                        "触发规则在加载期间又有变更，继续合并加载 Epoch={Seen}->{Current}",
+                        seen, Volatile.Read(ref _reloadEpoch));
+                }
+
+                if (epoch != Volatile.Read(ref _reloadEpoch))
+                {
+                    // 已被更新的 epoch 覆盖，属正常合并
+                }
+            }
+            finally
+            {
+                _reloadMutex.Release();
+            }
         }
 
         /// <summary>
@@ -165,17 +213,18 @@ namespace FanucDataCollector.Services.Events
                 using var scope = _scopeFactory.CreateScope();
                 var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
 
-                // ✅ 优化：一次性 Join 查询，避免 N+1
+                // ✅ 优化：一次性 Join 查询，避免 N+1；AsNoTracking 减轻配置热加载开销
                 var ruleDetails = await (
-                    from rule in dbContext.TriggerRules
-                    join signal in dbContext.SignalFanucConfigs on rule.SignalConfigId equals signal.Id
-                    join device in dbContext.DeviceConfigs on signal.DeviceConfigId equals device.Id
+                    from rule in dbContext.TriggerRules.AsNoTracking()
+                    join signal in dbContext.SignalFanucConfigs.AsNoTracking() on rule.SignalConfigId equals signal.Id
+                    join device in dbContext.DeviceConfigs.AsNoTracking() on signal.DeviceConfigId equals device.Id
                     where rule.EnableTrigger && rule.DeviceType.ToUpper() == "FANUC"
                     select new { rule, signal, device }
                 ).ToListAsync();
 
-                _triggerRules.Clear();
-                _deviceAlarmRules.Clear();
+                // 先在本地组装，再整体替换，缩短内存窗口不一致时间
+                var nextTriggers = new Dictionary<string, TriggerRule>(StringComparer.OrdinalIgnoreCase);
+                var nextAlarms = new Dictionary<string, List<TriggerRule>>(StringComparer.OrdinalIgnoreCase);
 
                 int loadedCount = 0;
                 int alarmRuleCount = 0;
@@ -208,21 +257,27 @@ namespace FanucDataCollector.Services.Events
                     // RecordingWindowAlarm 不进触发字典，避免覆盖同信号的 MainSession/RecordingWindow
                     if (string.Equals(triggerRule.RulePurpose, "RecordingWindowAlarm", StringComparison.OrdinalIgnoreCase))
                     {
-                        _deviceAlarmRules.AddOrUpdate(
-                            triggerRule.DeviceName,
-                            _ => new List<TriggerRule> { triggerRule },
-                            (_, list) =>
-                            {
-                                list.Add(triggerRule);
-                                return list;
-                            });
+                        if (!nextAlarms.TryGetValue(triggerRule.DeviceName, out var list))
+                        {
+                            list = new List<TriggerRule>();
+                            nextAlarms[triggerRule.DeviceName] = list;
+                        }
+                        list.Add(triggerRule);
                         alarmRuleCount++;
                         continue;
                     }
 
-                    _triggerRules[key] = triggerRule;
+                    nextTriggers[key] = triggerRule;
                     loadedCount++;
                 }
+
+                _triggerRules.Clear();
+                foreach (var kv in nextTriggers)
+                    _triggerRules[kv.Key] = kv.Value;
+
+                _deviceAlarmRules.Clear();
+                foreach (var kv in nextAlarms)
+                    _deviceAlarmRules[kv.Key] = kv.Value;
 
                 loadContext.Success(new Dictionary<string, object>
                 {

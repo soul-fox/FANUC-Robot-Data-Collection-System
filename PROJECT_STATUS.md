@@ -1825,9 +1825,9 @@ POST /api/config/reload-device-config → 热重载设备配置（可能需要�
 
 ---
 
-## 24. C 阶段落地进展与业务能力增强（2026-07-20 新增）
+## 24. C 阶段落地进展与业务能力增强（2026-07-20 新增 / 同日续写）
 
-> 本章为增量记录，不修改前文历史章节。覆盖 2026-07 中下旬：前端 Dashboard 主链路落地、动态报警阈值模型重构、产品追溯与报警体验修复、配置页产品字段补齐、数据导出等。
+> 本章为增量记录，不修改前文历史章节。覆盖 2026-07 中下旬：前端 Dashboard 主链路落地、动态报警阈值模型重构、产品追溯与报警体验修复、配置页产品字段补齐、数据导出、**机器人写入**、**设备采集热启停**、**可配置数据大屏**等。
 
 ### 24.1 总体结论
 
@@ -1836,6 +1836,9 @@ POST /api/config/reload-device-config → 热重载设备配置（可能需要�
 - **产品追溯时序空曲线问题已定位并修复**（UTC 时间无 `Z` 被按本地时区二次转换）。
 - **触发规则页已补齐产品获取配置 UI**（`product_acquisition_strategy` / `parameter_mapping`）。
 - **产品追溯页、报警页已支持多格式导出**（Excel/CSV/JSON）。
+- **机器人写入全链路已通**：后端 STA 批量写 + 限流/超时/审计；前端「写入调试」页可单条/批量验证。
+- **设备启用状态可热启停采集**：改 `enable` 后由 `DeviceCollectionOrchestrator` 立即启停，无需重启服务。
+- **可配置数据大屏已落地（前端本地配置）**：自由拖拽布局、20 种组件、计算公式、JSON 导入导出；配置存浏览器 `localStorage`，预留后期后端落库。
 
 配套前端仓库：`fanuc-dashboard`（与本后端通过 `/api`、`/hubs` 联调）。
 
@@ -1843,10 +1846,12 @@ POST /api/config/reload-device-config → 热重载设备配置（可能需要�
 
 | 页面 | 状态 | 说明 |
 |------|------|------|
-| 实时监控 | ✅ | SignalR 接收信号，趋势图展示 |
+| 实时监控 | ✅ | SignalR 接收信号；信号卡片限流展示；趋势下拉可选**全部**实时信号（可搜索） |
 | 报警管理 | ✅ | 实时/历史/统计；详情含报警前后信号趋势 |
 | 产品追溯 | ✅ | 按产品 ID + 可选时间筛主会话；过程时间线 + 记录窗口归档 + 过程曲线 |
-| 配置管理 | ✅ | 设备 / 信号 / 触发规则 / 报警阈值 / 产品类型 |
+| 写入调试 | ✅ | `#/write`：capabilities + 单条/批量写入，对接 `RobotWrite` API |
+| 数据大屏 | ✅ | `#/big-screen` 管理；`#/screen-editor/:id` 编辑；`#/screen/:id` 全屏展示 |
+| 配置管理 | ✅ | 设备 / 信号 / 触发规则 / 报警阈值 / 产品类型；设备列表展示「采集中/未采集」 |
 | 系统健康 | ✅ | 对接健康指标接口展示 |
 
 相关后端支撑（此前规划中标为未完成、现已落地的部分）：
@@ -1854,7 +1859,9 @@ POST /api/config/reload-device-config → 热重载设备配置（可能需要�
 - `DataCollectionHub` + 采集侧推送
 - `AlarmController` + `AlarmService` 查询/确认/统计/趋势/`{id}/signal-trend`
 - `ProductTraceabilityController` 报告与时序
-- `ConfigController` 设备/信号/触发规则 CRUD + 热重载
+- `ConfigController` 设备/信号/触发规则 CRUD + 热重载 + 报警阈值专用接口 + 设备启停联动
+- `RobotWriteController` + `RobotWriteService` + `FanucCommunication` 写入
+- `DeviceCollectionOrchestrator` 按设备热启停
 
 ### 24.3 动态报警阈值：捕获与监控开启分离（重要）
 
@@ -1897,9 +1904,11 @@ A 与 B 可以是同一条触发规则（同一信号既更新设定值又开启
 
 - 报警阈值页保存后必须热加载触发规则，否则引擎仍使用旧 `AlarmConfig`（表现为「怎么都不报警」）。
 - 已处理：
-  - 前端报警阈值保存成功后调用 `POST /api/config/reload-trigger-rules`
-  - 后端 `ConfigController` 在触发规则创建/更新/删除后自动 `ReloadRulesAsync`
+  - 后端触发规则创建/更新/删除、以及 `PUT .../alarm-thresholds` 保存后调用 `EventTriggerEngine.NotifyRulesChanged()`（**非阻塞合并重载**，避免前端串行等待整表 Reload）
+  - 前端报警阈值页改为调用专用接口 `saveAlarmThresholds`，保存后刷新列表即可，不再死等完整热加载接口
+  - 兼容路径：`POST /api/config/reload-trigger-rules` 仍可用
 - MySQL JSON 列不可写入空字符串：`record_signals` / `alarm_config` 等需写合法 JSON 或 `null`（已在前后端做规范化）。
+- 报警阈值页若无可绑定的 RecordingWindow 规则，保存按钮应禁用并提示（否则无法选择「监控开启规则」）。
 
 ### 24.4 子事件产品继承策略（已落地）
 
@@ -1964,33 +1973,162 @@ RecordingWindow / InstantEvent 产品解析统一为：
 3. 产品追溯：查询有会话的产品 ID，过程曲线非空；导出 Excel/CSV/JSON 可下载。
 4. 报警页：历史查询后导出；详情趋势图有数据（注意 UTC）。
 5. 触发规则主会话：编辑产品获取策略与参数映射，热重载后主会话可正确匹配产品。
+6. 写入调试：选设备 → capabilities 正常 → 写 R/DO 等白名单地址成功；队列满时返回明确错误码。
+7. 设备配置：切换 `enable` 后列表 `isCollecting` 随之变化，无需重启服务。
+8. 数据大屏：新建 → 拖入组件并绑定信号 → 保存 → 全屏展示有实时数据；JSON 导出再导入可恢复。
 
-### 24.10 仍待后续项（不阻塞本批提交）
+### 24.10 机器人写入能力（2026-07-20 新增）
+
+完整 REST 写入（通信层 + 限流编排 + API），覆盖官方 Demo 可写类型：
+
+| 类型 | FRRJIF | 说明 |
+|------|--------|------|
+| R | `DataNumReg.SetValuesReal` | 实数寄存器 |
+| DI / DO | `WriteSDI` / `WriteSDO` | 数字量 |
+| UO | `WriteUO` | UI 不可写（Demo 标注无 WriteUI） |
+| GI / GO | `WriteGI` / `WriteGO` | 组输入/输出 |
+| PR_JOINT | `SetValueJoint` | 关节坐标 |
+| PR_WORLD | `SetValueXyzwpr` | 直角坐标 |
+
+**防丢包 / 防卡顿要点**
+
+- 读写共用 STA `_workQueue`；写入**不** `Refresh`，批量一次入队减少往返。
+- 按设备限流：`MaxPendingPerDevice` 满返回 `WRITE_QUEUE_FULL`（明确失败，不静默丢包）。
+- 按设备互斥写批 + 超时，避免短时间写请求挤占采集周期。
+- 默认白名单：仅允许信号配置表中的地址；可用 `allowUnconfiguredAddresses=true` 工程绕过。
+- 单次写入失败**不**翻转连接标志，避免拖垮采集重连。
+
+**API**
+
+- `GET  /api/devices/{deviceName}/write/capabilities`
+- `POST /api/devices/{deviceName}/write`（单条）
+- `POST /api/devices/{deviceName}/write/batch`（批量，推荐）
+
+配置节：`RobotWrite`（`appsettings.json`）。
+
+**前端写入调试页（已落地）**
+
+- 路由：`#/write`（侧栏「写入调试」）
+- 能力：拉取 `capabilities`、按类型表单录入、单条/批量提交、展示逐条结果与错误码（含 `WRITE_QUEUE_FULL`）
+- API 封装：`src/api/write.ts`
+
+### 24.11 设备采集热启停（2026-07-20 新增）
+
+#### 问题
+
+此前前端切换设备 `enable` 仅改数据库，采集 Worker 仍按启动时快照运行，需重启服务才生效。
+
+#### 方案
+
+引入 `DeviceCollectionOrchestrator`：
+
+| 能力 | 说明 |
+|------|------|
+| `StartAllEnabledAsync` | 服务启动时按库中 `enable=true` 设备启动 |
+| `StartDeviceAsync` / `StopDeviceAsync` | 单设备热启停；停止时断开 `FanucRobotManager` 对应连接 |
+| `ApplyEnableStateAsync` | 配置变更后按目标 enable 对齐运行态 |
+| `IsRunning` / `GetRunningDeviceNames` | 供列表 API 返回 `isCollecting` |
+
+配套调整：
+
+- `FanucCollector` 注册为 **Transient**（每设备独立实例）
+- `Worker` 仅作为宿主，委托 Orchestrator 管理生命周期
+- `ConfigController` 创建设备 / 更新 `enable` / 删除设备时联动启停
+- 设备列表 DTO 增加 `isCollecting`；前端设备配置页展示「采集中/未采集」，切换启用需确认
+
+> 注意：若运行中的进程仍加载旧 DLL，需重启一次后端以加载 Orchestrator 相关程序集。
+
+### 24.12 报警阈值专用保存接口（2026-07-20 新增）
+
+| 项 | 说明 |
+|----|------|
+| 接口 | `PUT /api/config/devices/{deviceId}/alarm-thresholds` |
+| 目的 | 只改 `RecordingWindowAlarm` 规则的 `alarm_config`（及关联捕获项），避免前端对多条规则串行 CRUD + 多次全量 Reload |
+| 热加载 | 保存后 `NotifyRulesChanged()` 合并异步重载 |
+| 前端 | `api/triggerRule.ts` → `saveAlarmThresholds()`；`AlarmThresholdConfig.vue` |
+
+规则变更路径统一改为通知式重载，减少配置页「保存很慢 / 偶发超时」体验问题。
+
+### 24.13 可配置数据大屏（前端，2026-07-20 新增）
+
+#### 设计取舍（已确认）
+
+1. **配置存储：前端本地**（`localStorage` + JSON 导入/导出）；后期可迁后端 CRUD，Schema 已预留。
+2. **布局：自由拖拽**（绝对坐标 `x/y/w/h` + 右下角缩放），非栅格吸附。
+
+#### 路由与页面
+
+| 路由 | 作用 |
+|------|------|
+| `#/big-screen` | 大屏列表：新建/复制/删除/导入导出/打开展示与编辑 |
+| `#/screen-editor/:id` | 全屏编辑器（组件库 + 画布 + 属性面板），不嵌套主布局侧栏 |
+| `#/screen/:id` | 全屏展示：按设计分辨率等比缩放；`F` 全屏、`H` 隐藏工具栏 |
+
+数据源复用现有 Pinia（`realtimeStore` / `connectionStore` / `alarmStore` / `deviceStore`），**不新增 Hub 订阅**（App 启动已全局连接并订阅设备）。
+
+#### 配置模型（摘要）
+
+- `BigScreenConfig`：`id/name/designWidth/designHeight/background/widgets[]`
+- `BigScreenWidget`：`type/rect/zIndex/style/binding/formula/props`
+- 信号绑定使用 `deviceName + signalName`（设备无关，符合多设备约束）
+- 存储键：`fanuc-dashboard-big-screens`；Schema version = 1
+
+#### 组件库（20 种，编辑器左侧分组）
+
+| 分组 | 组件 |
+|------|------|
+| 数据指标 | KPI、信号数值、计算公式、仪表盘、进度条、状态指示灯 |
+| 图表分析 | 趋势图、柱状对比、报警饼图、信号表格 |
+| 设备与报警 | 设备状态、报警列表、连接状态 |
+| 展示装饰 | 文本、实时时钟、滚动字幕、图标、图片、装饰形状、视频占位 |
+
+**计算公式**：变量别名映射实时信号；表达式支持 `+ - * / ()` 及 `abs/min/max/round/floor/ceil/sqrt/pow`（安全求值，非任意 JS）。
+
+#### 后期扩展方向（未做）
+
+- 大屏配置后端落库与多终端共享
+- 历史统计分析类 Widget（依赖追溯/聚合 API）
+- 真实视频流替换「视频占位」
+- 更复杂的数据分析管线（前端可配置计算链）
+
+### 24.14 仍待后续项（不阻塞本批提交）
 
 - Siemens / Modbus 等设备采集实现（仍为扩展预留）
 - 产品 EAV 查询性能与唯一性约束（前文 P2）
-- API 鉴权与调用审计
+- API 鉴权与调用审计（写入已有操作人/原因日志；全局鉴权仍待）
 - 前端多语言（评估可做，建议独立迭代）
 - Kiosk 自启动与正式工控机部署固化
+- 数据大屏配置后端持久化与权限
+- 大屏历史统计 / 视频流等增强组件
 
-### 24.11 本章涉及的主要文件（便于 Code Review）
+### 24.15 本章涉及的主要文件（便于 Code Review）
 
 **后端（本仓库）**
 
 - `Services/Events/TriggerRule.cs`（`AlarmConfiguration` 扩展）
-- `Services/Events/EventTriggerEngine.cs`（捕获/锁存/开启规则过滤/产品继承）
-- `Services/Fanuc/FanucCollector.cs`（窗口内动态阈值比对）
+- `Services/Events/EventTriggerEngine.cs`（捕获/锁存/开启规则过滤/产品继承/`NotifyRulesChanged`）
+- `Services/Fanuc/FanucCollector.cs`（窗口内动态阈值比对；Transient）
+- `Services/Fanuc/FanucCommunication.cs`（全类型写入 + STA 批处理）
+- `Services/Fanuc/FanucRobotManager.cs`（单设备断开）
+- `Services/Write/RobotWriteService.cs` + `Controllers/RobotWriteController.cs` + `Options/RobotWriteOptions.cs`
+- `Services/DeviceCollectionOrchestrator.cs` + `Worker.cs`（热启停宿主）
 - `Services/Monitoring/AlarmService.cs` + `Controllers/AlarmController.cs`
 - `Services/Product/ProductTraceabilityService.cs` + `Controllers/ProductTraceabilityController.cs`
-- `Controllers/ConfigController.cs`（JSON 列规范化 + 规则变更后热加载）
+- `Controllers/ConfigController.cs`（JSON 规范化、规则通知重载、`SaveAlarmThresholds`、设备启停联动、`isCollecting`）
 
 **前端（`fanuc-dashboard`）**
 
-- `views/Config/AlarmThresholdConfig.vue`、`TriggerRuleConfig.vue`
+- `views/Config/AlarmThresholdConfig.vue`、`TriggerRuleConfig.vue`、`DeviceConfig.vue`
+- `views/Write/index.vue`、`api/write.ts`
+- `views/Monitor/index.vue`（趋势信号全量可选）
 - `views/Traceability/index.vue`、`views/Alarm/index.vue`
 - `components/ExportDialog.vue`、`utils/exportFile.ts`
+- **数据大屏**：`types/bigScreen.ts`、`stores/bigScreenStore.ts`、`utils/bigScreenFormula.ts`
+  - `views/BigScreen/Manage.vue` / `Editor.vue` / `View.vue` / `ScreenCanvas.vue` / `PropertyPanel.vue`
+  - `views/BigScreen/widgets/*`（20 种 Widget + `WidgetRenderer.vue`）
+  - `router/index.ts`（`/screen/:id`、`/screen-editor/:id`、`/big-screen`）
 
 ---
 
-（第 24 章完 · 2026-07-20）
+（第 24 章完 · 2026-07-20 续写：写入前端、热启停、报警阈值专用保存、可配置大屏）
 

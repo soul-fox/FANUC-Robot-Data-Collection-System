@@ -7,6 +7,7 @@ using FanucDataCollector.Services.Monitoring;
 using FanucDataCollector.Services.Product;
 using FanucDataCollector.Services.Session;
 using FanucDataCollector.Services.TimeSeries;
+using FanucDataCollector.Services.Write;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -103,9 +104,11 @@ namespace FanucDataCollector
                 // 注册发那科机器人管理器（单例模式，确保长期持有连接）
                 builder.Services.AddSingleton<FanucRobotManager>();
 
-                // 注册数据采集服务（单例模式）
+                // 注册数据采集服务
+                // FanucCollector 必须 Transient：每台设备独立采集循环，禁止多设备共享同一实例
                 builder.Services.AddSingleton<DeviceCollectorFactory>();
-                builder.Services.AddSingleton<FanucCollector>();
+                builder.Services.AddTransient<FanucCollector>();
+                builder.Services.AddSingleton<DeviceCollectionOrchestrator>();
 
                 // ==================== 新增：注册健康监控服务 ====================
                 // 说明：
@@ -126,6 +129,12 @@ namespace FanucDataCollector
 
                 // ==================== 新增：注册报警服务 ====================
                 builder.Services.AddSingleton<AlarmService>();
+                // ================================================================
+
+                // ==================== 机器人写入（FANUC 完整类型 · 限流/审计） ====================
+                builder.Services.Configure<RobotWriteOptions>(
+                    builder.Configuration.GetSection(RobotWriteOptions.SectionName));
+                builder.Services.AddSingleton<IRobotWriteService, RobotWriteService>();
                 // ================================================================
 
                 // ==================== 新增：产品绑定服务 ====================

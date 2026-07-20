@@ -77,13 +77,45 @@ namespace FanucDataCollector.Services.Fanuc
         }
 
         /// <summary>
+        /// 断开指定机器人连接并移除缓存
+        /// </summary>
+        public void Disconnect(string deviceName)
+        {
+            if (string.IsNullOrWhiteSpace(deviceName))
+                return;
+
+            if (_robots.TryRemove(deviceName, out var communication))
+            {
+                try
+                {
+                    communication.Disconnect();
+                    communication.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "断开机器人时异常 → {DeviceName}", deviceName);
+                }
+
+                _logger.LogInformation("已断开机器人连接 → {DeviceName}", deviceName);
+            }
+        }
+
+        /// <summary>
         /// 断开所有机器人连接
         /// </summary>
         public void DisconnectAll()
         {
-            foreach (var robot in _robots.Values)
+            foreach (var kv in _robots)
             {
-                robot.Disconnect();
+                try
+                {
+                    kv.Value.Disconnect();
+                    kv.Value.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "断开机器人时异常 → {DeviceName}", kv.Key);
+                }
             }
             _robots.Clear();
             _logger.LogInformation("已断开所有机器人连接");

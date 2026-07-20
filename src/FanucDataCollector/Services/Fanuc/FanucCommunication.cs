@@ -253,26 +253,59 @@ namespace FanucDataCollector.Services.Fanuc
 
 
         /// <summary>
-        /// 在 STA 线程上执行操作（解决 FRRJIF 多线程限制）
+        /// 在 STA 线程上执行操作（解决 FRRJIF 多线程限制）。
+        /// 读写共用同一队列，保证 COM/STA 安全；写入应尽量短（勿 Refresh）。
         /// </summary>
-        private async Task<T> RunOnStaThreadAsync<T>(Func<T> func)
+        private async Task<T> RunOnStaThreadAsync<T>(Func<T> func, CancellationToken ct = default)
         {
-            var tcs = new TaskCompletionSource<T>();
+            ct.ThrowIfCancellationRequested();
+            var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            _workQueue.Add(() =>
+            try
             {
-                try
+                _workQueue.Add(() =>
                 {
-                    var result = func();
-                    tcs.SetResult(result);
-                }
-                catch (Exception ex)
-                {
-                    tcs.SetException(ex);
-                }
-            });
+                    try
+                    {
+                        if (ct.IsCancellationRequested)
+                        {
+                            tcs.TrySetCanceled(ct);
+                            return;
+                        }
 
-            return await tcs.Task;
+                        var result = func();
+                        tcs.TrySetResult(result);
+                    }
+                    catch (Exception ex)
+                    {
+                        tcs.TrySetException(ex);
+                    }
+                }, ct);
+            }
+            catch (InvalidOperationException)
+            {
+                throw new ObjectDisposedException(nameof(FanucCommunication), "通信对象已释放，无法提交 STA 任务");
+            }
+
+            await using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+            return await tcs.Task.ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// 带超时的 STA 执行（写入推荐使用，避免长时间占用导致采集卡顿感知）。
+        /// </summary>
+        private async Task<T> RunOnStaThreadAsync<T>(Func<T> func, TimeSpan timeout, CancellationToken ct = default)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            linked.CancelAfter(timeout);
+            try
+            {
+                return await RunOnStaThreadAsync(func, linked.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new TimeoutException($"STA 操作超时（{timeout.TotalSeconds:0.#}s），设备可能繁忙");
+            }
         }
 
 
@@ -614,5 +647,243 @@ namespace FanucDataCollector.Services.Fanuc
             _logger.LogInformation("寄存器范围注册已在连接时完成，无需重复注册");
             return true;
         }
+
+        // ==================== 写入方法（FRRJIF · STA 队列 · 不因单次失败断开） ====================
+
+        /// <summary>
+        /// 批量写入：一次 STA 调度执行多条，减少队列往返，降低对采集周期的干扰。
+        /// </summary>
+        public Task<IReadOnlyList<FanucWriteResult>> WriteBatchAsync(
+            IReadOnlyList<FanucWriteCommand> commands,
+            TimeSpan? timeout = null,
+            CancellationToken ct = default)
+        {
+            if (commands == null || commands.Count == 0)
+                return Task.FromResult<IReadOnlyList<FanucWriteResult>>(Array.Empty<FanucWriteResult>());
+
+            var wait = timeout ?? TimeSpan.FromSeconds(5);
+            return RunOnStaThreadAsync(() =>
+            {
+                var results = new List<FanucWriteResult>(commands.Count);
+                foreach (var cmd in commands)
+                    results.Add(ExecuteWriteCommand(cmd));
+                return (IReadOnlyList<FanucWriteResult>)results;
+            }, wait, ct);
+        }
+
+        public async Task<FanucWriteResult> WriteRAsync(int index, double value, TimeSpan? timeout = null, CancellationToken ct = default)
+        {
+            var results = await WriteBatchAsync(new[] { FanucWriteCommand.R(index, value) }, timeout, ct)
+                .ConfigureAwait(false);
+            return results[0];
+        }
+
+        private FanucWriteResult ExecuteWriteCommand(FanucWriteCommand cmd)
+        {
+            if (!_isConnected || _core == null)
+            {
+                return FanucWriteResult.Fail(cmd, "设备未连接");
+            }
+
+            try
+            {
+                var type = (cmd.AddressType ?? string.Empty).Trim().ToUpperInvariant();
+                bool ok = type switch
+                {
+                    "R" => WriteRCore(cmd.Address, cmd.NumericValue ?? 0),
+                    "DI" => WriteDigitalCore(cmd.Address, cmd.BoolValue ?? ((cmd.NumericValue ?? 0) != 0), ioKind: DigitalIoKind.Di),
+                    "DO" => WriteDigitalCore(cmd.Address, cmd.BoolValue ?? ((cmd.NumericValue ?? 0) != 0), ioKind: DigitalIoKind.Do),
+                    // UI：Demo 标注无写入；UO：WriteUO
+                    "UO" => WriteDigitalCore(cmd.Address, cmd.BoolValue ?? ((cmd.NumericValue ?? 0) != 0), ioKind: DigitalIoKind.Uo),
+                    "GI" => WriteGroupCore(cmd.Address, (int)Math.Round(cmd.NumericValue ?? 0), isGo: false),
+                    "GO" => WriteGroupCore(cmd.Address, (int)Math.Round(cmd.NumericValue ?? 0), isGo: true),
+                    "PR_JOINT" => WritePrJointCore(cmd.Address, cmd.AxisValues, cmd.UserFrame, cmd.UserTool),
+                    "PR_WORLD" => WritePrWorldCore(cmd.Address, cmd.AxisValues, cmd.Config, cmd.UserFrame, cmd.UserTool),
+                    "UI" => throw new NotSupportedException("UI 不支持写入（FRRJIF 无 WriteUI）"),
+                    _ => false
+                };
+
+                if (!ok && type is not ("R" or "DI" or "DO" or "UO" or "GI" or "GO" or "PR_JOINT" or "PR_WORLD"))
+                    return FanucWriteResult.Fail(cmd, $"不支持的地址类型: {cmd.AddressType}");
+
+                return ok
+                    ? FanucWriteResult.Ok(cmd)
+                    : FanucWriteResult.Fail(cmd, "FRRJIF 返回失败（请检查地址范围、寄存器类型与机器人侧权限）");
+            }
+            catch (Exception ex)
+            {
+                // 单次写入失败不翻转连接标志，避免拖垮采集重连
+                _logger.LogError(ex, "写入失败 DeviceIp={Ip} Type={Type} Addr={Addr}",
+                    _ip, cmd.AddressType, cmd.Address);
+                return FanucWriteResult.Fail(cmd, ex.Message);
+            }
+        }
+
+        private bool WriteRCore(int index, double value)
+        {
+            if (_dataNumReg == null) return false;
+            float[] buff = { (float)value };
+            return _dataNumReg.SetValuesReal(index, buff, 1);
+        }
+
+        private enum DigitalIoKind { Di, Do, Uo }
+
+        private bool WriteDigitalCore(int index, bool on, DigitalIoKind ioKind)
+        {
+            Array buf = new short[1];
+            buf.SetValue((short)(on ? 1 : 0), 0);
+            return ioKind switch
+            {
+                DigitalIoKind.Do => _core!.WriteSDO(index, buf, 1),
+                DigitalIoKind.Di => _core!.WriteSDI(index, buf, 1),
+                DigitalIoKind.Uo => _core!.WriteUO(index, buf, 1),
+                _ => false
+            };
+        }
+
+        private bool WriteGroupCore(int index, int value, bool isGo)
+        {
+            Array buf = new int[1];
+            buf.SetValue(value, 0);
+            return isGo
+                ? _core!.WriteGO(index, buf, 1)
+                : _core!.WriteGI(index, buf, 1);
+        }
+
+        private bool WritePrJointCore(int index, double[]? axes, short? uf, short? ut)
+        {
+            if (_dataPosReg_Joint == null) return false;
+            if (axes == null || axes.Length < 6)
+                throw new ArgumentException("PR_JOINT 需要至少 6 个轴值 (J1~J6)");
+
+            Array joints = new float[9]
+            {
+                (float)axes[0], (float)axes[1], (float)axes[2],
+                (float)axes[3], (float)axes[4], (float)axes[5],
+                axes.Length > 6 ? (float)axes[6] : 0f,
+                axes.Length > 7 ? (float)axes[7] : 0f,
+                axes.Length > 8 ? (float)axes[8] : 0f
+            };
+            short userFrame = uf ?? 1;
+            short userTool = ut ?? 1;
+            return _dataPosReg_Joint.SetValueJoint(index, ref joints, userFrame, userTool);
+        }
+
+        private bool WritePrWorldCore(int index, double[]? axes, short[]? config, short? uf, short? ut)
+        {
+            if (_dataPosReg_World == null) return false;
+            if (axes == null || axes.Length < 6)
+                throw new ArgumentException("PR_WORLD 需要至少 6 个值 (X,Y,Z,W,P,R)");
+
+            Array world = new float[9]
+            {
+                (float)axes[0], (float)axes[1], (float)axes[2],
+                (float)axes[3], (float)axes[4], (float)axes[5],
+                axes.Length > 6 ? (float)axes[6] : 0f,
+                axes.Length > 7 ? (float)axes[7] : 0f,
+                axes.Length > 8 ? (float)axes[8] : 0f
+            };
+
+            Array cfg = new short[7];
+            if (config != null)
+            {
+                for (int i = 0; i < Math.Min(config.Length, 7); i++)
+                    cfg.SetValue(config[i], i);
+            }
+
+            // 官方示例：SetValueXyzwpr(index, ref xyzwpr, ref config, uf, ut)，-1 表示保持
+            short userFrame = uf ?? -1;
+            short userTool = ut ?? -1;
+            return _dataPosReg_World.SetValueXyzwpr(index, ref world, ref cfg, userFrame, userTool);
+        }
+    }
+
+    /// <summary>
+    /// 单条写入命令（通信层）
+    /// </summary>
+    public sealed class FanucWriteCommand
+    {
+        public string AddressType { get; init; } = string.Empty;
+        public int Address { get; init; }
+        public double? NumericValue { get; init; }
+        public bool? BoolValue { get; init; }
+        public double[]? AxisValues { get; init; }
+        public short[]? Config { get; init; }
+        public short? UserFrame { get; init; }
+        public short? UserTool { get; init; }
+        public string? ClientTag { get; init; }
+
+        public static FanucWriteCommand R(int address, double value, string? tag = null) => new()
+        {
+            AddressType = "R",
+            Address = address,
+            NumericValue = value,
+            ClientTag = tag
+        };
+
+        public static FanucWriteCommand Digital(string type, int address, bool on, string? tag = null) => new()
+        {
+            AddressType = type,
+            Address = address,
+            BoolValue = on,
+            NumericValue = on ? 1 : 0,
+            ClientTag = tag
+        };
+
+        public static FanucWriteCommand Group(string type, int address, int value, string? tag = null) => new()
+        {
+            AddressType = type,
+            Address = address,
+            NumericValue = value,
+            ClientTag = tag
+        };
+
+        public static FanucWriteCommand PrJoint(int address, double[] axes, short? uf = null, short? ut = null, string? tag = null) => new()
+        {
+            AddressType = "PR_JOINT",
+            Address = address,
+            AxisValues = axes,
+            UserFrame = uf,
+            UserTool = ut,
+            ClientTag = tag
+        };
+
+        public static FanucWriteCommand PrWorld(int address, double[] axes, short[]? config = null, short? uf = null, short? ut = null, string? tag = null) => new()
+        {
+            AddressType = "PR_WORLD",
+            Address = address,
+            AxisValues = axes,
+            Config = config,
+            UserFrame = uf,
+            UserTool = ut,
+            ClientTag = tag
+        };
+    }
+
+    public sealed class FanucWriteResult
+    {
+        public string AddressType { get; init; } = string.Empty;
+        public int Address { get; init; }
+        public bool Success { get; init; }
+        public string? Message { get; init; }
+        public string? ClientTag { get; init; }
+
+        public static FanucWriteResult Ok(FanucWriteCommand cmd) => new()
+        {
+            AddressType = cmd.AddressType,
+            Address = cmd.Address,
+            Success = true,
+            ClientTag = cmd.ClientTag,
+            Message = "OK"
+        };
+
+        public static FanucWriteResult Fail(FanucWriteCommand cmd, string message) => new()
+        {
+            AddressType = cmd.AddressType,
+            Address = cmd.Address,
+            Success = false,
+            ClientTag = cmd.ClientTag,
+            Message = message
+        };
     }
 }
