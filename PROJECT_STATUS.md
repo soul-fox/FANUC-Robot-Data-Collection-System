@@ -1,4 +1,4 @@
-# FANUC 机器人数据采集系统 - 项目状态
+﻿# FANUC 机器人数据采集系统 - 项目状态
 
 ## 1. 最终架构决策（已锁定）
 - 单机 Windows 工控机
@@ -2131,4 +2131,168 @@ RecordingWindow / InstantEvent 产品解析统一为：
 ---
 
 （第 24 章完 · 2026-07-20 续写：写入前端、热启停、报警阈值专用保存、可配置大屏）
+
+## 25. 下一阶段开发计划：产线执行层（L4）与规则动作化（2026-07-24 固化 / 07-25 调整）
+
+> 本章为计划固化。含拍板：开工三入口、写失败策略可配、双前端报工、**工艺数据库与参数下发**；阶段 0 仅开关「写入调试 / 大屏」。  
+> 定位：L3 底座之上建设可开关的 **产线执行中枢（MES Lite / L4）**。
+
+### 25.1 总目标与原则
+
+**总目标**
+
+> 工单（可配结构）→ **工艺匹配与参数下发** → 开工报工（主前端 + 子系统）→ 触发规则（条件 + 动作）→ 按工艺/设备看计划
+
+```text
+上游/导入工单
+  → 解析待产产品（产品类型 / 属性）
+  → 工艺数据库匹配配方与参数
+  → 写入通讯设备（机器人 / PLC / …，统一 Write 管道）
+  → 开工报工 + 过程采集 / 追溯
+```
+
+**原则**
+
+1. 工单 / 产品 / 工艺均配置化（类型 + 动态参数），不写死产线字段。  
+2. 可选模块可关；底座不依赖可选模块。  
+3. 联动进触发规则 `actions[]`；工艺下发为独立领域服务，可被收单、开工、规则调用。  
+4. 参数目标用 `deviceName` + `signalConfigId`，多设备（FANUC / PLC…）共用下发管道。
+
+### 25.2 当前基线
+
+| 能力 | 状态 |
+|------|------|
+| 采集、热启停、SignalR、触发 Purpose、产品追溯、写入、大屏 | ✅ |
+| 模块开关 / 工单 / **工艺库** / 规则 actions / **上游对接** | 开关+工单+工艺+开工报工+规则 actions+上游收单 MVP ✅ |
+
+### 25.3 已拍板决策
+
+#### 25.3.1 开工三入口
+
+人工（主前端+子系统）/ 上游 / 规则动作 → 同一 `WorkStartService`（可调工艺下发）。无工单时信号开会话仍可用。
+
+#### 25.3.2 写设备失败策略
+
+前端可选：**仅告警**（建议默认）/ **互锁**；适用于规则动作与工艺下发任务。
+
+#### 25.3.3 阶段 0 可开关模块
+
+仅 **写入调试**、**数据大屏**。工单/工艺/动作等落地后再挂 flag。
+
+#### 25.3.4 开工报工双前端（2026-07-25）
+
+主前端（管理总览）与子系统（线边操作）**都必须有**开工报工；同一 API；可共享组件；关模块则两处隐藏。
+
+#### 25.3.5 工艺数据库与参数下发（2026-07-25 新增）
+
+- **做什么**：收单（或开工等时机）后，按待产产品从工艺库筛参数，下发到机器人/PLC 等设备。  
+- **模型**：工艺配方（版本、匹配键：`productTypeId` + 可选属性条件）→ 参数项（→ `signalConfigId` + 值）→ 下发任务（审计明细）。  
+- **时机（可配）**：工单接收/释放时；开工时（或校验已下发）；人工预览/重试；规则动作 `DownloadRecipe`。  
+- **管道**：匹配 → 写命令批 → Write 服务（先 FANUC，抽象预留 PLC）。
+
+### 25.4 分阶段计划
+
+| 阶段 | 内容 | 约周期 |
+|------|------|--------|
+| **0** | 模块开关（写入调试、大屏） | 3～5 天 |
+| **1** | 组织 + 工单 EAV | 2～3 周 |
+| **2** | **工艺数据库 + 按产品匹配 + 参数下发设备** | 2～3 周 |
+| **3** | 开工报工（主前端 + 子系统）+ 与工艺下发联动 | 1～2 周 |
+| **4** | 触发规则 When + Purpose + `actions[]`（含 DownloadRecipe） | 2～4 周 |
+| **5** | 上游对接（收单可自动下发工艺） | 2～4 周 |
+| **6** | 子系统壳与双端体验打磨、鉴权 | 并行收尾 |
+
+### 25.5 未来开发计划总览（罗列）
+
+```text
+[0] 模块开关（写入调试、大屏）
+[1] 组织模型 + 工单 EAV
+[2] 工艺数据库 + 产品匹配 + 参数下发（机器人/PLC…）
+[3] 开工报工（主前端 + 子系统）+ 下发联动
+[4] 触发规则 = 条件 + Purpose + actions[]
+[5] 上游工单对接（收单 → 可自动下发工艺）
+[6] 子系统壳与体验打磨
+    → L4 产线执行中枢
+```
+
+| 交付档 | 阶段 | 能力 |
+|--------|------|------|
+| A 开关就绪 | 0 | 现有可选功能可关 |
+| B 计划可管 | 0～1 | 多结构工单 |
+| C 参数能下发 | 0～2 | 工艺库 + 写设备 |
+| D 执行闭环 | 0～3 | 双端报工 + 下发 |
+| E 规则自动化 | +4 | 信号驱动动作/下发 |
+| F 接真上游 | +5 | 收单自动下发 |
+| G 现场体验完整 | +6 | Shopfloor 打磨 |
+
+### 25.6 职责边界
+
+| 能力 | 职责 |
+|------|------|
+| 工艺数据库 | 产什么 → 写哪些参数 |
+| RecipeDownloadService | 匹配 + 组批量写 |
+| RobotWrite / 未来 PlcWrite | 发到设备 |
+| 触发规则 actions | 何时调用下发/写/通知/报工 |
+| 工单收单 / 开工 | 业务时机调用同一下发服务 |
+
+### 25.7 模块开关演进
+
+| 模块 | 阶段 0 | 落地后 |
+|------|--------|--------|
+| 采集/规则/报警/追溯/配置 | 底座 | 底座 |
+| 写入调试、数据大屏 | 可开关 | 可开关 |
+| 工单与报工 | — | **可开关（`Modules.WorkOrder`，阶段 1 已挂）** |
+| **工艺数据库与下发** | — | **可开关（`Modules.Recipe`，阶段 2 已挂）** |
+| 规则扩展动作 / 上游同步 | — | 按依赖裁剪 |
+
+### 25.8 并行项
+
+Siemens/Modbus 采集与 Write；EAV 查询 SQL 化；大屏落库；鉴权与 Kiosk（见 24.14）。
+
+### 25.9 本章状态
+
+- **性质**：计划固化；阶段 0 / 1 / 2 / 3 / **4** MVP 已落地（2026-07-28）
+- **阶段 0**：`Modules` + `GET /api/modules`；前端按 `writeDebug` / `bigScreen` / `workOrder` / `recipe` 过滤
+- **阶段 1（组织 + 工单 EAV）**：见既有交付；SQL `20260728_stage1_work_orders.sql`
+- **阶段 2（工艺库 + 匹配 + 下发 MVP）**：见既有交付；含通用/特定配方继承
+- **阶段 3（开工报工 + 工艺联动 MVP）**：
+  - 服务：`WorkExecutionService`（`StartAsync` / `ReportAsync` / `PauseAsync`）
+  - API：`POST /api/work-orders/{id}/start|report|pause`、`GET .../reports`
+  - 开工可选联动 `RecipeDownloadService`（`TriggerSource=start`，AlarmOnly/Interlock）
+  - SQL：`SQL/20260728_stage3_work_execution.sql`（`actual_start_at/end`、`work_order_reports`）
+  - 前端：工单页开工/报工/暂停；线边页 `#/shopfloor`
+- **阶段 4（触发规则 When + Purpose + `actions[]` · 可插拔编排 MVP）**：
+  - SQL：`SQL/20260728_stage4_trigger_rule_actions.sql`（`trigger_rules.actions` JSON）
+  - **Dispatcher + Handler**：`TriggerActionDispatcher` + `ITriggerActionHandler`（新模块只注册 Handler，不改引擎）
+  - MVP 动作：`UpdateEntity`（白名单 WorkOrder/Product/Session）、`NotifyUi`（SignalR `ReceiveRuleEvent`）、`WriteSignal`、`RaiseAlarm`、`DownloadRecipe`、`StartWorkOrder`、`ReportWork`
+  - 模板：`{{context.*}}` / `{{var.*}}` / `{{nowUtc}}`
+  - 引擎：Purpose 成功后调用执行器（失败不回滚 Purpose）
+  - 前端：触发规则页动态动作编辑；工单页订阅 `workOrder.list` 自动刷新
+  - 领域动作仍受 `Modules.Recipe` / `Modules.WorkOrder` 控制
+- **阶段 5（上游收单 MVP）**：
+  - SQL：`SQL/20260728_stage5_upstream_receive.sql`（`source_system`/`external_id`、`work_order_receive_logs`）
+  - 模块：`Modules.Upstream`（依赖 WorkOrder；自动下发再依赖 Recipe）
+  - 服务：`WorkOrderReceiveService`（幂等收单、可选 `AutoDownloadRecipe` / `AutoStart`）
+  - API：`POST /api/upstream/work-orders/receive|receive-batch`、`GET .../receive-logs`
+  - 前端：工单页「上游收单 / 收单日志」
+- **阶段 6（线边壳 + 双端打磨 + 上游轻鉴权 MVP）**：见既有交付
+- **线边独立入口 + 工艺覆盖双端编辑（2026-07-28）**：
+  - 同仓第二入口：`shopfloor.html` / `src/shopfloor-main.ts`（操作员不进管理菜单）
+  - 共享组件：`RecipeEffectiveParamsPanel`（match → 确保 Specific → 有效参数覆盖编辑）
+  - 线边选中工单后按产品展示工艺并可覆盖；主工单详情同样可编辑
+  - 覆盖写入工艺库 Specific（`source_parameter_id`），与配置页「覆盖值」同一模型
+- **工单计划规则：筛选脏数据 + 队列排序（2026-07-28）**：
+  - SQL：`SQL/20260728_work_order_plan_rules.sql`（`queue_eligible` / `sort_order` + profile/filter/sort_keys）
+  - 规则：`Template` 通用（全局/产线）+ `Specific` 工位特定；匹配顺序：工位特定 → 产线通用 → 全局通用
+  - 筛选条件不满足 → `queue_eligible=0` + 原因；满足 → 多键排序写 `sort_order`
+  - 收单/创建/更新后自动重算；配置页可手动「重算队列」
+  - 线边只展示已入队工单（按 `sort_order`）；主工单列表可见筛除原因
+  - 修复：主前端「线边操作台」改为独立入口打开（不走错误 menu index）
+- **下一步**：完整登录鉴权 / Kiosk 固化 / 上游 CSV 与状态回写 / 按队列自动开工（按现场需要）
+- **决策日期**：2026-07-24；**调整**：2026-07-25（双前端报工、工艺数据库）；**2026-07-28**（actions / 上游 / 线边壳 / 独立入口+工艺覆盖 / 计划筛选排序）
+- **前置章节**：第 24 章
+
+---
+
+（第 25 章完 · 2026-07-28：阶段 0～6 + 线边入口 + 工艺覆盖 + 工单计划规则）
 

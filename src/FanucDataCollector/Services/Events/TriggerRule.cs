@@ -64,6 +64,13 @@ namespace FanucDataCollector.Services.Events
         /// </summary>
         public string? AlarmConfig { get; set; }
 
+        /// <summary>
+        /// 联动动作 JSON 数组。例：
+        /// [{"type":"DownloadRecipe","failureStrategy":"AlarmOnly","useRuleProduct":true},
+        ///  {"type":"StartWorkOrder","workOrderId":1,"downloadRecipe":true,"failureStrategy":"AlarmOnly"}]
+        /// </summary>
+        public string? Actions { get; set; }
+
         // =================== 报警配置类（用于Json反序列化） ================================
         /// <summary>
         /// 报警配置详情（设备无关：优先用信号配置 ID，地址字段仅作 FANUC 兼容回退）

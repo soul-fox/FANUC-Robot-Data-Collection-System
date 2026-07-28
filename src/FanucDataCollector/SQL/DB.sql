@@ -297,3 +297,176 @@ ALTER TABLE trigger_rules ADD COLUMN alarm_config TEXT;
 
 
 
+
+
+-- ============================
+-- 2026-07-28 阶段1：组织 + 工单 EAV（详见 20260728_stage1_work_orders.sql）
+-- ============================
+
+-- ----------------------------
+-- 2026-07-28 闃舵1锛氱粍缁?+ 宸ュ崟 EAV
+-- 璇峰湪 MySQL 涓墜鍔ㄦ墽琛屾湰鑴氭湰锛堝彲閲嶅鎵ц鍓嶈纭琛ㄤ笉瀛樺湪锛?
+-- ----------------------------
+
+CREATE TABLE IF NOT EXISTS `production_lines` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `code` VARCHAR(50) NOT NULL COMMENT '浜х嚎缂栫爜',
+  `name` VARCHAR(100) NOT NULL COMMENT '浜х嚎鍚嶇О',
+  `description` VARCHAR(500) NULL,
+  `enable` TINYINT(1) NOT NULL DEFAULT 1,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_line_code` (`code`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='浜х嚎';
+
+CREATE TABLE IF NOT EXISTS `stations` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `production_line_id` BIGINT NOT NULL,
+  `code` VARCHAR(50) NOT NULL COMMENT '宸ヤ綅缂栫爜',
+  `name` VARCHAR(100) NOT NULL COMMENT '宸ヤ綅鍚嶇О',
+  `device_config_id` BIGINT NULL COMMENT '鍏宠仈 device_configs.id',
+  `description` VARCHAR(500) NULL,
+  `enable` TINYINT(1) NOT NULL DEFAULT 1,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_line_station_code` (`production_line_id`, `code`),
+  KEY `idx_station_line` (`production_line_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='宸ヤ綅';
+
+CREATE TABLE IF NOT EXISTS `work_order_types` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `name` VARCHAR(100) NOT NULL,
+  `description` VARCHAR(500) NULL,
+  `production_line_id` BIGINT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_wot_line` (`production_line_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='宸ュ崟绫诲瀷';
+
+CREATE TABLE IF NOT EXISTS `work_order_attr_defs` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `work_order_type_id` BIGINT NOT NULL,
+  `attribute_key` VARCHAR(100) NOT NULL,
+  `attribute_name` VARCHAR(100) NOT NULL,
+  `data_type` VARCHAR(50) NOT NULL DEFAULT 'string',
+  `is_required` TINYINT(1) NOT NULL DEFAULT 0,
+  `display_order` INT NOT NULL DEFAULT 0,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_wo_type_attr_key` (`work_order_type_id`, `attribute_key`),
+  KEY `idx_wo_attr_type` (`work_order_type_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='宸ュ崟灞炴€у畾涔?;
+
+CREATE TABLE IF NOT EXISTS `work_orders` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `work_order_type_id` BIGINT NOT NULL,
+  `order_no` VARCHAR(100) NOT NULL COMMENT '涓氬姟/涓婃父宸ュ崟鍙?,
+  `status` VARCHAR(50) NOT NULL DEFAULT 'Released',
+  `planned_qty` DECIMAL(18,4) NOT NULL DEFAULT 1,
+  `completed_qty` DECIMAL(18,4) NOT NULL DEFAULT 0,
+  `product_type_id` BIGINT NULL COMMENT '寰呬骇浜у搧绫诲瀷锛堝伐鑹哄尮閰嶏級',
+  `production_line_id` BIGINT NULL,
+  `station_id` BIGINT NULL,
+  `planned_start` DATETIME NULL,
+  `planned_end` DATETIME NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_wo_order_no` (`order_no`),
+  KEY `idx_wo_type` (`work_order_type_id`),
+  KEY `idx_wo_status` (`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='宸ュ崟瀹炰緥';
+
+CREATE TABLE IF NOT EXISTS `work_order_attr_values` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `work_order_id` BIGINT NOT NULL,
+  `attribute_definition_id` BIGINT NOT NULL,
+  `attribute_value` VARCHAR(500) NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_wo_val_order` (`work_order_id`),
+  KEY `idx_wo_val_def` (`attribute_definition_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='宸ュ崟灞炴€у€?;
+
+-- ----------------------------
+-- 2026-07-28 闃舵2锛氬伐鑹洪厤鏂?+ 鍖归厤鏉′欢 + 鍙傛暟椤?+ 涓嬪彂瀹¤
+-- 璇峰湪 MySQL 涓墜鍔ㄦ墽琛屾湰鑴氭湰
+-- ----------------------------
+
+CREATE TABLE IF NOT EXISTS `process_recipes` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `name` VARCHAR(100) NOT NULL COMMENT '閰嶆柟鍚嶇О',
+  `product_type_id` BIGINT NOT NULL COMMENT '鍖归厤浜у搧绫诲瀷',
+  `version` INT NOT NULL DEFAULT 1 COMMENT '鐗堟湰鍙?,
+  `priority` INT NOT NULL DEFAULT 0 COMMENT '浼樺厛绾э紝瓒婂ぇ瓒婁紭鍏?,
+  `enable` TINYINT(1) NOT NULL DEFAULT 1,
+  `description` VARCHAR(500) NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_recipe_product_type` (`product_type_id`),
+  KEY `idx_recipe_enable` (`enable`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='宸ヨ壓閰嶆柟';
+
+CREATE TABLE IF NOT EXISTS `recipe_match_conditions` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `recipe_id` BIGINT NOT NULL,
+  `attribute_key` VARCHAR(100) NOT NULL COMMENT '瀵瑰簲 product_attribute_definitions.attribute_key',
+  `match_operator` VARCHAR(20) NOT NULL DEFAULT 'eq' COMMENT 'eq/ne/in',
+  `attribute_value` VARCHAR(500) NOT NULL COMMENT '鏈熸湜鍊硷紱in 鏃堕€楀彿鍒嗛殧',
+  `display_order` INT NOT NULL DEFAULT 0,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_rmc_recipe` (`recipe_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='宸ヨ壓閰嶆柟鍖归厤鏉′欢';
+
+CREATE TABLE IF NOT EXISTS `recipe_parameters` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `recipe_id` BIGINT NOT NULL,
+  `signal_config_id` BIGINT NOT NULL COMMENT '淇″彿閰嶇疆 ID锛堝綋鍓嶄负 signal_fanucconfigs.id锛?,
+  `value_text` VARCHAR(500) NOT NULL COMMENT '鍐欏叆鍊兼枃鏈?,
+  `sort_order` INT NOT NULL DEFAULT 0,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_rp_recipe` (`recipe_id`),
+  KEY `idx_rp_signal` (`signal_config_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='宸ヨ壓閰嶆柟鍙傛暟椤?;
+
+CREATE TABLE IF NOT EXISTS `recipe_download_tasks` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `recipe_id` BIGINT NULL,
+  `trigger_source` VARCHAR(50) NOT NULL DEFAULT 'manual' COMMENT 'manual/work_order/start/rule',
+  `work_order_id` BIGINT NULL,
+  `product_type_id` BIGINT NULL,
+  `status` VARCHAR(50) NOT NULL DEFAULT 'Pending' COMMENT 'Pending/Running/Succeeded/PartialFailed/Failed',
+  `failure_strategy` VARCHAR(50) NOT NULL DEFAULT 'AlarmOnly' COMMENT 'AlarmOnly/Interlock',
+  `operator` VARCHAR(64) NULL,
+  `reason` VARCHAR(256) NULL,
+  `message` VARCHAR(500) NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `completed_at` DATETIME NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_rdt_recipe` (`recipe_id`),
+  KEY `idx_rdt_wo` (`work_order_id`),
+  KEY `idx_rdt_status` (`status`),
+  KEY `idx_rdt_created` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='宸ヨ壓涓嬪彂浠诲姟';
+
+CREATE TABLE IF NOT EXISTS `recipe_download_task_items` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `task_id` BIGINT NOT NULL,
+  `signal_config_id` BIGINT NOT NULL,
+  `device_name` VARCHAR(100) NOT NULL,
+  `device_type` VARCHAR(50) NULL,
+  `address_type` VARCHAR(50) NOT NULL,
+  `address` INT NOT NULL,
+  `intended_value` VARCHAR(500) NOT NULL,
+  `success` TINYINT(1) NOT NULL DEFAULT 0,
+  `message` VARCHAR(500) NULL,
+  `error_code` VARCHAR(50) NULL,
+  `client_tag` VARCHAR(128) NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_rdti_task` (`task_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='宸ヨ壓涓嬪彂浠诲姟鏄庣粏';
+

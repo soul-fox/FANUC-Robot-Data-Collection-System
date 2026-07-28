@@ -2,12 +2,17 @@
 using FanucDataCollector.Options;
 using FanucDataCollector.Services;
 using FanucDataCollector.Services.Events;
+using FanucDataCollector.Services.Events.Actions;
+using FanucDataCollector.Services.Events.Actions.Handlers;
 using FanucDataCollector.Services.Fanuc;
 using FanucDataCollector.Services.Monitoring;
 using FanucDataCollector.Services.Product;
 using FanucDataCollector.Services.Session;
 using FanucDataCollector.Services.TimeSeries;
 using FanucDataCollector.Services.Write;
+using FanucDataCollector.Services.WorkOrder;
+using FanucDataCollector.Services.Recipe;
+using FanucDataCollector.Services.Upstream;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -137,6 +142,35 @@ namespace FanucDataCollector
                 builder.Services.AddSingleton<IRobotWriteService, RobotWriteService>();
                 // ================================================================
 
+                // ==================== 可选模块开关（阶段 0） ====================
+                builder.Services.Configure<ModulesOptions>(
+                    builder.Configuration.GetSection(ModulesOptions.SectionName));
+                builder.Services.Configure<UpstreamOptions>(
+                    builder.Configuration.GetSection(UpstreamOptions.SectionName));
+                // ================================================================
+
+                // ==================== 阶段1：工单管理 ====================
+                builder.Services.AddScoped<IWorkOrderManagementService, WorkOrderManagementService>();
+                builder.Services.AddScoped<IWorkExecutionService, WorkExecutionService>();
+                builder.Services.AddScoped<IWorkOrderReceiveService, WorkOrderReceiveService>();
+                builder.Services.AddScoped<IWorkOrderPlanService, WorkOrderPlanService>();
+
+                // 规则联动：Dispatcher + 可插拔 Handlers（新模块只注册 Handler）
+                builder.Services.AddSingleton<ITriggerActionHandler, UpdateEntityActionHandler>();
+                builder.Services.AddSingleton<ITriggerActionHandler, NotifyUiActionHandler>();
+                builder.Services.AddSingleton<ITriggerActionHandler, WriteSignalActionHandler>();
+                builder.Services.AddSingleton<ITriggerActionHandler, RaiseAlarmActionHandler>();
+                builder.Services.AddSingleton<ITriggerActionHandler, DownloadRecipeActionHandler>();
+                builder.Services.AddSingleton<ITriggerActionHandler, StartWorkOrderActionHandler>();
+                builder.Services.AddSingleton<ITriggerActionHandler, ReportWorkActionHandler>();
+                builder.Services.AddSingleton<ITriggerRuleActionExecutor, TriggerActionDispatcher>();
+                // ================================================================
+
+                // ==================== 阶段2：工艺配方与下发 ====================
+                builder.Services.AddScoped<IRecipeManagementService, RecipeManagementService>();
+                builder.Services.AddScoped<IRecipeDownloadService, RecipeDownloadService>();
+                // ================================================================
+
                 // ==================== 新增：产品绑定服务 ====================
                 builder.Services.AddScoped<IProductBindingService, ProductBindingService>();
 
@@ -187,6 +221,7 @@ namespace FanucDataCollector
                 }
 
                 host.UseRouting();
+                host.UseMiddleware<FanucDataCollector.Middleware.UpstreamApiKeyMiddleware>();
                 host.MapControllers();  // ✅ 映射 Controller 路由
                 host.MapHub<DataCollectionHub>("/hubs/datacollection");  // ✅ 映射 SignalR Hub
 

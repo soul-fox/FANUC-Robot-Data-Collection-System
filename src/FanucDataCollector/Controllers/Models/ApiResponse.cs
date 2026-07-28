@@ -63,5 +63,11 @@
         public const string WriteTimeout = "WRITE_TIMEOUT";
         public const string WriteQueueFull = "WRITE_QUEUE_FULL";
         public const string UnsupportedAddressType = "UNSUPPORTED_ADDRESS_TYPE";
+        public const string ModuleDisabled = "MODULE_DISABLED";
+        public const string WorkOrderNotFound = "WORK_ORDER_NOT_FOUND";
+        public const string WorkOrderTypeNotFound = "WORK_ORDER_TYPE_NOT_FOUND";
+        public const string DuplicateWorkOrder = "DUPLICATE_WORK_ORDER";
+        public const string RecipeNotFound = "RECIPE_NOT_FOUND";
+        public const string RecipeDownloadNotFound = "RECIPE_DOWNLOAD_NOT_FOUND";
     }
 }

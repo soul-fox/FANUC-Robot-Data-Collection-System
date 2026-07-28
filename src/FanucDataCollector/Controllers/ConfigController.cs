@@ -651,6 +651,7 @@ namespace FanucDataCollector.Controllers
                 rule.ProductAcquisitionStrategy = NormalizeJsonColumn(rule.ProductAcquisitionStrategy);
                 rule.ParameterMapping = NormalizeJsonColumn(rule.ParameterMapping);
                 rule.RecordSignals = NormalizeJsonColumn(rule.RecordSignals);
+                rule.Actions = NormalizeJsonColumn(rule.Actions);
                 rule.CreatedAt = now;
                 rule.UpdatedAt = now;
 
@@ -739,6 +740,10 @@ namespace FanucDataCollector.Controllers
                 if (rule.AlarmConfig != null)
                 {
                     existing.AlarmConfig = NormalizeJsonColumn(rule.AlarmConfig);
+                }
+                if (rule.Actions != null)
+                {
+                    existing.Actions = NormalizeJsonColumn(rule.Actions);
                 }
                 existing.UpdatedAt = DateTime.UtcNow;
 

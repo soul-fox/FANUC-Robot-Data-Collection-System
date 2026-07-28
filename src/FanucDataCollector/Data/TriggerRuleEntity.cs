@@ -66,5 +66,9 @@ namespace FanucDataCollector.Data
         // ==================== 新增：动态阈值报警配置 ====================
         [Column("alarm_config")]
         public string? AlarmConfig { get; set; }
+
+        /// <summary>联动动作 JSON 数组（DownloadRecipe / StartWorkOrder 等）</summary>
+        [Column("actions")]
+        public string? Actions { get; set; }
     }
 }

@@ -162,4 +162,17 @@
         /// </summary>
         public string? Description { get; set; }
     }
+
+    /// <summary>
+    /// 规则联动 UI 事件（NotifyUi / RaiseAlarm 等）
+    /// </summary>
+    public class RuleEventDto
+    {
+        public string Topic { get; set; } = string.Empty;
+        public long? RuleId { get; set; }
+        public string? DeviceName { get; set; }
+        public string? SignalName { get; set; }
+        public object? Payload { get; set; }
+        public DateTime Timestamp { get; set; } = DateTime.UtcNow;
+    }
 }

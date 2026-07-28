@@ -48,6 +48,26 @@ namespace FanucDataCollector.Data
         // 新增：产品属性值
         public DbSet<ProductAttributeValue> ProductAttributeValues { get; set; }
 
+        // 阶段1：组织 + 工单 EAV
+        public DbSet<ProductionLine> ProductionLines { get; set; }
+        public DbSet<Station> Stations { get; set; }
+        public DbSet<WorkOrderType> WorkOrderTypes { get; set; }
+        public DbSet<WorkOrderAttributeDefinition> WorkOrderAttributeDefinitions { get; set; }
+        public DbSet<WorkOrder> WorkOrders { get; set; }
+        public DbSet<WorkOrderAttributeValue> WorkOrderAttributeValues { get; set; }
+        public DbSet<WorkOrderReport> WorkOrderReports { get; set; }
+        public DbSet<WorkOrderReceiveLog> WorkOrderReceiveLogs { get; set; }
+        public DbSet<WorkOrderPlanProfile> WorkOrderPlanProfiles { get; set; }
+        public DbSet<WorkOrderPlanFilter> WorkOrderPlanFilters { get; set; }
+        public DbSet<WorkOrderPlanSortKey> WorkOrderPlanSortKeys { get; set; }
+
+        // 阶段2：工艺配方 + 下发审计
+        public DbSet<ProcessRecipe> ProcessRecipes { get; set; }
+        public DbSet<RecipeMatchCondition> RecipeMatchConditions { get; set; }
+        public DbSet<RecipeParameter> RecipeParameters { get; set; }
+        public DbSet<RecipeDownloadTask> RecipeDownloadTasks { get; set; }
+        public DbSet<RecipeDownloadTaskItem> RecipeDownloadTaskItems { get; set; }
+
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             base.OnModelCreating(modelBuilder);

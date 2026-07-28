@@ -19,5 +19,10 @@
         /// 推送报警事件
         /// </summary>
         Task ReceiveAlarm(AlarmEventDto alarm);
+
+        /// <summary>
+        /// 规则联动业务事件（前端按 topic 刷新列表/页面）
+        /// </summary>
+        Task ReceiveRuleEvent(RuleEventDto evt);
     }
 }

@@ -25,6 +25,7 @@ namespace FanucDataCollector.Services.Events
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly LogContextService _logContext;  // 新增
         private readonly HealthMetricsService _healthMetrics;
+        private readonly ITriggerRuleActionExecutor _actionExecutor;
 
         //注入共享存储
         private readonly IActiveSessionStore _activeSessionStore;
@@ -83,6 +84,7 @@ namespace FanucDataCollector.Services.Events
             HealthMetricsService healthMetrics,  // 新增
             IActiveSessionStore activeSessionStore,  // 新增
             FanucRobotManager robotManager,
+            ITriggerRuleActionExecutor actionExecutor,
             InfluxDB.Client.InfluxDBClient? inflxClient = null,
             InfluxDBOptions? influxOptions = null)
         {
@@ -94,6 +96,7 @@ namespace FanucDataCollector.Services.Events
             _healthMetrics = healthMetrics;
             _activeSessionStore = activeSessionStore;
             _robotManager = robotManager;
+            _actionExecutor = actionExecutor;
 
             // 从接口获取 InMemoryEventPublisher 的 Reader
             if (publisher is InMemoryEventPublisher inMemoryPublisher)
@@ -251,7 +254,8 @@ namespace FanucDataCollector.Services.Events
                         RecordSignals = item.rule.RecordSignals,
                         ProductAcquisitionStrategy = item.rule.ProductAcquisitionStrategy,
                         ParameterMapping = item.rule.ParameterMapping,
-                        AlarmConfig = item.rule.AlarmConfig
+                        AlarmConfig = item.rule.AlarmConfig,
+                        Actions = item.rule.Actions
                     };
 
                     // RecordingWindowAlarm 不进触发字典，避免覆盖同信号的 MainSession/RecordingWindow
@@ -509,6 +513,7 @@ namespace FanucDataCollector.Services.Events
                         }
 
                         await CreateNewSessionAsync(signalEvent, rule, productId);
+                        await TryExecuteRuleActionsAsync(signalEvent, rule, productId, null);
                     }
                     else
                     {
@@ -562,6 +567,7 @@ namespace FanucDataCollector.Services.Events
                     if (!_activeRecordingWindows.ContainsKey(windowKey))
                     {
                         await StartRecordingWindowAsync(signalEvent, rule);
+                        await TryExecuteRuleActionsAsync(signalEvent, rule, null, null);
                     }
                     else
                     {
@@ -610,7 +616,35 @@ namespace FanucDataCollector.Services.Events
                 if (shouldFireInstant)
                 {
                     await HandleInstantEventAsync(signalEvent, rule);
+                    await TryExecuteRuleActionsAsync(signalEvent, rule, null, null);
                 }
+            }
+        }
+
+        /// <summary>Purpose 触发成功后执行联动动作（失败不阻断 Purpose）</summary>
+        private async Task TryExecuteRuleActionsAsync(
+            SignalChangedEvent signalEvent,
+            TriggerRule rule,
+            long? productId,
+            string? sessionId)
+        {
+            if (string.IsNullOrWhiteSpace(rule.Actions)) return;
+            try
+            {
+                await _actionExecutor.ExecuteAsync(new TriggerActionContext
+                {
+                    Rule = rule,
+                    DeviceName = signalEvent.DeviceName,
+                    SignalName = signalEvent.SignalName,
+                    ProductId = productId,
+                    SessionId = sessionId
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex,
+                    "【规则动作】未处理异常 RuleId={RuleId} Device={Device}",
+                    rule.Id, signalEvent.DeviceName);
             }
         }
 
