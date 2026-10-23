@@ -32,11 +32,21 @@ namespace FanucDataCollector.Services.Events
 
         private CancellationTokenSource? _cts;
 
-        // 缓存触发规则（Key = DeviceName_SignalName）
-        private readonly ConcurrentDictionary<string, TriggerRule> _triggerRules = new();
+        // 缓存触发规则（Key = DeviceName_SignalName → 同信号可挂多条不同 Purpose/动作规则）
+        private readonly ConcurrentDictionary<string, List<TriggerRule>> _triggerRules = new(StringComparer.OrdinalIgnoreCase);
 
         // 设备级报警规则（RulePurpose = RecordingWindowAlarm），与触发规则分离，避免覆盖 MainSession/RecordingWindow
         private readonly ConcurrentDictionary<string, List<TriggerRule>> _deviceAlarmRules = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// 始终监控的布尔报警（未绑定监控开启规则的 BoolTrue/BoolFalse）。
+        /// Key1=DeviceName, Key2=MonitoredSignalConfigId
+        /// </summary>
+        private readonly ConcurrentDictionary<string, ConcurrentDictionary<long, AlarmConfiguration>> _continuousBoolAlarms
+            = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>始终监控布尔报警边沿去重 Key=Device|SignalId</summary>
+        private readonly ConcurrentDictionary<string, byte> _continuousBoolAlarmActive = new(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>热加载合并：多请求只跑最新一轮，避免串行阻塞配置 API。</summary>
         private int _reloadEpoch;
@@ -216,35 +226,62 @@ namespace FanucDataCollector.Services.Events
                 using var scope = _scopeFactory.CreateScope();
                 var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
 
-                // ✅ 优化：一次性 Join 查询，避免 N+1；AsNoTracking 减轻配置热加载开销
-                var ruleDetails = await (
+                // ✅ 优化：一次查 FANUC + 西门子信号，避免 N+1；AsNoTracking 减轻配置热加载开销
+                var fanucRules = await (
                     from rule in dbContext.TriggerRules.AsNoTracking()
                     join signal in dbContext.SignalFanucConfigs.AsNoTracking() on rule.SignalConfigId equals signal.Id
                     join device in dbContext.DeviceConfigs.AsNoTracking() on signal.DeviceConfigId equals device.Id
-                    where rule.EnableTrigger && rule.DeviceType.ToUpper() == "FANUC"
-                    select new { rule, signal, device }
+                    where rule.EnableTrigger
+                    select new
+                    {
+                        rule,
+                        device.DeviceType,
+                        device.DeviceName,
+                        signal.SignalName,
+                        signal.AddressType,
+                        Address = (int?)signal.Address
+                    }
                 ).ToListAsync();
 
+                var siemensRules = await (
+                    from rule in dbContext.TriggerRules.AsNoTracking()
+                    join signal in dbContext.SignalSiemensConfigs.AsNoTracking() on rule.SignalConfigId equals signal.Id
+                    join device in dbContext.DeviceConfigs.AsNoTracking() on signal.DeviceConfigId equals device.Id
+                    where rule.EnableTrigger
+                    select new
+                    {
+                        rule,
+                        device.DeviceType,
+                        device.DeviceName,
+                        signal.SignalName,
+                        signal.AddressType,
+                        Address = (int?)null
+                    }
+                ).ToListAsync();
+
+                var ruleDetails = fanucRules.Concat(siemensRules).ToList();
+
                 // 先在本地组装，再整体替换，缩短内存窗口不一致时间
-                var nextTriggers = new Dictionary<string, TriggerRule>(StringComparer.OrdinalIgnoreCase);
+                var nextTriggers = new Dictionary<string, List<TriggerRule>>(StringComparer.OrdinalIgnoreCase);
                 var nextAlarms = new Dictionary<string, List<TriggerRule>>(StringComparer.OrdinalIgnoreCase);
 
                 int loadedCount = 0;
                 int alarmRuleCount = 0;
+                int overwrittenSkipped = 0;
 
                 foreach (var item in ruleDetails)
                 {
-                    var key = $"{item.device.DeviceName}_{item.signal.SignalName}";
+                    var key = $"{item.DeviceName}_{item.SignalName}";
 
                     var triggerRule = new TriggerRule
                     {
                         Id = item.rule.Id,
-                        DeviceType = item.device.DeviceType,
-                        DeviceName = item.device.DeviceName,
+                        DeviceType = item.DeviceType,
+                        DeviceName = item.DeviceName,
                         SignalConfigId = item.rule.SignalConfigId,
-                        SignalName = item.signal.SignalName,
-                        AddressType = item.signal.AddressType,
-                        Address = item.signal.Address,
+                        SignalName = item.SignalName,
+                        AddressType = item.AddressType,
+                        Address = item.Address ?? 0,
                         RulePurpose = item.rule.RulePurpose ?? "MainSession",
                         TriggerCondition = item.rule.TriggerCondition,
                         TriggerOperator = item.rule.TriggerOperator,
@@ -271,7 +308,27 @@ namespace FanucDataCollector.Services.Events
                         continue;
                     }
 
-                    nextTriggers[key] = triggerRule;
+                    if (!nextTriggers.TryGetValue(key, out var triggerList))
+                    {
+                        triggerList = new List<TriggerRule>();
+                        nextTriggers[key] = triggerList;
+                    }
+
+                    // 同信号同 Purpose 只保留一条（后写覆盖先写），不同 Purpose 可并存
+                    var samePurposeIdx = triggerList.FindIndex(r =>
+                        string.Equals(r.RulePurpose, triggerRule.RulePurpose, StringComparison.OrdinalIgnoreCase));
+                    if (samePurposeIdx >= 0)
+                    {
+                        overwrittenSkipped++;
+                        _logger.LogWarning(
+                            "同信号同用途多条启用规则，热加载仅保留一条 Key={Key} Purpose={Purpose} KeepId={Keep} DropId={Drop}",
+                            key, triggerRule.RulePurpose, triggerRule.Id, triggerList[samePurposeIdx].Id);
+                        triggerList[samePurposeIdx] = triggerRule;
+                    }
+                    else
+                    {
+                        triggerList.Add(triggerRule);
+                    }
                     loadedCount++;
                 }
 
@@ -283,16 +340,21 @@ namespace FanucDataCollector.Services.Events
                 foreach (var kv in nextAlarms)
                     _deviceAlarmRules[kv.Key] = kv.Value;
 
+                var continuousCount = RebuildContinuousBoolAlarms(nextAlarms);
+
                 loadContext.Success(new Dictionary<string, object>
                 {
                     ["RulesLoaded"] = loadedCount,
                     ["AlarmRulesLoaded"] = alarmRuleCount,
+                    ["ContinuousBoolAlarms"] = continuousCount,
+                    ["SamePurposeOverwrites"] = overwrittenSkipped,
+                    ["SignalKeys"] = nextTriggers.Count,
                     ["QueryOptimized"] = true
                 });
 
                 _logger.LogInformation(LogEvents.ConfigurationLoaded,
-                    "触发规则加载完成（优化查询），触发规则 {Count} 条，设备报警规则 {AlarmCount} 条",
-                    loadedCount, alarmRuleCount);
+                    "触发规则加载完成，触发规则 {Count} 条（信号键 {Keys}），设备报警规则 {AlarmCount} 条，始终布尔报警 {BoolCount} 项，同用途覆盖 {Overwrite}",
+                    loadedCount, nextTriggers.Count, alarmRuleCount, continuousCount, overwrittenSkipped);
             }
             catch (Exception ex)
             {
@@ -444,7 +506,7 @@ namespace FanucDataCollector.Services.Events
         {
             var key = $"{signalEvent.DeviceName}_{signalEvent.SignalName}";
 
-            if (!_triggerRules.TryGetValue(key, out var rule))
+            if (!_triggerRules.TryGetValue(key, out var rules) || rules.Count == 0)
                 return; // 该信号不是触发信号，直接忽略
 
             // ==================== 第一步：解析当前值 + 更新历史值 ====================
@@ -477,6 +539,9 @@ namespace FanucDataCollector.Services.Events
             bool isRisingEdge = isBoolSignal && !lastBoolValue && currentBoolValue;  // false → true
             bool isFallingEdge = isBoolSignal && lastBoolValue && !currentBoolValue;  // true → false
 
+            // 同信号可并存多条不同 Purpose 的规则（热重载后全部生效）
+            foreach (var rule in rules)
+            {
             // 数值型触发条件判断（仅用于启动，不用于关闭）
             bool numericTriggered = false;
             if (!isBoolSignal && signalEvent.Value != null)
@@ -505,15 +570,17 @@ namespace FanucDataCollector.Services.Events
 
                     if (existingSession == null)
                     {
-                        // 尝试获取产品 ID
+                        // 尝试获取产品 ID（工单追溯模式跳过）
                         long? productId = null;
-                        if (!string.IsNullOrEmpty(rule.ProductAcquisitionStrategy))
+                        var traceMode = TryGetRuleTraceMode(rule);
+                        if (!TraceModes.IsWorkOrder(traceMode)
+                            && !string.IsNullOrEmpty(rule.ProductAcquisitionStrategy))
                         {
                             productId = await AcquireProductIdForMainSessionAsync(signalEvent.DeviceName, rule);
                         }
 
-                        await CreateNewSessionAsync(signalEvent, rule, productId);
-                        await TryExecuteRuleActionsAsync(signalEvent, rule, productId, null);
+                        var sessionId = await CreateNewSessionAsync(signalEvent, rule, productId);
+                        await TryExecuteRuleActionsAsync(signalEvent, rule, productId, sessionId);
                     }
                     else
                     {
@@ -607,10 +674,11 @@ namespace FanucDataCollector.Services.Events
                 }
                 else
                 {
-                    // 数值条件：仅在「未满足 → 满足」边沿触发一次
-                    var wasActive = _lastInstantNumericActive.GetOrAdd(key, false);
+                    // 数值条件：仅在「未满足 → 满足」边沿触发一次（按规则 Id 去重）
+                    var numericKey = $"{key}#{rule.Id}";
+                    var wasActive = _lastInstantNumericActive.GetOrAdd(numericKey, false);
                     shouldFireInstant = numericTriggered && !wasActive;
-                    _lastInstantNumericActive[key] = numericTriggered;
+                    _lastInstantNumericActive[numericKey] = numericTriggered;
                 }
 
                 if (shouldFireInstant)
@@ -619,6 +687,7 @@ namespace FanucDataCollector.Services.Events
                     await TryExecuteRuleActionsAsync(signalEvent, rule, null, null);
                 }
             }
+            } // foreach rules
         }
 
         /// <summary>Purpose 触发成功后执行联动动作（失败不阻断 Purpose）</summary>
@@ -631,14 +700,20 @@ namespace FanucDataCollector.Services.Events
             if (string.IsNullOrWhiteSpace(rule.Actions)) return;
             try
             {
-                await _actionExecutor.ExecuteAsync(new TriggerActionContext
+                var ctx = new TriggerActionContext
                 {
                     Rule = rule,
                     DeviceName = signalEvent.DeviceName,
                     SignalName = signalEvent.SignalName,
+                    SignalValue = signalEvent.Value?.ToString(),
                     ProductId = productId,
                     SessionId = sessionId
-                });
+                };
+                await _actionExecutor.ExecuteAsync(ctx);
+
+                // 动作链产出的工单/产品回写会话（S4）
+                if (!string.IsNullOrWhiteSpace(sessionId))
+                    await BindTraceIdsToSessionAsync(sessionId!, ctx.ProductId ?? productId, ctx.WorkOrderId);
             }
             catch (Exception ex)
             {
@@ -648,11 +723,53 @@ namespace FanucDataCollector.Services.Events
             }
         }
 
+        private async Task BindTraceIdsToSessionAsync(string sessionId, long? productId, long? workOrderId)
+        {
+            if (!productId.HasValue && !workOrderId.HasValue) return;
+
+            if (_activeSessions.TryGetValue(sessionId, out var mem))
+            {
+                if (productId.HasValue) mem.ProductId = productId;
+                if (workOrderId.HasValue) mem.WorkOrderId = workOrderId;
+            }
+
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
+            var entity = await db.ProductionCycleSessions
+                .FirstOrDefaultAsync(s => s.SessionId == sessionId);
+            if (entity == null) return;
+
+            if (productId.HasValue && entity.ProductId != productId)
+                entity.ProductId = productId;
+            if (workOrderId.HasValue && entity.WorkOrderId != workOrderId)
+                entity.WorkOrderId = workOrderId;
+            entity.UpdatedAt = DateTime.UtcNow;
+            await db.SaveChangesAsync();
+
+            _logger.LogInformation(
+                "【会话追溯绑定】SessionId={SessionId} ProductId={ProductId} WorkOrderId={WorkOrderId}",
+                sessionId, productId, workOrderId);
+        }
+
+        private static string? TryGetRuleTraceMode(TriggerRule rule)
+        {
+            if (string.IsNullOrWhiteSpace(rule.ProductAcquisitionStrategy)) return null;
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(rule.ProductAcquisitionStrategy);
+                if (doc.RootElement.TryGetProperty("traceMode", out var tm)
+                    || doc.RootElement.TryGetProperty("TraceMode", out tm))
+                    return tm.GetString();
+            }
+            catch { /* ignore */ }
+            return null;
+        }
+
         /// <summary>
         /// 创建新会话（同时写入数据库）
         /// 支持ProductID参数
         /// </summary>
-        private async Task CreateNewSessionAsync(SignalChangedEvent signalEvent, TriggerRule rule, long? productId = null)
+        private async Task<string> CreateNewSessionAsync(SignalChangedEvent signalEvent, TriggerRule rule, long? productId = null)
         {
             string sessionId = Guid.NewGuid().ToString("N");
 
@@ -699,7 +816,9 @@ namespace FanucDataCollector.Services.Events
                     Status = "Running",
                     TimeoutSeconds = rule.SessionTimeoutSeconds,
                     Description = $"由信号 {signalEvent.SignalName} 触发",
-                    ProductId = productId // 新增，保存到数据库
+                    ProductId = productId, // 新增，保存到数据库
+                    CreatedAt = DateTime.UtcNow,
+                    UpdatedAt = DateTime.UtcNow
                 };
 
                 await dbContext.ProductionCycleSessions.AddAsync(entity);
@@ -715,6 +834,7 @@ namespace FanucDataCollector.Services.Events
                     sessionId, signalEvent.DeviceName, signalEvent.SignalName, productId?.ToString() ?? "未绑定");
 
                 UpdateHealthSessionStats(signalEvent.DeviceName);  // ✅ 新增
+                return sessionId;
             }
             catch (Exception ex)
             {
@@ -754,6 +874,27 @@ namespace FanucDataCollector.Services.Events
                     lock (_productIdLock)
                     {
                         _productId = value;
+                    }
+                }
+            }
+
+            private long? _workOrderId;
+            private readonly object _workOrderIdLock = new object();
+
+            public long? WorkOrderId
+            {
+                get
+                {
+                    lock (_workOrderIdLock)
+                    {
+                        return _workOrderId;
+                    }
+                }
+                set
+                {
+                    lock (_workOrderIdLock)
+                    {
+                        _workOrderId = value;
                     }
                 }
             }
@@ -835,14 +976,20 @@ namespace FanucDataCollector.Services.Events
                         checkedCount++;
                         var ruleKey = $"{session.DeviceName}_{session.TriggerSignalName}";
 
-                        if (_triggerRules.TryGetValue(ruleKey, out var rule))
+                        if (_triggerRules.TryGetValue(ruleKey, out var rulesForSession))
                         {
+                            var rule = rulesForSession.FirstOrDefault(r =>
+                                           string.Equals(r.RulePurpose, "MainSession", StringComparison.OrdinalIgnoreCase))
+                                       ?? rulesForSession.FirstOrDefault();
+                            if (rule != null)
+                            {
                             var elapsedSeconds = (now - session.StartTime).TotalSeconds;
 
                             if (elapsedSeconds > rule.SessionTimeoutSeconds)
                             {
                                 timeoutCount++;
                                 await EndSession(session.SessionId, "Timeout");
+                            }
                             }
                         }
                     }
@@ -863,8 +1010,13 @@ namespace FanucDataCollector.Services.Events
                         windowCheckedCount++;
                         var ruleKey = $"{window.DeviceName}_{window.TriggerSignalName}";
 
-                        if (_triggerRules.TryGetValue(ruleKey, out var rule))
+                        if (_triggerRules.TryGetValue(ruleKey, out var rulesForWindow))
                         {
+                            var rule = rulesForWindow.FirstOrDefault(r =>
+                                           string.Equals(r.RulePurpose, "RecordingWindow", StringComparison.OrdinalIgnoreCase))
+                                       ?? rulesForWindow.FirstOrDefault();
+                            if (rule != null)
+                            {
                             var elapsedSeconds = (now - window.StartTime).TotalSeconds;
 
                             // 使用规则配置的超时时间，默认 24 小时
@@ -880,6 +1032,7 @@ namespace FanucDataCollector.Services.Events
                                     window.SnapshotId, window.DeviceName, elapsedSeconds, timeoutSeconds);
 
                                 await EndRecordingWindowAsync(window);
+                            }
                             }
                         }
                     }
@@ -1489,8 +1642,19 @@ from(bucket: ""robot_data"")
 
                 if (product == null)
                 {
+                    var onNotFound = strategy.OnNotFound?.ToUpper();
+                    // 工单追溯模式禁止创建/占位产品
+                    if (onNotFound == "CREATEPLACEHOLDER"
+                        && !TraceModes.AllowsProductCreation(strategy.TraceMode))
+                    {
+                        _logger.LogWarning(
+                            "【产品查询失败】TraceMode=WorkOrder，禁止 CreatePlaceholder，Device={Device}",
+                            deviceName);
+                        return null;
+                    }
+
                     // 根据策略处理未找到的情况
-                    switch (strategy.OnNotFound?.ToUpper())
+                    switch (onNotFound)
                     {
                         case "ERROR":
                             _logger.LogError("【产品查询失败】未找到匹配的产品，Device={Device}, 查询条件={Criteria}",
@@ -1578,6 +1742,10 @@ from(bucket: ""robot_data"")
             // ✅ 新增：未找到时的处理策略
             [System.Text.Json.Serialization.JsonPropertyName("onNotFound")]
             public string? OnNotFound { get; set; }  // Error / CreatePlaceholder / Ignore（默认 Ignore）
+
+            /// <summary>Product（可建产品）| WorkOrder（禁止建产品）。与工单入口 TraceMode 同语义。</summary>
+            [System.Text.Json.Serialization.JsonPropertyName("traceMode")]
+            public string? TraceMode { get; set; }
 
             // 保留字段（可选，用于创建占位产品时）
             [System.Text.Json.Serialization.JsonPropertyName("codeTemplate")]
@@ -1793,6 +1961,69 @@ from(bucket: ""robot_data"")
         {
             return config.AlarmEnableTriggerRuleId is > 0
                    && config.AlarmEnableTriggerRuleId.Value == windowRuleId;
+        }
+
+        public static bool IsBoolAlarmCondition(string? condition)
+        {
+            return string.Equals(condition, "BoolTrue", StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(condition, "BoolFalse", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsContinuousBoolMonitor(AlarmConfiguration config)
+        {
+            if (IsCaptureOnly(config)) return false;
+            if (!IsBoolAlarmCondition(config.Condition)) return false;
+            // 未绑定监控开启规则 → 始终监控
+            return !(config.AlarmEnableTriggerRuleId is > 0);
+        }
+
+        private int RebuildContinuousBoolAlarms(Dictionary<string, List<TriggerRule>> deviceAlarms)
+        {
+            _continuousBoolAlarms.Clear();
+            _continuousBoolAlarmActive.Clear();
+            var count = 0;
+            foreach (var (deviceName, rules) in deviceAlarms)
+            {
+                var map = new ConcurrentDictionary<long, AlarmConfiguration>();
+                foreach (var alarmRule in rules)
+                {
+                    foreach (var config in ParseAlarmConfigurations(alarmRule.AlarmConfig).Where(IsContinuousBoolMonitor))
+                    {
+                        if (config.MonitoredSignalConfigId <= 0) continue;
+                        map[config.MonitoredSignalConfigId] = config;
+                        count++;
+                    }
+                }
+
+                if (map.Count > 0)
+                    _continuousBoolAlarms[deviceName] = map;
+            }
+
+            return count;
+        }
+
+        /// <summary>取设备上始终监控的布尔报警配置（按信号配置 Id）</summary>
+        public bool TryGetContinuousBoolAlarm(string deviceName, long signalConfigId, out AlarmConfiguration? config)
+        {
+            config = null;
+            if (string.IsNullOrWhiteSpace(deviceName)) return false;
+            if (!_continuousBoolAlarms.TryGetValue(deviceName.Trim(), out var map)) return false;
+            if (!map.TryGetValue(signalConfigId, out var found)) return false;
+            config = found;
+            return true;
+        }
+
+        /// <summary>布尔始终报警边沿：首次进入报警返回 true</summary>
+        public bool TryBeginContinuousBoolAlarm(string deviceName, long signalConfigId)
+        {
+            var key = $"{deviceName.Trim()}|{signalConfigId}";
+            return _continuousBoolAlarmActive.TryAdd(key, 0);
+        }
+
+        public void EndContinuousBoolAlarm(string deviceName, long signalConfigId)
+        {
+            var key = $"{deviceName.Trim()}|{signalConfigId}";
+            _continuousBoolAlarmActive.TryRemove(key, out _);
         }
 
         /// <summary>
@@ -2191,7 +2422,18 @@ from(bucket: ""robot_data"")
                     double? highThreshold = null;
                     var isOutsideRange = string.Equals(alarmConfig.Condition, "OutsideRange", StringComparison.OrdinalIgnoreCase);
 
-                    if (string.Equals(alarmConfig.ThresholdSourceType, "Static", StringComparison.OrdinalIgnoreCase))
+                    // 布尔条件：直接锁存 1/0，无需静态阈值输入
+                    if (IsBoolAlarmCondition(alarmConfig.Condition))
+                    {
+                        threshold = string.Equals(alarmConfig.Condition, "BoolTrue", StringComparison.OrdinalIgnoreCase)
+                            ? 1.0
+                            : 0.0;
+                        _logger.LogInformation(
+                            "【阈值锁存-布尔】RuleId={RuleId}, Source={Source}, MonitoredSignal={SignalId}, Condition={Condition}, Threshold={Threshold}",
+                            source.RuleId, source.Source, alarmConfig.MonitoredSignalConfigId,
+                            alarmConfig.Condition, threshold);
+                    }
+                    else if (string.Equals(alarmConfig.ThresholdSourceType, "Static", StringComparison.OrdinalIgnoreCase))
                     {
                         if (isOutsideRange)
                         {

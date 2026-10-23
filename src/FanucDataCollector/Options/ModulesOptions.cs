@@ -20,6 +20,12 @@ namespace FanucDataCollector.Options
         /// <summary>工艺配方与下发是否启用（默认 true；阶段 2 起）。</summary>
         public bool Recipe { get; set; } = true;
 
+        /// <summary>
+        /// 工艺下发是否强制要求 DeviceScope（默认 false 兼容旧全量；
+        /// 产线多设备建议 true，禁止无范围写多台设备）。
+        /// </summary>
+        public bool RecipeRequireDeviceScope { get; set; } = false;
+
         /// <summary>上游收单对接是否启用（默认 true；阶段 5 起；依赖 WorkOrder）。</summary>
         public bool Upstream { get; set; } = true;
     }
@@ -31,6 +37,7 @@ namespace FanucDataCollector.Options
         public bool BigScreen { get; set; }
         public bool WorkOrder { get; set; }
         public bool Recipe { get; set; }
+        public bool RecipeRequireDeviceScope { get; set; }
         public bool Upstream { get; set; }
     }
 }

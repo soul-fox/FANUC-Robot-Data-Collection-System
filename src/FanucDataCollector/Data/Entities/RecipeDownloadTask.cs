@@ -8,6 +8,8 @@ namespace FanucDataCollector.Data.Entities
         public string TriggerSource { get; set; } = "manual";
         public long? WorkOrderId { get; set; }
         public long? ProductTypeId { get; set; }
+        /// <summary>下发时的设备范围；空表示当时全量下发</summary>
+        public string? DeviceScope { get; set; }
         public string Status { get; set; } = "Pending";
         /// <summary>AlarmOnly（默认）/ Interlock</summary>
         public string FailureStrategy { get; set; } = "AlarmOnly";

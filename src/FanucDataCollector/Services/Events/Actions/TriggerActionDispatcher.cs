@@ -83,6 +83,13 @@ namespace FanucDataCollector.Services.Events.Actions
                     _logger.LogError(ex,
                         "【规则动作】执行失败 RuleId={RuleId} Type={Type}",
                         context.Rule.Id, type);
+                    if (string.Equals(action.FailureStrategy, "Interlock", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _logger.LogWarning(
+                            "【规则动作】互锁中断后续动作 RuleId={RuleId} FailedType={Type}",
+                            context.Rule.Id, type);
+                        break;
+                    }
                 }
             }
         }
@@ -102,8 +109,10 @@ namespace FanucDataCollector.Services.Events.Actions
                 var single = JsonSerializer.Deserialize<TriggerRuleAction>(trimmed, JsonOptions);
                 return single == null ? new List<TriggerRuleAction>() : new List<TriggerRuleAction> { single };
             }
-            catch
+            catch (Exception ex)
             {
+                // 由调用方 logger 不可直接用；写控制台无意义。保留空列表但在静态场景难记日志——改由引擎侧。
+                System.Diagnostics.Debug.WriteLine($"ParseActions failed: {ex.Message}");
                 return new List<TriggerRuleAction>();
             }
         }

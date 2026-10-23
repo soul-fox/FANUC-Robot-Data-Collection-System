@@ -1,7 +1,7 @@
 using FanucDataCollector.Data;
 using FanucDataCollector.Data.Entities;
 using FanucDataCollector.Options;
-using FanucDataCollector.Services.Recipe;
+using FanucDataCollector.Services.Sheets;
 using FanucDataCollector.Services.WorkOrder;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -58,6 +58,7 @@ namespace FanucDataCollector.Services.Upstream
                     wo = await CreateNewAsync(db, req, source, orderNo, ct);
                     if (req.Attributes != null && req.Attributes.Count > 0)
                         await workOrders.SetAttributesAsync(wo.Id, req.Attributes, ct);
+                    await SaveProductAttributesAsync(db, wo.Id, req.ProductAttributes, ct);
                     action = "Created";
                 }
                 else if (!req.UpdateIfExists)
@@ -76,6 +77,7 @@ namespace FanucDataCollector.Services.Upstream
                     wo = await UpdateExistingAsync(db, existing, req, source, ct);
                     if (req.Attributes != null && req.Attributes.Count > 0)
                         await workOrders.SetAttributesAsync(wo.Id, req.Attributes, ct);
+                    await SaveProductAttributesAsync(db, wo.Id, req.ProductAttributes, ct);
                     action = "Updated";
                 }
 
@@ -87,7 +89,8 @@ namespace FanucDataCollector.Services.Upstream
                     var execution = scope.ServiceProvider.GetRequiredService<IWorkExecutionService>();
                     var start = await execution.StartAsync(wo.Id, new WorkStartRequest
                     {
-                        DownloadRecipe = req.AutoDownloadRecipe && modules.Recipe,
+                        DownloadRecipe = req.AutoDownloadRecipe,
+                        DeviceScope = string.IsNullOrWhiteSpace(req.DeviceScope) ? null : req.DeviceScope.Trim(),
                         FailureStrategy = string.IsNullOrWhiteSpace(req.FailureStrategy) ? "AlarmOnly" : req.FailureStrategy,
                         Operator = req.Operator ?? "upstream",
                         Reason = $"upstream receive {orderNo}",
@@ -98,30 +101,27 @@ namespace FanucDataCollector.Services.Upstream
                 }
                 else if (req.AutoDownloadRecipe)
                 {
-                    if (!modules.Recipe)
+                    var deviceScope = string.IsNullOrWhiteSpace(req.DeviceScope) ? null : req.DeviceScope.Trim();
+                    if (string.IsNullOrWhiteSpace(deviceScope))
                     {
-                        messages.Add("Recipe 模块关闭，跳过自动下发");
-                    }
-                    else if (!wo.ProductTypeId.HasValue || wo.ProductTypeId.Value <= 0)
-                    {
-                        messages.Add("无 productTypeId，跳过自动下发");
+                        messages.Add("自动下发需 deviceScope；产线多设备请改用 receive-via-intake");
                     }
                     else
                     {
                         var attrs = req.Attributes ?? await workOrders.GetAttributesAsync(wo.Id, ct);
-                        var download = scope.ServiceProvider.GetRequiredService<IRecipeDownloadService>();
-                        var task = await download.DownloadAsync(new RecipeDownloadRequest
+                        var sheets = scope.ServiceProvider.GetRequiredService<IProcessSheetService>();
+                        var sheet = await sheets.DownloadAsync(new ProcessSheetMatchRequest
                         {
-                            ProductTypeId = wo.ProductTypeId,
+                            DeviceName = deviceScope,
                             Attributes = attrs,
-                            WorkOrderId = wo.Id,
-                            TriggerSource = "receive",
-                            FailureStrategy = string.IsNullOrWhiteSpace(req.FailureStrategy) ? "AlarmOnly" : req.FailureStrategy,
                             Operator = req.Operator ?? "upstream",
-                            Reason = $"upstream receive {orderNo}"
+                            Reason = $"upstream receive {orderNo}",
+                            AllowUnconfiguredAddresses = false
                         }, ct);
-                        recipeTaskId = task.Id;
-                        messages.Add($"RecipeDownload Task#{task.Id} Status={task.Status}");
+                        if (sheet.Success)
+                            messages.Add($"工艺参数表下发成功 Sheet#{sheet.Match.SheetId} Row#{sheet.Match.RowId}");
+                        else
+                            messages.Add(sheet.Message ?? "未匹配工艺参数表");
                     }
                 }
 
@@ -197,6 +197,20 @@ namespace FanucDataCollector.Services.Upstream
             var total = await q.CountAsync(ct);
             var items = await q.Skip(offset).Take(limit).ToListAsync(ct);
             return (total, items);
+        }
+
+        private static async Task SaveProductAttributesAsync(
+            DeviceCollectionDbContext db,
+            long workOrderId,
+            Dictionary<string, string>? productAttributes,
+            CancellationToken ct)
+        {
+            if (productAttributes == null || productAttributes.Count == 0) return;
+            var wo = await db.WorkOrders.FirstOrDefaultAsync(w => w.Id == workOrderId, ct);
+            if (wo == null) return;
+            wo.ProductAttributesJson = JsonSerializer.Serialize(productAttributes, JsonOptions);
+            wo.UpdatedAt = DateTime.UtcNow;
+            await db.SaveChangesAsync(ct);
         }
 
         private static async Task<Data.Entities.WorkOrder?> FindExistingAsync(

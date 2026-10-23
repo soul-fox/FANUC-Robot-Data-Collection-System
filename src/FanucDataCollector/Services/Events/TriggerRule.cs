@@ -100,7 +100,8 @@ namespace FanucDataCollector.Services.Events
             public long MonitoredSignalConfigId { get; set; }
 
             /// <summary>
-            /// 报警条件（GreaterThan / LessThan / OutsideRange / Equals）
+            /// 报警条件（GreaterThan / LessThan / OutsideRange / Equals /
+            /// BoolTrue=布尔为真报警 / BoolFalse=布尔为假报警）
             /// </summary>
             public string Condition { get; set; } = "GreaterThan";
 

@@ -6,6 +6,8 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using FanucDataCollector.Hubs;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -17,6 +19,7 @@ namespace FanucDataCollector.Services.Monitoring
     public class HealthMetricsService : BackgroundService
     {
         private readonly ILogger<HealthMetricsService> _logger;
+        private readonly IHubContext<DataCollectionHub, IDataCollectionClient> _hubContext;
         private readonly ConcurrentDictionary<string, DeviceHealthMetrics> _deviceMetrics = new();
         private readonly SystemHealthMetrics _systemMetrics = new();
         private readonly DateTime _startTime = DateTime.UtcNow;
@@ -26,9 +29,12 @@ namespace FanucDataCollector.Services.Monitoring
         private DateTime _lastCpuCheck = DateTime.MinValue;
         private TimeSpan _lastTotalProcessorTime = TimeSpan.Zero;
 
-        public HealthMetricsService(ILogger<HealthMetricsService> logger)
+        public HealthMetricsService(
+            ILogger<HealthMetricsService> logger,
+            IHubContext<DataCollectionHub, IDataCollectionClient> hubContext)
         {
             _logger = logger;
+            _hubContext = hubContext;
             _systemMetrics.StartTime = _startTime;
         }
 
@@ -46,25 +52,66 @@ namespace FanucDataCollector.Services.Monitoring
         }
 
         /// <summary>
-        /// 记录连接状态变化
+        /// 记录连接状态变化，并推送到前端 SignalR。
         /// </summary>
-        public void RecordConnectionStateChange(string deviceName, bool isConnected)
+        public void RecordConnectionStateChange(
+            string deviceName,
+            bool isConnected,
+            string? deviceType = null,
+            string? reason = null)
         {
             var metrics = GetOrCreateDeviceMetrics(deviceName);
+            var previous = metrics.IsConnected;
+            var changed = previous != isConnected;
 
-            if (isConnected && !metrics.IsConnected)
+            if (isConnected && !previous)
             {
                 metrics.LastConnectedTime = DateTime.UtcNow;
-                metrics.IncrementSuccessfulReconnects();
-                _logger.LogInformation("【连接状态变化】{Device} → 已连接", deviceName);
+                // 仅在曾断开过之后再计为「重连成功」，避免首次连接也 +1
+                if (metrics.LastDisconnectedTime.HasValue)
+                    metrics.IncrementSuccessfulReconnects();
+                _logger.LogInformation("【连接状态变化】{Device} → 已连接 ({Reason})", deviceName, reason ?? "-");
             }
-            else if (!isConnected && metrics.IsConnected)
+            else if (!isConnected && previous)
             {
                 metrics.LastDisconnectedTime = DateTime.UtcNow;
-                _logger.LogWarning("【连接状态变化】{Device} → 已断开", deviceName);
+                _logger.LogWarning("【连接状态变化】{Device} → 已断开 ({Reason})", deviceName, reason ?? "-");
             }
 
             metrics.IsConnected = isConnected;
+
+            if (changed || !string.IsNullOrEmpty(reason))
+            {
+                _ = PushConnectionStatusAsync(deviceName, isConnected, deviceType, reason);
+            }
+        }
+
+        private async Task PushConnectionStatusAsync(
+            string deviceName,
+            bool isConnected,
+            string? deviceType,
+            string? reason)
+        {
+            try
+            {
+                var dto = new DeviceConnectionStatusDto
+                {
+                    DeviceName = deviceName,
+                    DeviceType = deviceType ?? string.Empty,
+                    IsConnected = isConnected,
+                    Timestamp = DateTime.UtcNow,
+                    Reason = reason
+                };
+
+                // 设备组 + 全体：兼容未订阅分组的页面
+                await _hubContext.Clients.Group(DataCollectionHub.GetDeviceGroupName(deviceName))
+                    .ReceiveConnectionStatus(dto);
+                await _hubContext.Clients.All.ReceiveConnectionStatus(dto);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "推送设备连接状态失败 → {Device}", deviceName);
+            }
         }
 
         /// <summary>
@@ -109,6 +156,8 @@ namespace FanucDataCollector.Services.Monitoring
         {
             var metrics = GetOrCreateDeviceMetrics(deviceName);
             metrics.IncrementWriteFailures();
+            if (pointsLost > 0)
+                metrics.AddPointsWriteFailed(pointsLost);
         }
 
         /// <summary>
@@ -265,7 +314,10 @@ namespace FanucDataCollector.Services.Monitoring
 
                     report.AppendLine($"║ {statusIcon} {device} ({statusText})");
                     report.AppendLine($"║   采集: 周期数={metrics.TotalCollectionCycles} | 总点数={metrics.TotalPointsCollected:N0} | 平均耗时={metrics.AverageCollectionTimeMs:F1}ms");
-                    report.AppendLine($"║   写入: 成功={metrics.TotalPointsWritten:N0} | 失败={metrics.TotalWriteFailures} | 成功率={metrics.WriteSuccessRate:F2}%");
+                    var writeRateText = metrics.WriteSuccessRate.HasValue
+                        ? $"{metrics.WriteSuccessRate.Value:F2}%"
+                        : "N/A";
+                    report.AppendLine($"║   写入: 成功={metrics.TotalPointsWritten:N0} | 失败点={metrics.TotalPointsWriteFailed:N0} | 失败批={metrics.TotalWriteFailures} | 成功率={writeRateText} | 平均写耗时={metrics.AverageWriteTimeMs:F1}ms");
                     report.AppendLine($"║   连接: 重连尝试={metrics.TotalReconnectAttempts} | 成功={metrics.SuccessfulReconnects}");
                     report.AppendLine($"║   异常: 总数={metrics.TotalExceptions} | 最近={FormatDateTime(metrics.LastExceptionTime)}");
 
@@ -301,14 +353,17 @@ namespace FanucDataCollector.Services.Monitoring
             if (!metrics.IsConnected)
                 return "🔴 离线";
 
-            if (metrics.WriteSuccessRate < 90)
+            if (!metrics.WriteSuccessRate.HasValue)
+                return "🟢 良好 (尚无写入统计)";
+
+            if (metrics.WriteSuccessRate.Value < 90)
                 return "🟠 警告 (写入成功率低)";
 
             if (metrics.TotalExceptions > 10 && metrics.LastExceptionTime.HasValue &&
                 (DateTime.UtcNow - metrics.LastExceptionTime.Value).TotalMinutes < 5)
                 return "🟠 警告 (频繁异常)";
 
-            if (metrics.WriteSuccessRate >= 99.9)
+            if (metrics.WriteSuccessRate.Value >= 99.9)
                 return "🟢 优秀";
 
             return "🟢 良好";

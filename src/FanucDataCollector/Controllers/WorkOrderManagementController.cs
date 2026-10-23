@@ -235,11 +235,19 @@ namespace FanucDataCollector.Controllers
             if (!await _db.WorkOrderTypes.AnyAsync(t => t.Id == typeId, ct))
                 return NotFound(ApiResponse.Fail("工单类型不存在", ErrorCodes.WorkOrderTypeNotFound));
             if (string.IsNullOrWhiteSpace(req.AttributeKey) || string.IsNullOrWhiteSpace(req.AttributeName))
-                return BadRequest(ApiResponse.Fail("属性键与名称必填", ErrorCodes.InvalidParameter));
+                return BadRequest(ApiResponse.Fail("适配键与属性名称必填", ErrorCodes.InvalidParameter));
+
+            var key = req.AttributeKey.Trim();
+            // 区分大小写唯一（需列 collation 为 utf8mb4_bin，见 20260905_wo_attr_key_case_sensitive.sql）
+            var dup = await _db.WorkOrderAttributeDefinitions.AsNoTracking()
+                .AnyAsync(a => a.WorkOrderTypeId == typeId && a.AttributeKey == key, ct);
+            if (dup)
+                return BadRequest(ApiResponse.Fail("同类型下适配键已存在（区分大小写）", ErrorCodes.InvalidParameter));
+
             var entity = new WorkOrderAttributeDefinition
             {
                 WorkOrderTypeId = typeId,
-                AttributeKey = req.AttributeKey.Trim(),
+                AttributeKey = key,
                 AttributeName = req.AttributeName.Trim(),
                 DataType = string.IsNullOrWhiteSpace(req.DataType) ? "string" : req.DataType!,
                 IsRequired = req.IsRequired ?? false,
@@ -257,7 +265,17 @@ namespace FanucDataCollector.Controllers
             if (RejectIfDisabled() is { } r) return r;
             var entity = await _db.WorkOrderAttributeDefinitions.FindAsync(new object[] { id }, ct);
             if (entity == null) return NotFound(ApiResponse.Fail("属性不存在", ErrorCodes.InvalidParameter));
-            if (!string.IsNullOrWhiteSpace(req.AttributeKey)) entity.AttributeKey = req.AttributeKey.Trim();
+            if (!string.IsNullOrWhiteSpace(req.AttributeKey))
+            {
+                var key = req.AttributeKey.Trim();
+                var dup = await _db.WorkOrderAttributeDefinitions.AsNoTracking()
+                    .AnyAsync(a => a.WorkOrderTypeId == entity.WorkOrderTypeId
+                                   && a.Id != id
+                                   && a.AttributeKey == key, ct);
+                if (dup)
+                    return BadRequest(ApiResponse.Fail("同类型下适配键已存在（区分大小写）", ErrorCodes.InvalidParameter));
+                entity.AttributeKey = key;
+            }
             if (!string.IsNullOrWhiteSpace(req.AttributeName)) entity.AttributeName = req.AttributeName.Trim();
             if (!string.IsNullOrWhiteSpace(req.DataType)) entity.DataType = req.DataType!;
             if (req.IsRequired.HasValue) entity.IsRequired = req.IsRequired.Value;
@@ -288,6 +306,7 @@ namespace FanucDataCollector.Controllers
             [FromQuery] string? status,
             [FromQuery] long? lineId,
             [FromQuery] long? stationId,
+            [FromQuery] long? deviceId,
             [FromQuery] bool? queueEligible,
             [FromQuery] bool usePlanOrder = true,
             [FromQuery] int limit = 100,
@@ -306,6 +325,14 @@ namespace FanucDataCollector.Controllers
             if (!string.IsNullOrWhiteSpace(status)) q = q.Where(w => w.Status == status);
             if (lineId.HasValue) q = q.Where(w => w.ProductionLineId == lineId.Value);
             if (stationId.HasValue) q = q.Where(w => w.StationId == stationId.Value);
+            if (deviceId.HasValue)
+            {
+                var stationIds = await _db.Stations.AsNoTracking()
+                    .Where(s => s.DeviceConfigId == deviceId.Value)
+                    .Select(s => s.Id)
+                    .ToListAsync(ct);
+                q = q.Where(w => w.StationId != null && stationIds.Contains(w.StationId.Value));
+            }
             if (queueEligible.HasValue) q = q.Where(w => w.QueueEligible == queueEligible.Value);
 
             var total = await q.CountAsync(ct);
@@ -507,6 +534,26 @@ namespace FanucDataCollector.Controllers
             }
         }
 
+        /// <summary>取消开工（Active/Paused → Released，未报工时）</summary>
+        [HttpPost("{id:long}/cancel-start")]
+        public async Task<IActionResult> CancelStart(long id, [FromBody] PauseWorkOrderRequest? req, CancellationToken ct)
+        {
+            if (RejectIfDisabled() is { } r) return r;
+            try
+            {
+                var wo = await _execution.CancelStartAsync(id, req?.Operator, ct);
+                return Ok(ApiResponse<object>.Ok(MapWorkOrder(wo), "已取消开工，工单回到已发布"));
+            }
+            catch (KeyNotFoundException)
+            {
+                return NotFound(ApiResponse.Fail("工单不存在", ErrorCodes.WorkOrderNotFound));
+            }
+            catch (InvalidOperationException ex)
+            {
+                return BadRequest(ApiResponse.Fail(ex.Message, ErrorCodes.InvalidParameter));
+            }
+        }
+
         [HttpGet("{id:long}/reports")]
         public async Task<IActionResult> ListReports(long id, CancellationToken ct)
         {
@@ -528,6 +575,27 @@ namespace FanucDataCollector.Controllers
             _db.WorkOrders.Remove(wo);
             await _db.SaveChangesAsync(ct);
             return Ok(ApiResponse.Ok("工单已删除"));
+        }
+
+        /// <summary>批量删除工单</summary>
+        [HttpPost("batch-delete")]
+        public async Task<IActionResult> BatchDelete([FromBody] BatchIdsRequest req, CancellationToken ct)
+        {
+            if (RejectIfDisabled() is { } r) return r;
+            var idList = (req?.Ids ?? new List<long>()).Where(x => x > 0).Distinct().ToList();
+            if (idList.Count == 0)
+                return BadRequest(ApiResponse.Fail("请选择要删除的工单", ErrorCodes.InvalidParameter));
+
+            var orders = await _db.WorkOrders.Where(w => idList.Contains(w.Id)).ToListAsync(ct);
+            if (orders.Count == 0)
+                return Ok(ApiResponse<object>.Ok(new { deleted = 0 }, "未找到可删除工单"));
+
+            var orderIds = orders.Select(o => o.Id).ToList();
+            var values = _db.WorkOrderAttributeValues.Where(v => orderIds.Contains(v.WorkOrderId));
+            _db.WorkOrderAttributeValues.RemoveRange(values);
+            _db.WorkOrders.RemoveRange(orders);
+            await _db.SaveChangesAsync(ct);
+            return Ok(ApiResponse<object>.Ok(new { deleted = orders.Count }, $"已删除 {orders.Count} 条工单"));
         }
 
         private static object MapWorkOrder(Data.Entities.WorkOrder wo) => new
@@ -553,6 +621,11 @@ namespace FanucDataCollector.Controllers
     public class PauseWorkOrderRequest
     {
         public string? Operator { get; set; }
+    }
+
+    public class BatchIdsRequest
+    {
+        public List<long> Ids { get; set; } = new();
     }
 
     public class UpsertLineRequest

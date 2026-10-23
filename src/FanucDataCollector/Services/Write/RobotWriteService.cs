@@ -1,11 +1,14 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using FanucDataCollector.Controllers.Models;
 using FanucDataCollector.Data;
 using FanucDataCollector.Options;
 using FanucDataCollector.Options.Fanuc;
 using FanucDataCollector.Services.Fanuc;
+using FanucDataCollector.Services.Siemens;
 using FanucDataCollector.Services.Monitoring;
+using FanucDataCollector.Options.Siemens;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 
@@ -22,8 +25,19 @@ namespace FanucDataCollector.Services.Write
             "R", "DI", "DO", "UO", "GI", "GO", "PR_JOINT", "PR_WORLD"
         };
 
+        public static readonly string[] SupportedSiemensAddressTypes =
+        {
+            "DB", "I", "Q", "M"
+        };
+
+        public static readonly string[] SupportedSiemensDataTypes =
+        {
+            "Bool", "Int", "DInt", "Real", "String", "WString"
+        };
+
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly FanucRobotManager _robotManager;
+        private readonly SiemensPlcManager _siemensManager;
         private readonly HealthMetricsService _healthMetrics;
         private readonly RobotWriteOptions _options;
         private readonly ILogger<RobotWriteService> _logger;
@@ -32,12 +46,14 @@ namespace FanucDataCollector.Services.Write
         public RobotWriteService(
             IServiceScopeFactory scopeFactory,
             FanucRobotManager robotManager,
+            SiemensPlcManager siemensManager,
             HealthMetricsService healthMetrics,
             IOptions<RobotWriteOptions> options,
             ILogger<RobotWriteService> logger)
         {
             _scopeFactory = scopeFactory;
             _robotManager = robotManager;
+            _siemensManager = siemensManager;
             _healthMetrics = healthMetrics;
             _options = options.Value;
             _logger = logger;
@@ -47,16 +63,38 @@ namespace FanucDataCollector.Services.Write
         {
             var device = await LoadDeviceAsync(deviceName, ct).ConfigureAwait(false);
             var gate = GetGate(deviceName);
-            var comm = _robotManager.Get(deviceName);
+            var type = NormalizeType(device?.DeviceType);
+
+            bool connected;
+            string[] addressTypes;
+            string[] dataTypes;
+
+            if (IsFanuc(type))
+            {
+                connected = _robotManager.Get(deviceName)?.IsConnected == true;
+                addressTypes = SupportedFanucAddressTypes;
+                dataTypes = Array.Empty<string>();
+            }
+            else if (IsSiemens(type))
+            {
+                connected = _siemensManager.Get(deviceName)?.IsConnected == true;
+                addressTypes = SupportedSiemensAddressTypes;
+                dataTypes = SupportedSiemensDataTypes;
+            }
+            else
+            {
+                connected = false;
+                addressTypes = Array.Empty<string>();
+                dataTypes = Array.Empty<string>();
+            }
 
             return new RobotWriteCapabilitiesDto
             {
                 DeviceName = deviceName,
                 DeviceType = device?.DeviceType ?? string.Empty,
-                Connected = comm?.IsConnected == true,
-                SupportedAddressTypes = device != null && IsFanuc(device.DeviceType)
-                    ? SupportedFanucAddressTypes
-                    : Array.Empty<string>(),
+                Connected = connected,
+                SupportedAddressTypes = addressTypes,
+                SupportedDataTypes = dataTypes,
                 RequireConfiguredSignal = _options.RequireConfiguredSignal,
                 MaxPendingPerDevice = _options.MaxPendingPerDevice,
                 MaxCommandsPerBatch = _options.MaxCommandsPerBatch,
@@ -76,21 +114,58 @@ namespace FanucDataCollector.Services.Write
             if (request?.Commands == null || request.Commands.Count == 0)
                 throw new RobotWriteException("写入命令列表不能为空", ErrorCodes.InvalidParameter);
 
-            if (request.Commands.Count > _options.MaxCommandsPerBatch)
+            var maxPerBatch = Math.Max(1, _options.MaxCommandsPerBatch);
+            if (request.Commands.Count > maxPerBatch)
             {
-                throw new RobotWriteException(
-                    $"单批最多 {_options.MaxCommandsPerBatch} 条命令，当前 {request.Commands.Count}",
-                    ErrorCodes.InvalidParameter);
+                // 工艺表等大包自动拆批，避免调用方踩 MaxCommandsPerBatch
+                var chunkSw = Stopwatch.StartNew();
+                var merged = new List<RobotWriteItemResultDto>(request.Commands.Count);
+                string deviceType = string.Empty;
+                var chunkIndex = 0;
+                var totalChunks = (request.Commands.Count + maxPerBatch - 1) / maxPerBatch;
+
+                _logger.LogInformation(
+                    "【机器人写入】命令数 {Total} 超过单批上限 {Max}，拆为 {Chunks} 批 Device={Device}",
+                    request.Commands.Count, maxPerBatch, totalChunks, deviceName);
+
+                for (int offset = 0; offset < request.Commands.Count; offset += maxPerBatch)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    chunkIndex++;
+                    var take = Math.Min(maxPerBatch, request.Commands.Count - offset);
+                    var chunk = request.Commands.Skip(offset).Take(take).ToList();
+                    var chunkReq = new RobotWriteBatchRequest
+                    {
+                        Commands = chunk,
+                        TimeoutMs = request.TimeoutMs,
+                        AllowUnconfiguredAddresses = request.AllowUnconfiguredAddresses,
+                        Operator = request.Operator,
+                        Reason = string.IsNullOrWhiteSpace(request.Reason)
+                            ? $"chunk {chunkIndex}/{totalChunks}"
+                            : $"{request.Reason} (chunk {chunkIndex}/{totalChunks})"
+                    };
+
+                    var partial = await WriteBatchAsync(deviceName, chunkReq, ct).ConfigureAwait(false);
+                    deviceType = partial.DeviceType;
+                    if (partial.Results != null && partial.Results.Count > 0)
+                        merged.AddRange(partial.Results);
+                }
+
+                return BuildResult(deviceName, deviceType, chunkSw.Elapsed.TotalMilliseconds, merged);
             }
 
             var device = await LoadDeviceAsync(deviceName, ct).ConfigureAwait(false);
             if (device == null)
                 throw new RobotWriteException($"设备 {deviceName} 不存在或未启用", ErrorCodes.DeviceNotFound);
 
-            if (!IsFanuc(device.DeviceType))
+            var deviceTypeNorm = NormalizeType(device.DeviceType);
+            if (IsSiemens(deviceTypeNorm))
+                return await WriteSiemensBatchAsync(deviceName, device, request, ct).ConfigureAwait(false);
+
+            if (!IsFanuc(deviceTypeNorm))
             {
                 throw new RobotWriteException(
-                    $"设备类型 {device.DeviceType} 暂不支持写入（当前仅 FANUC）",
+                    $"设备类型 {device.DeviceType} 暂不支持写入",
                     ErrorCodes.UnsupportedAddressType);
             }
 
@@ -321,18 +396,277 @@ namespace FanucDataCollector.Services.Write
             throw new ArgumentException("缺少 Value（或 BoolValue）");
         }
 
-        private static RobotWriteItemResultDto FailItem(
-            RobotWriteItemRequest item, string type, string message, string errorCode)
+        private async Task<RobotWriteBatchResultDto> WriteSiemensBatchAsync(
+            string deviceName,
+            DeviceConfigDto device,
+            RobotWriteBatchRequest request,
+            CancellationToken ct)
         {
-            return new RobotWriteItemResultDto
+            var communication = _siemensManager.Get(deviceName);
+            if (communication == null || !communication.IsConnected)
             {
-                AddressType = string.IsNullOrEmpty(type) ? item.AddressType : type,
-                Address = item.Address,
-                Success = false,
-                Message = message,
-                ClientTag = item.ClientTag,
-                ErrorCode = errorCode
+                throw new RobotWriteException(
+                    $"设备 {deviceName} 未连接，无法写入",
+                    ErrorCodes.DeviceNotConnected);
+            }
+
+            var gate = GetGate(deviceName);
+            if (Interlocked.Increment(ref gate.Pending) > _options.MaxPendingPerDevice)
+            {
+                Interlocked.Decrement(ref gate.Pending);
+                throw new RobotWriteException(
+                    $"设备 {deviceName} 写入队列已满（pending>{_options.MaxPendingPerDevice}），请稍后重试；本次未丢弃且未执行",
+                    ErrorCodes.WriteQueueFull);
+            }
+
+            var timeoutMs = ClampTimeout(request.TimeoutMs);
+            var timeout = TimeSpan.FromMilliseconds(timeoutMs);
+            var sw = Stopwatch.StartNew();
+
+            try
+            {
+                var gotLock = await gate.Mutex.WaitAsync(timeout, ct).ConfigureAwait(false);
+                if (!gotLock)
+                {
+                    throw new RobotWriteException(
+                        $"等待设备写入锁超时（{timeoutMs}ms），设备繁忙",
+                        ErrorCodes.WriteTimeout);
+                }
+
+                try
+                {
+                    var signals = await LoadSiemensSignalsAsync(device.Id, ct).ConfigureAwait(false);
+                    var results = new List<RobotWriteItemResultDto>();
+
+                    foreach (var item in request.Commands)
+                    {
+                        try
+                        {
+                            var built = TryBuildSiemensWrite(item, signals, request.AllowUnconfiguredAddresses, out var fail);
+                            if (built == null)
+                            {
+                                results.Add(fail!);
+                                continue;
+                            }
+
+                            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            cts.CancelAfter(timeout);
+                            await communication.WriteSiemensValueAsync(
+                                    built.AddressType,
+                                    built.DbNumber,
+                                    built.StartByte,
+                                    built.Bit,
+                                    built.DataType,
+                                    built.Value,
+                                    built.Length)
+                                .WaitAsync(cts.Token)
+                                .ConfigureAwait(false);
+
+                            results.Add(new RobotWriteItemResultDto
+                            {
+                                AddressType = built.AddressType,
+                                Address = built.StartByte,
+                                AddressRaw = built.AddressRaw,
+                                Success = true,
+                                Message = "OK",
+                                ClientTag = item.ClientTag
+                            });
+                        }
+                        catch (Exception ex)
+                        {
+                            results.Add(new RobotWriteItemResultDto
+                            {
+                                AddressType = item.AddressType,
+                                Address = item.StartByte ?? item.Address,
+                                AddressRaw = item.AddressRaw,
+                                Success = false,
+                                Message = ex.Message,
+                                ClientTag = item.ClientTag,
+                                ErrorCode = ErrorCodes.WriteFailed
+                            });
+                        }
+                    }
+
+                    var succeeded = results.Count(x => x.Success);
+                    var failed = results.Count - succeeded;
+                    if (succeeded > 0)
+                        _healthMetrics.RecordWriteSuccess(deviceName, succeeded, sw.Elapsed.TotalMilliseconds);
+                    if (failed > 0)
+                        _healthMetrics.RecordWriteFailure(deviceName, failed);
+
+                    AuditLog(deviceName, request, results, sw.Elapsed.TotalMilliseconds);
+                    return BuildResult(deviceName, device.DeviceType, sw.Elapsed.TotalMilliseconds, results);
+                }
+                finally
+                {
+                    gate.Mutex.Release();
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref gate.Pending);
+            }
+        }
+
+        private sealed class SiemensWriteTarget
+        {
+            public string AddressType { get; init; } = "DB";
+            public int? DbNumber { get; init; }
+            public int StartByte { get; init; }
+            public int? Bit { get; init; }
+            public string AddressRaw { get; init; } = string.Empty;
+            public string DataType { get; init; } = "Bool";
+            public int Length { get; init; } = 1;
+            public object Value { get; init; } = false;
+        }
+
+        private SiemensWriteTarget? TryBuildSiemensWrite(
+            RobotWriteItemRequest item,
+            IReadOnlyList<SiemensSignalConfig> signals,
+            bool allowUnconfigured,
+            out RobotWriteItemResultDto? fail)
+        {
+            fail = null;
+            var type = (item.AddressType ?? string.Empty).Trim().ToUpperInvariant();
+            if (string.IsNullOrEmpty(type) || !SupportedSiemensAddressTypes.Contains(type))
+            {
+                fail = FailItem(item, type, $"不支持的 S7 地址类型: {type}", ErrorCodes.UnsupportedAddressType);
+                return null;
+            }
+
+            var startByte = item.StartByte ?? item.Address;
+            var dbNumber = item.DbNumber;
+            var bit = item.Bit;
+            var dataType = string.IsNullOrWhiteSpace(item.DataType) ? null : item.DataType.Trim();
+            var length = item.Length is > 0 ? item.Length.Value : 1;
+            string? addressRaw = string.IsNullOrWhiteSpace(item.AddressRaw) ? null : item.AddressRaw.Trim();
+
+            SiemensSignalConfig? matched = null;
+            var requireConfigured = _options.RequireConfiguredSignal && !allowUnconfigured;
+
+            // 优先按完整地址匹配，其次按区+字节(+DB/+位)匹配
+            if (!string.IsNullOrEmpty(addressRaw))
+            {
+                matched = signals.FirstOrDefault(s =>
+                    string.Equals(DeviceSignalMapper.BuildSiemensAddressRaw(s), addressRaw, StringComparison.OrdinalIgnoreCase));
+            }
+            if (matched == null)
+            {
+                matched = signals.FirstOrDefault(s =>
+                {
+                    var at = (s.AddressType ?? "").Trim().ToUpperInvariant();
+                    if (at != type) return false;
+                    if (s.StartByte != startByte) return false;
+                    if (type == "DB" && (s.DbNumber ?? 1) != (dbNumber ?? s.DbNumber ?? 1)) return false;
+                    if (string.Equals(s.DataType, "Bool", StringComparison.OrdinalIgnoreCase)
+                        && bit.HasValue && s.Bit.HasValue && s.Bit != bit)
+                        return false;
+                    return true;
+                });
+            }
+
+            if (requireConfigured && matched == null)
+            {
+                fail = FailItem(item, type,
+                    $"地址 {type} 未在西门子信号配置表中，拒绝写入",
+                    ErrorCodes.InvalidParameter);
+                return null;
+            }
+
+            if (matched != null)
+            {
+                type = (matched.AddressType ?? type).Trim().ToUpperInvariant();
+                startByte = matched.StartByte;
+                dbNumber = matched.DbNumber;
+                bit = matched.Bit;
+                dataType ??= matched.DataType;
+                length = matched.Length > 0 ? matched.Length : length;
+                addressRaw = DeviceSignalMapper.BuildSiemensAddressRaw(matched);
+                ValidateSiemensRange(matched, item);
+            }
+            else
+            {
+                dataType ??= "Bool";
+                if (string.IsNullOrEmpty(addressRaw))
+                {
+                    var temp = new SiemensSignalConfig
+                    {
+                        AddressType = type,
+                        DbNumber = dbNumber,
+                        StartByte = startByte,
+                        Bit = bit,
+                        DataType = dataType,
+                        Length = length
+                    };
+                    addressRaw = DeviceSignalMapper.BuildSiemensAddressRaw(temp);
+                }
+            }
+
+            if (!string.IsNullOrEmpty(dataType)
+                && !SupportedSiemensDataTypes.Any(d =>
+                    string.Equals(d, dataType, StringComparison.OrdinalIgnoreCase)))
+            {
+                fail = FailItem(item, type, $"不支持的 S7 数据类型: {dataType}", ErrorCodes.InvalidParameter);
+                return null;
+            }
+
+            object value;
+            try
+            {
+                if (SiemensCommunication.IsStringDataType(dataType))
+                {
+                    // TextValue 优先；否则把 Value 当数字转文本；都没有则写空串
+                    value = item.TextValue
+                            ?? item.Value?.ToString(CultureInfo.InvariantCulture)
+                            ?? string.Empty;
+                    length = SiemensCommunication.NormalizeStringLength(dataType, length);
+                }
+                else if (string.Equals(dataType, "Bool", StringComparison.OrdinalIgnoreCase))
+                    value = item.BoolValue ?? ((item.Value ?? 0) != 0);
+                else
+                    value = RequireNumeric(item);
+            }
+            catch (Exception ex)
+            {
+                fail = FailItem(item, type, ex.Message, ErrorCodes.InvalidParameter);
+                return null;
+            }
+
+            return new SiemensWriteTarget
+            {
+                AddressType = type,
+                DbNumber = dbNumber,
+                StartByte = startByte,
+                Bit = bit,
+                AddressRaw = addressRaw!,
+                DataType = dataType!,
+                Length = length,
+                Value = value
             };
+        }
+
+        private void ValidateSiemensRange(SiemensSignalConfig signal, RobotWriteItemRequest item)
+        {
+            if (!_options.EnforceSignalValueRange) return;
+            if (string.Equals(signal.DataType, "Bool", StringComparison.OrdinalIgnoreCase)) return;
+            if (SiemensCommunication.IsStringDataType(signal.DataType)) return;
+            var value = RequireNumeric(item);
+            if (signal.MinValue.HasValue && value < signal.MinValue.Value)
+                throw new ArgumentException($"值 {value} 低于配置下限 {signal.MinValue}");
+            if (signal.MaxValue.HasValue && value > signal.MaxValue.Value)
+                throw new ArgumentException($"值 {value} 高于配置上限 {signal.MaxValue}");
+        }
+
+        private async Task<IReadOnlyList<SiemensSignalConfig>> LoadSiemensSignalsAsync(
+            long deviceConfigId, CancellationToken ct)
+        {
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
+            return await db.SignalSiemensConfigs
+                .AsNoTracking()
+                .Where(x => x.DeviceConfigId == deviceConfigId && x.Enable)
+                .ToListAsync(ct)
+                .ConfigureAwait(false);
         }
 
         private static RobotWriteBatchResultDto BuildResult(
@@ -420,8 +754,32 @@ namespace FanucDataCollector.Services.Write
             return ms;
         }
 
+        private static RobotWriteItemResultDto FailItem(
+            RobotWriteItemRequest item, string type, string message, string errorCode)
+        {
+            return new RobotWriteItemResultDto
+            {
+                AddressType = string.IsNullOrEmpty(type) ? item.AddressType : type,
+                Address = item.StartByte ?? item.Address,
+                AddressRaw = item.AddressRaw,
+                Success = false,
+                Message = message,
+                ClientTag = item.ClientTag,
+                ErrorCode = errorCode
+            };
+        }
+
+        private static string NormalizeType(string? deviceType)
+            => (deviceType ?? string.Empty).Trim().ToUpperInvariant();
+
         private static bool IsFanuc(string? deviceType)
-            => string.Equals(deviceType?.Trim(), "FANUC", StringComparison.OrdinalIgnoreCase);
+        {
+            var t = NormalizeType(deviceType);
+            return t is "" or "FANUC";
+        }
+
+        private static bool IsSiemens(string? deviceType)
+            => NormalizeType(deviceType) == "SIEMENS_S7";
 
         private sealed class DeviceWriteGate
         {

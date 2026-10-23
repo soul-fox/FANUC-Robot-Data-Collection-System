@@ -7,18 +7,43 @@ namespace FanucDataCollector.Controllers.Models
     /// </summary>
     public class RobotWriteItemRequest
     {
-        /// <summary>R / DI / DO / UO / GI / GO / PR_JOINT / PR_WORLD</summary>
+        /// <summary>FANUC: R/DI/…；S7: DB/I/Q/M</summary>
         [Required]
         public string AddressType { get; set; } = string.Empty;
 
-        [Range(1, 99999)]
+        /// <summary>FANUC 地址编号；S7 时可填 StartByte（兼容）</summary>
+        [Range(0, 99999)]
         public int Address { get; set; }
 
-        /// <summary>数值类（R / GI / GO）或数字型布尔（0/1）</summary>
+        /// <summary>S7 DB 号（AddressType=DB）</summary>
+        public int? DbNumber { get; set; }
+
+        /// <summary>S7 起始字节</summary>
+        public int? StartByte { get; set; }
+
+        /// <summary>S7 Bool 位号 0-7</summary>
+        public int? Bit { get; set; }
+
+        /// <summary>S7: Bool / Int / DInt / Real / String / WString</summary>
+        public string? DataType { get; set; }
+
+        /// <summary>S7 完整地址，如 DB1.DBX0.0（优先于拼装字段）</summary>
+        [MaxLength(128)]
+        public string? AddressRaw { get; set; }
+
+        /// <summary>S7 String/WString 最大字符数（未配信号时必填；配了信号则用信号 Length）</summary>
+        [Range(1, 16382)]
+        public int? Length { get; set; }
+
+        /// <summary>数值类（R / GI / GO / Int / DInt / Real）或数字型布尔（0/1）</summary>
         public double? Value { get; set; }
 
-        /// <summary>布尔类（DI / DO / UO）；与 Value 二选一即可</summary>
+        /// <summary>布尔类（DI / DO / UO / Bool）；与 Value 二选一即可</summary>
         public bool? BoolValue { get; set; }
+
+        /// <summary>S7 String / WString 文本；与 Value/BoolValue 互斥</summary>
+        [MaxLength(4096)]
+        public string? TextValue { get; set; }
 
         /// <summary>PR_JOINT / PR_WORLD：至少 6 个轴值</summary>
         public double[]? AxisValues { get; set; }
@@ -80,6 +105,7 @@ namespace FanucDataCollector.Controllers.Models
     {
         public string AddressType { get; set; } = string.Empty;
         public int Address { get; set; }
+        public string? AddressRaw { get; set; }
         public bool Success { get; set; }
         public string? Message { get; set; }
         public string? ClientTag { get; set; }
@@ -104,6 +130,7 @@ namespace FanucDataCollector.Controllers.Models
         public string DeviceType { get; set; } = string.Empty;
         public bool Connected { get; set; }
         public IReadOnlyList<string> SupportedAddressTypes { get; set; } = Array.Empty<string>();
+        public IReadOnlyList<string> SupportedDataTypes { get; set; } = Array.Empty<string>();
         public bool RequireConfiguredSignal { get; set; }
         public int MaxPendingPerDevice { get; set; }
         public int MaxCommandsPerBatch { get; set; }

@@ -101,9 +101,35 @@ namespace FanucDataCollector.Services.WorkOrder
                 .Where(v => v.WorkOrderId == workOrderId)
                 .ToListAsync(ct);
 
-            return values
-                .Where(v => v.AttributeDefinition != null)
-                .ToDictionary(v => v.AttributeDefinition.AttributeKey, v => v.AttributeValue ?? "");
+            // 工单属性打底，再叠产品侧属性（同键产品侧覆盖，便于混用导入）
+            var dict = new Dictionary<string, string>(StringComparer.Ordinal);
+            var wo = await db.WorkOrders.AsNoTracking().FirstOrDefaultAsync(w => w.Id == workOrderId, ct);
+            if (!string.IsNullOrWhiteSpace(wo?.ProductAttributesJson))
+            {
+                try
+                {
+                    var productBag = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(
+                        wo!.ProductAttributesJson!,
+                        new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = false });
+                    if (productBag != null)
+                    {
+                        foreach (var kv in productBag)
+                        {
+                            if (!string.IsNullOrWhiteSpace(kv.Key))
+                                dict[kv.Key] = kv.Value ?? "";
+                        }
+                    }
+                }
+                catch
+                {
+                    // ignore bad json
+                }
+            }
+
+            foreach (var v in values.Where(x => x.AttributeDefinition != null))
+                dict[v.AttributeDefinition.AttributeKey] = v.AttributeValue ?? "";
+
+            return dict;
         }
 
         public async Task SetAttributesAsync(long workOrderId, Dictionary<string, string> attributes, CancellationToken ct = default)
@@ -143,7 +169,8 @@ namespace FanucDataCollector.Services.WorkOrder
                     .Where(d => d.WorkOrderTypeId == type.Id)
                     .ToListAsync(ct);
 
-            var defMap = defs.ToDictionary(d => d.AttributeKey, d => d, StringComparer.OrdinalIgnoreCase);
+            // 适配键区分大小写（与工单类型页约定一致）
+            var defMap = defs.ToDictionary(d => d.AttributeKey, d => d, StringComparer.Ordinal);
             var existing = await db.WorkOrderAttributeValues
                 .Where(v => v.WorkOrderId == workOrderId)
                 .ToListAsync(ct);
@@ -153,8 +180,24 @@ namespace FanucDataCollector.Services.WorkOrder
             {
                 if (!defMap.TryGetValue(key, out var def))
                 {
-                    _logger.LogWarning("【工单属性】未知属性键已跳过 Key={Key}", key);
-                    continue;
+                    // 精确键未命中时，允许唯一的忽略大小写命中（如映射写了「端1t」、类型键是「端1T」）
+                    var loose = defs
+                        .Where(d => string.Equals(d.AttributeKey, key, StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                    if (loose.Count == 1)
+                    {
+                        def = loose[0];
+                        _logger.LogWarning(
+                            "【工单属性】属性键大小写不一致，已按类型键写入 MappedKey={MappedKey} TypeKey={TypeKey}",
+                            key, def.AttributeKey);
+                    }
+                    else
+                    {
+                        _logger.LogWarning(
+                            "【工单属性】未知属性键已跳过 Key={Key}（请核对映射「系统目标」是否等于工单类型适配键 attributeKey）",
+                            key);
+                        continue;
+                    }
                 }
 
                 if (existingByDef.TryGetValue(def.Id, out var row))

@@ -23,6 +23,8 @@ namespace FanucDataCollector.Data.Configurations
             entity.Property(e => e.PollingIntervalMs).HasColumnName("polling_interval_ms");
             entity.Property(e => e.Ip).HasColumnName("ip");
             entity.Property(e => e.Port).HasColumnName("port");
+            entity.Property(e => e.Rack).HasColumnName("rack");
+            entity.Property(e => e.Slot).HasColumnName("slot");
         }
     }
 }

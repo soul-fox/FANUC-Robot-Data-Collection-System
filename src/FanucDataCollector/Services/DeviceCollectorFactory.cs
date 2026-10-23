@@ -1,15 +1,9 @@
-﻿using FanucDataCollector.Services;
-using FanucDataCollector.Services.Fanuc;
-using Microsoft.Extensions.DependencyInjection;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
+﻿using FanucDataCollector.Services.Fanuc;
+using FanucDataCollector.Services.Siemens;
 
 namespace FanucDataCollector.Services
 {
-    public  class DeviceCollectorFactory
+    public class DeviceCollectorFactory
     {
         private readonly IServiceProvider _serviceProvider;
 
@@ -20,11 +14,10 @@ namespace FanucDataCollector.Services
 
         public IDeviceCollector Create(string deviceType)
         {
-            return deviceType.ToUpper() switch
+            return (deviceType ?? string.Empty).Trim().ToUpperInvariant() switch
             {
-                "FANUC" => _serviceProvider.GetRequiredService<FanucCollector>(),
-                // 后续添加其他设备
-                // "SIEMENS_S7" => _serviceProvider.GetRequiredService<SiemensCollector>(),
+                "FANUC" or "" => _serviceProvider.GetRequiredService<FanucCollector>(),
+                "SIEMENS_S7" => _serviceProvider.GetRequiredService<SiemensCollector>(),
                 _ => throw new NotSupportedException($"不支持的设备类型: {deviceType}")
             };
         }

@@ -1,35 +1,30 @@
 using FanucDataCollector.Data;
 using FanucDataCollector.Data.Entities;
-using FanucDataCollector.Options;
-using FanucDataCollector.Services.Recipe;
+using FanucDataCollector.Services.Sheets;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Options;
 
 namespace FanucDataCollector.Services.WorkOrder
 {
     /// <summary>
     /// 开工 / 报工统一入口（人工、上游、未来规则共用）。
-    /// 开工可选联动 RecipeDownloadService。
+    /// 开工可选联动：按设备范围匹配并下发「工艺参数表」。
     /// </summary>
     public class WorkExecutionService : IWorkExecutionService
     {
         private readonly IServiceScopeFactory _scopeFactory;
-        private readonly IRecipeDownloadService _recipeDownload;
+        private readonly IProcessSheetService _processSheets;
         private readonly IWorkOrderManagementService _workOrders;
-        private readonly ModulesOptions _modules;
         private readonly ILogger<WorkExecutionService> _logger;
 
         public WorkExecutionService(
             IServiceScopeFactory scopeFactory,
-            IRecipeDownloadService recipeDownload,
+            IProcessSheetService processSheets,
             IWorkOrderManagementService workOrders,
-            IOptions<ModulesOptions> modules,
             ILogger<WorkExecutionService> logger)
         {
             _scopeFactory = scopeFactory;
-            _recipeDownload = recipeDownload;
+            _processSheets = processSheets;
             _workOrders = workOrders;
-            _modules = modules.Value;
             _logger = logger;
         }
 
@@ -44,45 +39,52 @@ namespace FanucDataCollector.Services.WorkOrder
             if (wo.Status is not (WorkOrderStatus.Released or WorkOrderStatus.Paused))
                 throw new InvalidOperationException($"当前状态 {wo.Status} 不允许开工（仅 Released/Paused）");
 
-            RecipeDownloadTask? downloadTask = null;
             var downloadAttempted = false;
             var downloadSkipped = false;
             string? skipReason = null;
+            string? processSheetMsg = null;
 
             if (req.DownloadRecipe)
             {
-                if (!_modules.Recipe)
+                var attrs = await _workOrders.GetAttributesAsync(workOrderId, ct);
+                var deviceScope = string.IsNullOrWhiteSpace(req.DeviceScope) ? null : req.DeviceScope.Trim();
+
+                if (string.IsNullOrWhiteSpace(deviceScope))
                 {
                     downloadSkipped = true;
-                    skipReason = "工艺模块未启用，已跳过下发";
+                    skipReason = "未指定设备范围，跳过工艺参数表下发";
                 }
-                else if (!wo.ProductTypeId.HasValue || wo.ProductTypeId.Value <= 0)
+                else if (attrs.Count == 0)
                 {
                     downloadSkipped = true;
-                    skipReason = "工单未指定产品类型，已跳过工艺下发";
+                    skipReason = "无产品/工单属性，跳过工艺参数表下发";
                 }
                 else
                 {
                     downloadAttempted = true;
-                    var attrs = await _workOrders.GetAttributesAsync(workOrderId, ct);
                     try
                     {
-                        downloadTask = await _recipeDownload.DownloadAsync(new RecipeDownloadRequest
+                        var sheet = await _processSheets.DownloadAsync(new ProcessSheetMatchRequest
                         {
-                            ProductTypeId = wo.ProductTypeId,
+                            DeviceName = deviceScope,
                             Attributes = attrs,
-                            WorkOrderId = wo.Id,
-                            TriggerSource = string.IsNullOrWhiteSpace(req.TriggerSource) ? "start" : req.TriggerSource,
-                            FailureStrategy = req.FailureStrategy,
-                            Operator = req.Operator,
-                            Reason = req.Reason ?? $"WorkOrderStart#{wo.OrderNo}"
+                            Operator = req.Operator ?? "work_start",
+                            Reason = req.Reason ?? $"WorkOrderStart#{wo.OrderNo}",
+                            AllowUnconfiguredAddresses = false
                         }, ct);
 
-                        var failed = downloadTask.Status is "Failed" or "PartialFailed";
-                        if (failed && string.Equals(req.FailureStrategy, "Interlock", StringComparison.OrdinalIgnoreCase))
+                        if (sheet.Success)
                         {
-                            throw new InvalidOperationException(
-                                $"工艺下发失败（互锁），工单未开工：{downloadTask.Message ?? downloadTask.Status}");
+                            processSheetMsg = $"工艺参数表 Sheet#{sheet.Match.SheetId} Row#{sheet.Match.RowId}";
+                        }
+                        else
+                        {
+                            skipReason = sheet.Message ?? "未匹配工艺参数表";
+                            downloadSkipped = true;
+                            if (string.Equals(req.FailureStrategy, "Interlock", StringComparison.OrdinalIgnoreCase))
+                            {
+                                throw new InvalidOperationException($"工艺下发失败（互锁），工单未开工：{skipReason}");
+                            }
                         }
                     }
                     catch (InvalidOperationException) when (string.Equals(req.FailureStrategy, "Interlock", StringComparison.OrdinalIgnoreCase))
@@ -96,9 +98,9 @@ namespace FanucDataCollector.Services.WorkOrder
                     }
                     catch (Exception ex)
                     {
-                        // AlarmOnly：记录告警语义，仍继续开工
                         _logger.LogWarning(ex, "开工工艺下发失败(AlarmOnly) WorkOrder={Id}", workOrderId);
                         skipReason = $"工艺下发失败但仍开工：{ex.Message}";
+                        downloadSkipped = true;
                     }
                 }
             }
@@ -115,12 +117,12 @@ namespace FanucDataCollector.Services.WorkOrder
             await db.SaveChangesAsync(ct);
 
             _logger.LogInformation(
-                "【工单开工】Id={Id} OrderNo={OrderNo} DownloadAttempted={Attempted} TaskId={TaskId}",
-                wo.Id, wo.OrderNo, downloadAttempted, downloadTask?.Id);
+                "【工单开工】Id={Id} OrderNo={OrderNo} DownloadAttempted={Attempted} Sheet={Sheet}",
+                wo.Id, wo.OrderNo, downloadAttempted, processSheetMsg);
 
             var msg = "工单已开工";
-            if (downloadAttempted && downloadTask != null)
-                msg += $"；工艺下发 {downloadTask.Status}";
+            if (!string.IsNullOrEmpty(processSheetMsg))
+                msg += $"；{processSheetMsg}";
             else if (downloadSkipped && !string.IsNullOrEmpty(skipReason))
                 msg += $"；{skipReason}";
 
@@ -130,7 +132,7 @@ namespace FanucDataCollector.Services.WorkOrder
                 RecipeDownloadAttempted = downloadAttempted,
                 RecipeDownloadSkipped = downloadSkipped,
                 RecipeSkipReason = skipReason,
-                RecipeDownloadTask = downloadTask,
+                RecipeDownloadTask = null,
                 Message = msg
             };
         }
@@ -158,7 +160,6 @@ namespace FanucDataCollector.Services.WorkOrder
             }
             else if (wo.Status == WorkOrderStatus.Paused)
             {
-                // 报工后恢复为 Active
                 wo.Status = WorkOrderStatus.Active;
             }
 
@@ -201,6 +202,35 @@ namespace FanucDataCollector.Services.WorkOrder
             wo.UpdatedAt = DateTime.UtcNow;
             await db.SaveChangesAsync(ct);
             _logger.LogInformation("【工单暂停】Id={Id} Operator={Operator}", wo.Id, @operator);
+            return wo;
+        }
+
+        public async Task<Data.Entities.WorkOrder> CancelStartAsync(long workOrderId, string? @operator, CancellationToken ct = default)
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
+            var wo = await db.WorkOrders.FirstOrDefaultAsync(w => w.Id == workOrderId, ct)
+                ?? throw new KeyNotFoundException("工单不存在");
+
+            if (wo.Status is not (WorkOrderStatus.Active or WorkOrderStatus.Paused))
+                throw new InvalidOperationException($"当前状态 {wo.Status} 不允许取消开工（仅 Active/Paused）");
+
+            if (wo.CompletedQty > 0)
+                throw new InvalidOperationException("已有报工数量，不能取消开工（请使用报工完工或变更状态为已取消）");
+
+            var hasReport = await db.WorkOrderReports.AsNoTracking()
+                .AnyAsync(r => r.WorkOrderId == wo.Id, ct);
+            if (hasReport)
+                throw new InvalidOperationException("已有报工记录，不能取消开工");
+
+            wo.Status = WorkOrderStatus.Released;
+            wo.ActualStartAt = null;
+            wo.ActualEndAt = null;
+            wo.UpdatedAt = DateTime.UtcNow;
+            await db.SaveChangesAsync(ct);
+
+            _logger.LogInformation("【工单取消开工】Id={Id} OrderNo={OrderNo} Operator={Operator}",
+                wo.Id, wo.OrderNo, @operator);
             return wo;
         }
 

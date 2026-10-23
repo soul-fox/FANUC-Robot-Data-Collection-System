@@ -90,7 +90,8 @@ namespace FanucDataCollector.Services.Monitoring
         }
 
         /// <summary>
-        /// 检查熔断器是否处于打开状态
+        /// 检查熔断器是否处于打开状态。
+        /// 到期自动清除时会同步清空该设备失败计数，避免立刻再次熔断。
         /// </summary>
         public bool IsCircuitBreakerTripped(string deviceName)
         {
@@ -101,14 +102,26 @@ namespace FanucDataCollector.Services.Monitoring
                     return true;
                 }
 
-                // 超过重置时间，自动清除
+                // 超过重置时间，自动清除 + 清空连续失败，给恢复窗口
                 if (DateTime.UtcNow > breaker.ResetTime)
                 {
                     _circuitBreakers.TryRemove(deviceName, out _);
+                    _consecutiveFailures.TryRemove(deviceName, out _);
+                    _logger.LogInformation("【熔断恢复】设备 {Device} 熔断器已到期重置，失败计数已清空", deviceName);
                 }
             }
 
             return false;
+        }
+
+        /// <summary>
+        /// 清除设备全部失败计数与熔断状态（禁用/启用或强制重建连接时调用）
+        /// </summary>
+        public void ClearDeviceState(string deviceName)
+        {
+            _consecutiveFailures.TryRemove(deviceName, out _);
+            _circuitBreakers.TryRemove(deviceName, out _);
+            _logger.LogInformation("【状态清除】设备 {Device} 熔断与失败计数已清空", deviceName);
         }
 
         // ==================== 私有方法 ====================

@@ -169,6 +169,64 @@ namespace FanucDataCollector.Controllers
                 return StatusCode(500, new { success = false, message = "获取报警信号趋势失败：" + ex.Message });
             }
         }
+
+        /// <summary>
+        /// 导出报警（CSV，主后台/大屏共用）
+        /// </summary>
+        [HttpGet("export")]
+        public async Task<IActionResult> Export(
+            [FromQuery] string scope = "realtime",
+            [FromQuery] DateTime? startTime = null,
+            [FromQuery] DateTime? endTime = null,
+            [FromQuery] string? deviceName = null,
+            [FromQuery] string? severity = null,
+            [FromQuery] int limit = 2000)
+        {
+            try
+            {
+                List<Services.Monitoring.AlarmApiDto> data;
+                if (string.Equals(scope, "history", StringComparison.OrdinalIgnoreCase))
+                {
+                    data = await _alarmService.QueryAlarmsAsync(
+                        startTime, endTime, deviceName, severity, Math.Clamp(limit, 1, 5000), 0);
+                }
+                else
+                {
+                    data = await _alarmService.GetRealtimeAlarmsAsync(Math.Clamp(limit, 1, 500));
+                }
+
+                var sb = new System.Text.StringBuilder();
+                sb.Append('\uFEFF');
+                sb.AppendLine("时间,设备,等级,信号,内容,已确认");
+                foreach (var a in data)
+                {
+                    sb.AppendLine(string.Join(",",
+                        Csv(a.Timestamp.ToString("yyyy-MM-dd HH:mm:ss")),
+                        Csv(a.DeviceName),
+                        Csv(a.Severity),
+                        Csv(a.SignalName),
+                        Csv(a.Message),
+                        Csv(a.IsConfirmed ? "是" : "否")));
+                }
+
+                var bytes = System.Text.Encoding.UTF8.GetBytes(sb.ToString());
+                var name = $"alarms_{scope}_{DateTime.Now:yyyyMMdd_HHmmss}.csv";
+                return File(bytes, "text/csv; charset=utf-8", name);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "导出报警失败");
+                return StatusCode(500, new { success = false, message = "导出报警失败：" + ex.Message });
+            }
+        }
+
+        private static string Csv(string? value)
+        {
+            var s = value ?? "";
+            if (s.Contains('"') || s.Contains(',') || s.Contains('\n') || s.Contains('\r'))
+                return $"\"{s.Replace("\"", "\"\"")}\"";
+            return s;
+        }
     }
 
     public class ConfirmBatchRequest

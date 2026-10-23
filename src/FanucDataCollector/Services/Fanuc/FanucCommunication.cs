@@ -146,6 +146,12 @@ namespace FanucDataCollector.Services.Fanuc
 
         private void StartWorkerThread()
         {
+            // 重连时必须先停旧 Worker，否则多 STA 消费者抢同一队列导致读写异常
+            StopWorkerThread();
+
+            if (_workQueue.IsAddingCompleted)
+                _workQueue = new BlockingCollection<Action>();
+
             _workerCts = new CancellationTokenSource();
 
             _workerThread = new Thread(() =>
@@ -163,6 +169,44 @@ namespace FanucDataCollector.Services.Fanuc
             _workerThread.SetApartmentState(ApartmentState.STA);
             _workerThread.IsBackground = true;
             _workerThread.Start();
+        }
+
+        private void StopWorkerThread()
+        {
+            if (_workerCts == null && _workerThread == null)
+                return;
+
+            try
+            {
+                _workerCts?.Cancel();
+                _workerThread?.Join(2000);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "停止 STA Worker 时异常 → IP: {IP}", _ip);
+            }
+            finally
+            {
+                _workerCts?.Dispose();
+                _workerCts = null;
+                _workerThread = null;
+            }
+        }
+
+        /// <summary>
+        /// 标记通信已断开（不释放 Core；由后续 ReconnectAsync → Disconnect 清理）。
+        /// 采集主路径读失败时必须调用，否则 IsConnected 一直为 true，永不进入重连。
+        /// </summary>
+        public void MarkDisconnected(string reason)
+        {
+            lock (_lock)
+            {
+                if (!_isConnected)
+                    return;
+
+                _isConnected = false;
+                _logger.LogWarning("【标记断线】{Reason} → IP: {IP}", reason, _ip);
+            }
         }
 
         /// <summary>
@@ -530,8 +574,9 @@ namespace FanucDataCollector.Services.Fanuc
 
                 try
                 {
-                    _dataTable.Refresh();           // 先刷新
-                    _dataTable.Refresh();           // 再刷新一次（加强）
+                    // 真机以太网下 Refresh 很贵；单点读取只刷一次（采集环请用 ReadSnapshotAsync）
+                    if (!_dataTable.Refresh())
+                        return 0.0;
 
                     object buff = new float();
                     bool ret = _dataNumReg.GetValue(index, ref buff);
@@ -633,6 +678,172 @@ namespace FanucDataCollector.Services.Fanuc
             });
         }
 
+
+        /// <summary>
+        /// 采集快照：一次 STA 调度内，对 DataTable 最多 Refresh 一次，再批量取 R/PR 与 IO。
+        /// 真机场景可把「每信号多次 Refresh」降为「每周期 1 次」。
+        /// </summary>
+        public Task<IReadOnlyDictionary<(string Type, int Address), object?>> ReadSnapshotAsync(
+            IReadOnlyList<(string AddressType, int Address)> signals,
+            CancellationToken ct = default)
+        {
+            if (signals == null || signals.Count == 0)
+            {
+                return Task.FromResult<IReadOnlyDictionary<(string Type, int Address), object?>>(
+                    new Dictionary<(string, int), object?>());
+            }
+
+            return RunOnStaThreadAsync(() =>
+            {
+                var result = new Dictionary<(string Type, int Address), object?>(signals.Count);
+
+                if (!_isConnected || _core == null)
+                {
+                    foreach (var (t, a) in signals)
+                        result[(NormalizeAddrType(t), a)] = null;
+                    return (IReadOnlyDictionary<(string Type, int Address), object?>)result;
+                }
+
+                try
+                {
+                    var needTable = signals.Any(s => IsDataTableType(s.AddressType));
+                    if (needTable && _dataTable != null)
+                    {
+                        if (!_dataTable.Refresh())
+                        {
+                            _logger.LogWarning("DataTable.Refresh 失败 → IP: {IP}", _ip);
+                            MarkDisconnected("DataTable.Refresh failed");
+                            foreach (var (t, a) in signals)
+                                result[(NormalizeAddrType(t), a)] = null;
+                            return (IReadOnlyDictionary<(string Type, int Address), object?>)result;
+                        }
+                    }
+
+                    var ioFailCount = 0;
+                    var ioAttemptCount = 0;
+
+                    foreach (var (rawType, address) in signals)
+                    {
+                        var type = NormalizeAddrType(rawType);
+                        try
+                        {
+                            object? value = type switch
+                            {
+                                "DI" => SnapshotReadDigital(address, readDo: false, readUo: false, readUi: false),
+                                "DO" => SnapshotReadDigital(address, readDo: true, readUo: false, readUi: false),
+                                "UO" => SnapshotReadDigital(address, readDo: false, readUo: true, readUi: false),
+                                "UI" => SnapshotReadDigital(address, readDo: false, readUo: false, readUi: true),
+                                "GI" => SnapshotReadGroup(address, isGo: false),
+                                "GO" => SnapshotReadGroup(address, isGo: true),
+                                "R" => SnapshotGetR(address),
+                                "PR_JOINT" => SnapshotGetPrJoint(address),
+                                "PR_WORLD" => SnapshotGetPrWorld(address),
+                                _ => null
+                            };
+                            result[(type, address)] = value;
+
+                            if (type is "DI" or "DO" or "UI" or "UO" or "GI" or "GO")
+                            {
+                                ioAttemptCount++;
+                                if (value is null) ioFailCount++;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogError(ex, "快照读取失败 {Type}[{Addr}]", type, address);
+                            result[(type, address)] = null;
+                            if (type is "DI" or "DO" or "UI" or "UO" or "GI" or "GO")
+                            {
+                                ioAttemptCount++;
+                                ioFailCount++;
+                            }
+                        }
+                    }
+
+                    // 纯 IO 场景无 DataTable.Refresh：若本周期 IO 全部失败，视为链路断开
+                    if (!needTable && ioAttemptCount > 0 && ioFailCount == ioAttemptCount)
+                        MarkDisconnected("All IO reads failed in snapshot");
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "ReadSnapshotAsync 异常 → IP: {IP}", _ip);
+                    MarkDisconnected($"ReadSnapshotAsync exception: {ex.Message}");
+                    foreach (var (t, a) in signals)
+                        result.TryAdd((NormalizeAddrType(t), a), null);
+                }
+
+                return (IReadOnlyDictionary<(string Type, int Address), object?>)result;
+            }, ct);
+        }
+
+        private static string NormalizeAddrType(string? raw) =>
+            (raw ?? string.Empty).Trim().ToUpperInvariant();
+
+        private static bool IsDataTableType(string? raw)
+        {
+            var t = NormalizeAddrType(raw);
+            return t is "R" or "PR_JOINT" or "PR_WORLD";
+        }
+
+        private double? SnapshotGetR(int index)
+        {
+            if (_dataNumReg == null) return null;
+            object buff = new float();
+            if (!_dataNumReg.GetValue(index, ref buff)) return null;
+            return Math.Round(Convert.ToSingle(buff), 3, MidpointRounding.AwayFromZero);
+        }
+
+        private double[]? SnapshotGetPrJoint(int index)
+        {
+            if (_dataPosReg_Joint == null) return null;
+            Array joints = new float[9];
+            short ut = 0, validJ = 0;
+            if (!_dataPosReg_Joint.GetValueJoint(index, ref joints, ref ut, ref validJ))
+                return null;
+            var result = new double[6];
+            for (int i = 0; i < 6; i++)
+            {
+                result[i] = Math.Round(Convert.ToDouble(joints.GetValue(i)), 3, MidpointRounding.AwayFromZero);
+            }
+            return result;
+        }
+
+        private double[]? SnapshotGetPrWorld(int index)
+        {
+            if (_dataPosReg_World == null) return null;
+            Array world = new float[9];
+            Array config = new short[7];
+            short ut = 0, uf = 0, validC = 0;
+            if (!_dataPosReg_World.GetValueXyzwpr(index, ref world, ref config, ref uf, ref ut, ref validC))
+                return null;
+            var result = new double[6];
+            for (int i = 0; i < 6; i++)
+            {
+                result[i] = Math.Round(Convert.ToDouble(world.GetValue(i)), 3, MidpointRounding.AwayFromZero);
+            }
+            return result;
+        }
+
+        private bool? SnapshotReadDigital(int index, bool readDo, bool readUo, bool readUi)
+        {
+            System.Array buffer = new int[1];
+            bool ok = readUi ? _core!.ReadUI(index, ref buffer, 1)
+                : readUo ? _core!.ReadUO(index, ref buffer, 1)
+                : readDo ? _core!.ReadSDO(index, ref buffer, 1)
+                : _core!.ReadSDI(index, ref buffer, 1);
+            if (!ok) return null;
+            return Convert.ToInt32(buffer.GetValue(0)) != 0;
+        }
+
+        private int? SnapshotReadGroup(int index, bool isGo)
+        {
+            System.Array buffer = new int[1];
+            bool ok = isGo
+                ? _core!.ReadGO(index, ref buffer, 1)
+                : _core!.ReadGI(index, ref buffer, 1);
+            if (!ok) return null;
+            return Convert.ToInt32(buffer.GetValue(0));
+        }
 
         /// <summary>
         /// 根据 MySQL 配置的信号动态注册 R 和 PR

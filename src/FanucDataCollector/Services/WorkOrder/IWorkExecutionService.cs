@@ -8,6 +8,8 @@ namespace FanucDataCollector.Services.WorkOrder
         Task<WorkStartResult> StartAsync(long workOrderId, WorkStartRequest req, CancellationToken ct = default);
         Task<WorkReportResult> ReportAsync(long workOrderId, WorkReportRequest req, CancellationToken ct = default);
         Task<Data.Entities.WorkOrder> PauseAsync(long workOrderId, string? @operator, CancellationToken ct = default);
+        /// <summary>取消开工：Active/Paused → Released（未报工时）</summary>
+        Task<Data.Entities.WorkOrder> CancelStartAsync(long workOrderId, string? @operator, CancellationToken ct = default);
         Task<List<WorkOrderReport>> ListReportsAsync(long workOrderId, CancellationToken ct = default);
     }
 
@@ -15,6 +17,10 @@ namespace FanucDataCollector.Services.WorkOrder
     {
         /// <summary>是否联动工艺下发（默认 true；无产品类型时自动跳过）</summary>
         public bool DownloadRecipe { get; set; } = true;
+        /// <summary>工艺下发设备范围；空则兼容旧全量</summary>
+        public string? DeviceScope { get; set; }
+        /// <summary>匹配时限定工艺模板（取值方案组）</summary>
+        public long? TemplateRecipeId { get; set; }
         /// <summary>AlarmOnly（默认）/ Interlock</summary>
         public string FailureStrategy { get; set; } = "AlarmOnly";
         public string? Operator { get; set; }

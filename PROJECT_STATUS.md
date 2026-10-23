@@ -117,7 +117,7 @@ Task<SiemensConfig?> GetSiemensConfigAsync(string deviceName);
 "SIEMENS_S7" => _serviceProvider.GetRequiredService<SiemensCollector>(),
 ```
 
-### 步骤 7：在 Worker 中处理
+### 步骤 7：在 Orchestrator 中处理
 ```csharp
 else if (device.DeviceType == "SIEMENS_S7")
 {
@@ -126,6 +126,42 @@ else if (device.DeviceType == "SIEMENS_S7")
 ```
 
 **Modbus TCP** 等其他设备参照此流程即可。
+
+### 8.1 西门子 S7 落地说明（2026-08-11 MVP 已完成）
+
+| 项 | 说明 |
+|----|------|
+| 库 | **S7netplus**（纯托管） |
+| 设备类型 | `device_configs.deviceType = SIEMENS_S7`；可空列 `rack` / `slot`（默认 0/1） |
+| 信号表 | `signal_siemens_configs`（独立表，勿混入 Fanuc） |
+| 地址区 | DB / I / Q / M |
+| 数据类型 | Bool / Int / DInt / Real |
+| SQL | `SQL/20260811_siemens_s7_signals.sql` |
+| 采集 | `SiemensPlcManager` + `SiemensCollector`；多 PLC 按 `deviceName` 隔离连接 |
+| 写入 | `/api/devices/{deviceName}/write` 按类型分发；capabilities 返回 DB/I/Q/M + 数据类型 |
+| 配置 API | 信号 CRUD 按 `DeviceType` 路由 Fanuc / Siemens；统一 DTO `DeviceSignalDto` |
+| 触发规则 | 加载时 Join Fanuc 或 Siemens 信号表（`DeviceType=SIEMENS_S7`） |
+| 工艺 | 参数可绑定 Siemens `signalConfigId`；下发写走 S7 分支 |
+| 前端 | `constants/deviceAddressTypes.ts` + `useDeviceAddressOptions`；信号/写入/工艺/报警按设备类型切换地址下拉 |
+
+**部署注意：** 执行 SQL 脚本后重启采集服务；西门子默认端口 **102**。
+
+### 8.2 工艺参数表（按设备表格 · 2026-08-13 主路径）
+
+| 项 | 说明 |
+|----|------|
+| 定位 | **工艺主路径**：按设备维护多张表；列=参数名+写入地址；行=产品属性全等条件+数值 |
+| SQL | `SQL/20260813_process_sheets.sql`（`process_sheets` / columns / rows / conditions / cells） |
+| API | `/api/config/process-sheets`、`.../grid`；运行时 `/api/process-sheets/match`、`/download` |
+| 服务 | `IProcessSheetService`（命名空间 `Services.Sheets`） |
+| 匹配 | 启用表按 `priority` 降序；行条件全部 AND 全等；多命中取最高优先级并打日志 |
+| 触发动作 | `DownloadProcessSheet`：用工单/产品属性匹配后写入设备（失败策略 AlarmOnly / Interlock） |
+| 前端 | 配置 → **工艺参数表**；旧「工艺配方」标为(旧) |
+| 工单来源 | 配置页改为「推送 / 拉取 / 文件 / 设备信号」一体；JSON 映射必选（收单类） |
+| 入口下发 | Resolve/Receive/开工：**优先工艺参数表**，未命中回退旧配方 |
+| 子前端 | `sub_frontends` + 配置页；运行 `/shopfloor/console/{code}`（text/signal/writeButton） |
+
+**下一步：** 图纸本地上传；拉取 URL 参数模板可视化。
 
 ## 9. 开发原则
 - 优先保证核心接口稳定性
@@ -1962,7 +1998,7 @@ RecordingWindow / InstantEvent 产品解析统一为：
 前后端共用约定（见仓库 `.cursor/rules/multi-device-architecture.mdc`）：
 
 - 设备主配置通用（`device_configs` + `DeviceType`）
-- 信号地址按设备类型分表（当前完整实现 FANUC；西门子等预留）
+- 信号地址按设备类型分表（**已实现 FANUC + SIEMENS_S7**；Modbus 等仍预留）
 - 触发规则 / 会话 / 产品尽量通过信号配置 ID 关联，避免写死 FANUC 地址语义
 - 报警阈值来源优先 `ThresholdSourceSignalConfigId`
 
@@ -2288,11 +2324,182 @@ Siemens/Modbus 采集与 Write；EAV 查询 SQL 化；大屏落库；鉴权与 K
   - 收单/创建/更新后自动重算；配置页可手动「重算队列」
   - 线边只展示已入队工单（按 `sort_order`）；主工单列表可见筛除原因
   - 修复：主前端「线边操作台」改为独立入口打开（不走错误 menu index）
-- **下一步**：完整登录鉴权 / Kiosk 固化 / 上游 CSV 与状态回写 / 按队列自动开工（按现场需要）
-- **决策日期**：2026-07-24；**调整**：2026-07-25（双前端报工、工艺数据库）；**2026-07-28**（actions / 上游 / 线边壳 / 独立入口+工艺覆盖 / 计划筛选排序）
+- **工单导入映射适配器（2026-08-04）**：见既有交付
+- **工艺配方职责拆分（2026-08-05）**：
+  - **工艺配方菜单**：只维护参数模板（信号/地址结构 + 模板默认值）
+  - **产品类型 → 工艺数值**：维护取值方案（产品属性匹配条件 + 各参数数值覆盖）
+  - 后端收紧：Specific 禁止新增独立参数；Template 禁止配匹配条件；条件属性 Key 必须来自产品类型属性定义
+  - 线边/工单覆盖：优先复用已有取值方案，必要时仅建「默认取值-xxx」
+- **下一步**：Excel/CSV 共用映射；工单 attributes 与产品属性 Key 对齐辅助；鉴权 / 队列自动开工
+- **决策日期**：2026-07-24；**调整至 2026-08-05**（工艺职责拆分）
 - **前置章节**：第 24 章
 
 ---
 
-（第 25 章完 · 2026-07-28：阶段 0～6 + 线边入口 + 工艺覆盖 + 工单计划规则）
+（第 25 章完 · 2026-08-05：工艺模板与产品数值方案职责拆分）
+
+---
+
+## 26. 工单/工艺通用重构（2026-08-06 已拍板）
+
+### 26.1 总目标
+
+```text
+多入口 Adapter → 标准 WorkContext（带设备范围）
+  → 可配置产品匹配
+  → 可配置工艺匹配
+  → 按设备 Scoped Download（只写目标设备）
+```
+
+同一产线可并存：上游推送/拉取/Excel、设备地址信号；入口不同，匹配与下发引擎一套。
+
+### 26.2 配置对象清单（前端可配）
+
+| 配置对象 | 职责 | 关键字段 |
+|----------|------|----------|
+| **WorkIntakeProfile（工单入口）** | 定义一种进单通道并绑定设备范围 | `name`, `channelType`(PushApi/PullApi/FileImport/DeviceSignal), `productionLineId?`, **`deviceName` 或 `stationId`（必填其一）**, `enable`, 关联 `importMappingId?` / `pullConfig?` / `signalConfigId?`, 关联 `productMatchProfileId`, `recipeMatchProfileId?` |
+| **ImportMapping（已有）** | 客户 JSON/表头 → 标准字段 | 源路径 → 目标字段；编码转 ID |
+| **PullAdapterConfig（新增）** | 主动调客户 API | `baseUrl`, 鉴权, 轮询间隔, 响应映射→标准/WorkContext |
+| **ProductMatchProfile（新增）** | 原始值 → 产品 | 规则数组：`sourceField`, `target`(Product.Name/Code/Attr:key/Type.Name), `operator`, `priority`, `onMulti`, `onNotFound` |
+| **RecipeMatchProfile / 取值方案（演进）** | 产品 → 工艺 | 按产品类型/属性/编号名称等；与现有 Template+Specific 取值方案对齐 |
+| **Scoped Download** | 下发过滤 | `deviceScope`（设备名）；无则兼容旧「全量」行为（逐步弃用） |
+
+### 26.3 WorkContext（运行时标准上下文）
+
+```text
+SourceChannel, IntakeProfileId
+DeviceName / StationId          // 执行边界
+RawPayload / RawValue           // 原始 JSON 或信号值
+ParsedFields                    // 映射后的字典
+ProductId / ProductTypeId / Attributes
+RecipeId / RecipeKind
+DownloadTaskId, Status
+```
+
+### 26.4 分阶段落地
+
+| 阶段 | 内容 | 状态 |
+|------|------|------|
+| **R0** | 文档与配置对象清单 | ✅ |
+| **R1** | 工艺下发 `deviceScope`（只写目标设备） | ✅ API/预览/下发页可选设备范围 |
+| **R2** | ProductMatchProfile 配置 + 匹配服务 | ✅ 前后端：`/api/config/product-match-profiles` + 配置页「产品匹配」+ 试匹配 |
+| **R3** | WorkIntakeProfile（推送/信号/文件挂设备范围） | ✅ SQL/服务/API + 配置页「工单入口」+ 试跑；触发动作 `ResolveWorkIntake` |
+| **R3.5** | Push/File 经入口收单（设备范围下发） | ✅ `ReceiveViaIntake` + `/receive-via-intake`；工单页「映射导入 → 工单入口」 |
+| **R4** | PullAdapter（主动拉取上游） | ✅ `pull_config_json` + `pull-now` + `WorkOrderPullHostedService` 轮询 |
+| **R5** | 工艺匹配配置与取值方案统一；旧全量下发收敛 | ✅ 见 §26.8 |
+
+### 26.5 原则
+
+1. 产品模块继续作为主数据真相源（前端可配）。  
+2. 不猜客户字段：匹配一律可配置。  
+3. 下发必须可带设备范围；产线多设备互不抢写。  
+4. Adapter 可插拔；Match / Download 不被入口污染。
+
+### 26.6 2026-08-10 落地说明
+
+- SQL：`SQL/20260806_product_match_profiles.sql`、`SQL/20260810_work_intake_profiles.sql`（需执行）
+- 入口试跑：`POST /api/config/work-intake-profiles/{id}/resolve`
+- 触发规则动作 `ResolveWorkIntake`：信号值 → 产品匹配 → `deviceScope` 工艺下发；可显式 `intakeProfileId` 或按 `signalConfigId`/设备名自动找入口
+- `DownloadRecipe` 动作支持可选 `deviceScope`；也可消费前置动作写入的 `var.deviceScope`
+
+### 26.7 2026-08-11 落地说明（R3.5 / R4）
+
+- 入口收单：`POST /api/config/work-intake-profiles/{id}/receive`、`POST /api/upstream/work-orders/receive-via-intake[-batch]`
+  - 流程：导入映射 → 收单 →（可选）产品匹配 → **设备范围**工艺下发 / 开工（`WorkStartRequest.DeviceScope`）
+- PullAdapter：入口 `channelType=PullApi` 的 `pullConfig`（baseUrl/path/鉴权/轮询/itemsJsonPath）
+  - 立即拉取：`POST /api/config/work-intake-profiles/{id}/pull-now`
+  - 后台：`WorkOrderPullHostedService`（按各入口 `pollIntervalSeconds`，最短 10s）
+- 前端：工单入口页 Pull 表单 + 立即拉取；工单「映射导入」可选工单入口模式
+
+### 26.8 2026-08-11 落地说明（R5）
+
+**工艺匹配 = 取值方案组（Template）**
+- `recipe_match_profile_id` / `TemplateRecipeId`：绑定 **Template** 配方 ID
+- `MatchAsync(..., templateRecipeId)`：只在该模板下的 Specific 取值方案中匹配，模板自身作回退
+- 工单入口可配置「工艺模板」；入口收单/信号 Resolve 下发时带上该范围
+
+**旧全量下发收敛**
+- SQL：`SQL/20260811_recipe_download_device_scope.sql`（任务表 `device_scope`）
+- 重试保留原 `DeviceScope`（缺省时单设备明细可推断）
+- `Modules.RecipeRequireDeviceScope`（默认 false）：为 true 时无 scope 拒绝下发
+- 入口路径强制 `RequireDeviceScope=true`
+- 多设备且无 scope：打 Warning 日志；人工下发页二次确认；旧上游收单提示改用 `receive-via-intake`
+
+### 26.9 2026-08-13 落地说明（工艺参数表主路径）
+
+- SQL：`SQL/20260813_process_sheets.sql`（需执行）
+- 触发规则动作 `DownloadProcessSheet`：属性匹配 → 写设备；前端触发规则可选「下发工艺参数表」
+- 配置页「工艺参数表」表格编辑；工单入口 UX 改为四种来源一体（推/拉/导/信号）
+- 旧 Template/Specific 配方保留，菜单标「工艺配方(旧)」
+- **入口/开工下发**：`WorkIntake` / `WorkStart` **优先工艺参数表**，未命中再回退旧配方
+
+### 26.10 2026-08-13 子前端 MVP
+
+- SQL：`SQL/20260813_sub_frontends.sql`（`sub_frontends`：code/nav_mode/layout_json）
+- API：`/api/config/sub-frontends` CRUD；运行时 `GET /api/sub-frontends/by-code/{code}`
+- 布局控件：`text` / `signal` / `writeButton`（写入+可选恢复）；导航 `sidebar` | `bottom`
+- 前端：配置 → **子前端**；运行 `/shopfloor/console/{code}` 或 `shopfloor.html#/console/{code}`
+- 布局编辑：全屏拖拽画布（对齐大屏编辑器交互：移动/缩放/属性面板）；创建后进入编辑器
+- 线边入口：Shopfloor 首页列出已启用操作台；「打开操作台」即现场界面
+- **2026-08-15**：左侧面板可拖放到画布；新增 `image`（图纸 URL）、`workOrderPanel`（开工/报工）控件；工单入口试跑文案对齐工艺参数表优先下发
+- **2026-08-15（简便操作）**：
+  - 写入按钮：`点按`（可设 N ms 自动恢复）/ `长按`（按下写、松开恢复）
+  - 图纸控件：开启「跟随产品切图」后按产品类型映射 URL
+  - 触发动作「子前端显示产品/图纸」`PublishSubFrontendContext`（建议：解析工单入口 → 本动作）
+- 后续：图纸本地上传、拉取 URL 参数模板可视化
+
+### 26.11 2026-08-15 信号联动 UX 简化
+
+- 触发规则页改为「选信号名 → 点常用场景 → 保存热重载」主路径
+- **即时联动（InstantEvent）** 默认；支持边沿（开关量）与数值两种触发方式
+- 常用场景一键填动作；列表展示信号名称与动作摘要
+
+### 26.12 2026-08-15 移除旧工艺配方（Template/Specific）
+
+- **前端**：删除「工艺配方(旧)」配置页、工艺下发菜单、产品类型「工艺数值」、线边/工单页旧配方面板；触发动作不再提供 `DownloadRecipe`
+- **后端**：入口/开工/上游收单 **只走工艺参数表**；取消 `DownloadRecipe` 动作注册；旧 Recipe 服务/表保留（历史数据与 API 暂留，默认不再被业务路径调用）
+- 工艺主路径唯一：**配置 → 工艺参数表**
+
+### 26.13 2026-08-29 分段工艺库（库2）
+
+- SQL：先执行 `20260829_segment_process.sql` 可跳过；**请执行升级脚本** `SQL/20260829_segment_process_v2.sql`
+- **表现对齐库1**：列=参数（焊接速度/电流等）+ 组内偏移；行=键值条件 + 单元格；写入组=每组起点（组内连续、组间可断）
+- 条件键来源：`SegmentGap`（本段缝隙）/ `ProductAttribute` / `Signal` / `Custom`；运算符含 `Between`（首档双侧闭，其后左开右闭）
+- 两拍动作不变：`CollectSegmentGaps` → `DownloadSegmentProcess`
+- **不再手写 writeConfig JSON**
+- 写入组按 `deviceType` 适配 FANUC（R/PR/DI…）与西门子（DB/I/Q/M）
+- PR 单元格支持 6 轴值（与写入调试一致）
+
+### 26.14 2026-09-01 条件选择器 + Excel 导入
+
+- 工艺参数表条件：可选 **产品属性 / 信号 / 自定义**（非纯手写键）；匹配时信号条件读实时值
+- SQL：`SQL/20260901_process_sheet_condition_sources.sql`（`source_type` / `signal_config_id`）
+- 工艺参数表、分段工艺库均支持：**下载导入模板** → 填 Excel → **导入**（导入后需点保存表格落库）
+
+### 26.15 2026-09-04 追溯模式 + 工艺多拍编排（决策锁定）
+
+**追溯 `traceMode`（与工艺编排正交）**
+
+| 值 | 含义 |
+|----|------|
+| `Product`（默认） | 现有路子：可匹配/占位创建产品；会话可绑 productId |
+| `WorkOrder` | **禁止创建产品**（含 CreatePlaceholder）；追溯以 workOrderId 为主 |
+
+挂载：工单入口 `work_intake_profiles.trace_mode`；触发规则产品策略 JSON 可带 `traceMode`。
+
+**工艺编排（触发规则一条条动作拼，非入口写死流水线）**
+
+典型顺序：① 写工单信息到设备（**映射必须配齐，否则失败**）→ ② 可读多次信号/握手 → ③ 合成匹配条件（**同键信号优先于工单属性**）→ ④ 下发工艺参数表 / 分段工艺。
+
+实施切片：S1 TraceMode 禁建产品 → S2 WriteWorkOrderInfo → S3 ReadSignals+Compose → S4 会话/追溯挂 ID。
+
+**S1（已落地）**：`TraceModes`；入口 `trace_mode`（SQL `20260904_trace_mode.sql`）；工单模式跳过产品匹配/禁建；规则产品策略 `traceMode` + CreatePlaceholder 拦截；前端入口/触发规则可选。
+
+**S2（已落地）**：规则动作 `WriteWorkOrderInfo`：`mappings[]`（Field/Attribute → signalConfigId）必配，缺映射/缺源值失败；支持 FANUC/西门子信号表解析后批量写入。
+
+**S3（已落地）**：`ReadSignals`（读信号→MatchAttributes）、`ComposeMatchAttributes`（工单属性打底 + 信号同键覆盖）。
+
+**S4（已落地）**：`DownloadProcessSheet` 优先用动作链 `MatchAttributes`；主会话可挂 `work_order_id`（SQL `20260904_session_work_order_id.sql`）；WorkOrder TraceMode 跳过产品获取；动作产出的 productId/workOrderId 回写会话。
+
+---
 

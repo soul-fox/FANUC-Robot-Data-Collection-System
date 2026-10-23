@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using FanucDataCollector.Options;
 using FanucDataCollector.Services.Fanuc;
 using FanucDataCollector.Services.Monitoring;
+using FanucDataCollector.Services.Siemens;
 
 namespace FanucDataCollector.Services
 {
@@ -13,6 +14,7 @@ namespace FanucDataCollector.Services
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly DeviceCollectorFactory _factory;
         private readonly FanucRobotManager _robotManager;
+        private readonly SiemensPlcManager _siemensManager;
         private readonly HealthMetricsService _healthMetrics;
         private readonly ILogger<DeviceCollectionOrchestrator> _logger;
 
@@ -26,12 +28,14 @@ namespace FanucDataCollector.Services
             IServiceScopeFactory scopeFactory,
             DeviceCollectorFactory factory,
             FanucRobotManager robotManager,
+            SiemensPlcManager siemensManager,
             HealthMetricsService healthMetrics,
             ILogger<DeviceCollectionOrchestrator> logger)
         {
             _scopeFactory = scopeFactory;
             _factory = factory;
             _robotManager = robotManager;
+            _siemensManager = siemensManager;
             _healthMetrics = healthMetrics;
             _logger = logger;
         }
@@ -149,7 +153,10 @@ namespace FanucDataCollector.Services
             {
                 configToUse = await configService.GetFanucConfigAsync(device.DeviceName).ConfigureAwait(false);
             }
-            // else if (type == "SIEMENS_S7") ...
+            else if (type == "SIEMENS_S7")
+            {
+                configToUse = await configService.GetSiemensConfigAsync(device.DeviceName).ConfigureAwait(false);
+            }
 
             if (configToUse == null)
             {
@@ -211,6 +218,7 @@ namespace FanucDataCollector.Services
             {
                 // 即使未在跑，也确保断开连接（禁用设备时）
                 _robotManager.Disconnect(deviceName);
+                _siemensManager.Disconnect(deviceName);
                 _healthMetrics.RecordConnectionStateChange(deviceName, false);
                 _logger.LogInformation("设备 {Device} 当前未在采集，已确保断开连接", deviceName);
                 return;
@@ -239,6 +247,7 @@ namespace FanucDataCollector.Services
             }
 
             _robotManager.Disconnect(deviceName);
+            _siemensManager.Disconnect(deviceName);
             _healthMetrics.RecordConnectionStateChange(deviceName, false);
             _logger.LogInformation("设备采集已停止并断开 → {Device}", deviceName);
         }

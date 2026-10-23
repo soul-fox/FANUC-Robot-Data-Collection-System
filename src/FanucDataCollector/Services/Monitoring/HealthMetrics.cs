@@ -27,11 +27,15 @@ namespace FanucDataCollector.Services.Monitoring
         private long _totalPointsCollected;
         private long _totalPointsWritten;
         private long _totalWriteFailures;
+        private long _totalPointsWriteFailed;
 
         public long TotalCollectionCycles => _totalCollectionCycles;
         public long TotalPointsCollected => _totalPointsCollected;
         public long TotalPointsWritten => _totalPointsWritten;
+        /// <summary>写入失败批次数（事件次数）。</summary>
         public long TotalWriteFailures => _totalWriteFailures;
+        /// <summary>写入失败丢失的点数。</summary>
+        public long TotalPointsWriteFailed => _totalPointsWriteFailed;
 
         // ==================== 异常统计 ====================
         private long _totalExceptions;
@@ -48,11 +52,19 @@ namespace FanucDataCollector.Services.Monitoring
         public int ActiveSessionsCount { get; set; }
         public int ActiveRecordingWindowsCount { get; set; }
 
-        // 写入成功率
-        public double WriteSuccessRate =>
-            _totalPointsCollected > 0
-                ? (double)_totalPointsWritten / _totalPointsCollected * 100
-                : 100;
+        /// <summary>
+        /// 写入成功率 = 成功点数 / (成功点数 + 失败点数)。
+        /// 尚无任何写入尝试时返回 null（避免 0/0 显示成 100%）。
+        /// </summary>
+        public double? WriteSuccessRate
+        {
+            get
+            {
+                var attempted = _totalPointsWritten + _totalPointsWriteFailed;
+                if (attempted <= 0) return null;
+                return (double)_totalPointsWritten / attempted * 100;
+            }
+        }
 
         // ==================== 内部方法：原子操作 ====================
 
@@ -84,6 +96,11 @@ namespace FanucDataCollector.Services.Monitoring
         internal void IncrementWriteFailures()
         {
             Interlocked.Increment(ref _totalWriteFailures);
+        }
+
+        internal void AddPointsWriteFailed(long count)
+        {
+            Interlocked.Add(ref _totalPointsWriteFailed, count);
         }
 
         internal void IncrementExceptions()

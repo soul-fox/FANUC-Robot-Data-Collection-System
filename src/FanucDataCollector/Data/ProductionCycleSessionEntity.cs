@@ -66,6 +66,10 @@ namespace FanucDataCollector.Data
         [Column("product_id")]
         public long? ProductId { get; set; }
 
+        /// <summary>工单追溯模式挂载的工单 ID</summary>
+        [Column("work_order_id")]
+        public long? WorkOrderId { get; set; }
+
         /// <summary>
         /// 导航属性：关联的产品实体。此属性用于表示生产周期会话与特定产品之间的关系。它是一个可空的导航属性，允许在需要时访问相关的产品信息。
         /// </summary>

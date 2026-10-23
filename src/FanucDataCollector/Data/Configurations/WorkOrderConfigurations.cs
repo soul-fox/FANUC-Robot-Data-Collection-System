@@ -76,7 +76,8 @@ namespace FanucDataCollector.Data.Configurations
             entity.HasKey(e => e.Id);
             entity.Property(e => e.Id).HasColumnName("id");
             entity.Property(e => e.WorkOrderTypeId).HasColumnName("work_order_type_id");
-            entity.Property(e => e.AttributeKey).HasColumnName("attribute_key").IsRequired().HasMaxLength(100);
+            entity.Property(e => e.AttributeKey).HasColumnName("attribute_key").IsRequired().HasMaxLength(100)
+                .UseCollation("utf8mb4_bin");
             entity.Property(e => e.AttributeName).HasColumnName("attribute_name").IsRequired().HasMaxLength(100);
             entity.Property(e => e.DataType).HasColumnName("data_type").HasMaxLength(50).HasDefaultValue("string");
             entity.Property(e => e.IsRequired).HasColumnName("is_required").HasDefaultValue(false);
@@ -102,6 +103,7 @@ namespace FanucDataCollector.Data.Configurations
             entity.Property(e => e.PlannedQty).HasColumnName("planned_qty").HasPrecision(18, 4).HasDefaultValue(1m);
             entity.Property(e => e.CompletedQty).HasColumnName("completed_qty").HasPrecision(18, 4).HasDefaultValue(0m);
             entity.Property(e => e.ProductTypeId).HasColumnName("product_type_id");
+            entity.Property(e => e.ProductAttributesJson).HasColumnName("product_attributes_json");
             entity.Property(e => e.ProductionLineId).HasColumnName("production_line_id");
             entity.Property(e => e.StationId).HasColumnName("station_id");
             entity.Property(e => e.QueueEligible).HasColumnName("queue_eligible").HasDefaultValue(true);

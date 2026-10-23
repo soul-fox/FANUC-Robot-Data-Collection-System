@@ -349,12 +349,17 @@ namespace FanucDataCollector.Controllers
             if (req.ProductTypeId <= 0)
                 return BadRequest(ApiResponse.Fail("productTypeId 必填", ErrorCodes.InvalidParameter));
 
-            var result = await _download.MatchAsync(req.ProductTypeId, req.Attributes, ct);
+            var result = await _download.MatchAsync(
+                req.ProductTypeId,
+                req.Attributes,
+                req.TemplateRecipeId ?? req.RecipeMatchProfileId,
+                ct);
             return Ok(ApiResponse<object>.Ok(new
             {
                 message = result.Message,
                 recipe = result.Recipe == null ? null : MapRecipeSummary(result.Recipe),
-                candidates = result.Candidates.Select(MapRecipeSummary)
+                candidates = result.Candidates.Select(MapRecipeSummary),
+                templateRecipeId = req.TemplateRecipeId ?? req.RecipeMatchProfileId
             }));
         }
 
@@ -531,6 +536,7 @@ namespace FanucDataCollector.Controllers
             t.TriggerSource,
             t.WorkOrderId,
             t.ProductTypeId,
+            t.DeviceScope,
             t.Status,
             t.FailureStrategy,
             t.Operator,
@@ -560,6 +566,10 @@ namespace FanucDataCollector.Controllers
         {
             public long ProductTypeId { get; set; }
             public Dictionary<string, string>? Attributes { get; set; }
+            /// <summary>工艺模板 ID（取值方案组）</summary>
+            public long? TemplateRecipeId { get; set; }
+            /// <summary>与 TemplateRecipeId 同义（入口字段名）</summary>
+            public long? RecipeMatchProfileId { get; set; }
         }
 
         public class RetryDownloadRequest

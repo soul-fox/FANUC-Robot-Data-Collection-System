@@ -14,17 +14,20 @@ public class Worker : BackgroundService
     private readonly DeviceCollectionOrchestrator _orchestrator;
     private readonly FanucRobotManager _robotManager;
     private readonly EventTriggerEngine _eventTriggerEngine;
+    private readonly QueuedTimeSeriesWriter _timeSeriesWriter;
     private readonly ILogger<Worker> _logger;
 
     public Worker(
         DeviceCollectionOrchestrator orchestrator,
         FanucRobotManager robotManager,
         EventTriggerEngine eventTriggerEngine,
+        QueuedTimeSeriesWriter timeSeriesWriter,
         ILogger<Worker> logger)
     {
         _orchestrator = orchestrator;
         _robotManager = robotManager;
         _eventTriggerEngine = eventTriggerEngine;
+        _timeSeriesWriter = timeSeriesWriter;
         _logger = logger;
     }
 
@@ -93,8 +96,15 @@ public class Worker : BackgroundService
             _logger.LogInformation("  ✅ 所有机器人连接已断开");
 
             _logger.LogInformation("【步骤 3/5】等待 InfluxDB 写入队列清空...");
-            await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
-            _logger.LogInformation("  ✅ InfluxDB 写入队列已处理");
+            try
+            {
+                await _timeSeriesWriter.FlushAsync(cancellationToken).ConfigureAwait(false);
+                _logger.LogInformation("  ✅ InfluxDB 写入队列已处理（剩余约 {Pending} 批）", _timeSeriesWriter.PendingBatches);
+            }
+            catch (Exception flushEx)
+            {
+                _logger.LogWarning(flushEx, "  ⚠️  等待 InfluxDB 队列排空时出现异常");
+            }
 
             _logger.LogInformation("【步骤 4/5】生成最终健康报告...");
             _logger.LogInformation("【步骤 5/5】执行基类清理逻辑...");

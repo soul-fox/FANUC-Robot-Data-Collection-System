@@ -1,9 +1,11 @@
 using FanucDataCollector.Controllers.Models;
 using FanucDataCollector.Data;
 using FanucDataCollector.Data.Entities;
+using FanucDataCollector.Options;
 using FanucDataCollector.Options.Fanuc;
 using FanucDataCollector.Services.Write;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace FanucDataCollector.Services.Recipe
 {
@@ -13,18 +15,25 @@ namespace FanucDataCollector.Services.Recipe
             { "R", "GI", "GO" };
         private static readonly HashSet<string> BoolTypes = new(StringComparer.OrdinalIgnoreCase)
             { "DI", "DO", "UO" };
+        private static readonly HashSet<string> SiemensAreas = new(StringComparer.OrdinalIgnoreCase)
+            { "DB", "I", "Q", "M" };
+        private static readonly HashSet<string> SiemensNumericDataTypes = new(StringComparer.OrdinalIgnoreCase)
+            { "Int", "DInt", "Real" };
 
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly IRobotWriteService _writeService;
+        private readonly ModulesOptions _modules;
         private readonly ILogger<RecipeDownloadService> _logger;
 
         public RecipeDownloadService(
             IServiceScopeFactory scopeFactory,
             IRobotWriteService writeService,
+            IOptions<ModulesOptions> modules,
             ILogger<RecipeDownloadService> logger)
         {
             _scopeFactory = scopeFactory;
             _writeService = writeService;
+            _modules = modules.Value;
             _logger = logger;
         }
 
@@ -34,6 +43,7 @@ namespace FanucDataCollector.Services.Recipe
         public async Task<RecipeMatchResult> MatchAsync(
             long productTypeId,
             IDictionary<string, string>? attributes,
+            long? templateRecipeId = null,
             CancellationToken ct = default)
         {
             using var scope = _scopeFactory.CreateScope();
@@ -45,7 +55,18 @@ namespace FanucDataCollector.Services.Recipe
                 .Where(r => r.Enable && r.ProductTypeId == productTypeId)
                 .ToListAsync(ct);
 
-            // 特定配方：须满足全部匹配条件；通用配方：作为回退（无条件或条件也匹配）
+            if (templateRecipeId.HasValue && templateRecipeId.Value > 0)
+            {
+                var tid = templateRecipeId.Value;
+                recipes = recipes
+                    .Where(r =>
+                        (string.Equals(r.RecipeKind, "Specific", StringComparison.OrdinalIgnoreCase)
+                         && r.ParentRecipeId == tid)
+                        || r.Id == tid)
+                    .ToList();
+            }
+
+            // 特定配方（取值方案）：须满足全部匹配条件；模板作为回退
             var specificMatched = recipes
                 .Where(r => string.Equals(r.RecipeKind, "Specific", StringComparison.OrdinalIgnoreCase))
                 .Where(r => r.MatchConditions.Count == 0 || MatchesAll(r.MatchConditions, attrs))
@@ -66,14 +87,17 @@ namespace FanucDataCollector.Services.Recipe
             // 优先特定，其次通用
             var matched = specificMatched.Concat(templateMatched).ToList();
             var best = matched.FirstOrDefault();
+            var scopeHint = templateRecipeId.HasValue && templateRecipeId.Value > 0
+                ? $"（模板#{templateRecipeId}）"
+                : "";
 
             return new RecipeMatchResult
             {
                 Recipe = best,
                 Candidates = matched,
                 Message = best == null
-                    ? "未匹配到启用的工艺配方（特定或通用）"
-                    : $"匹配到{(string.Equals(best.RecipeKind, "Specific", StringComparison.OrdinalIgnoreCase) ? "特定" : "通用")}配方 {best.Name} (v{best.Version}, priority={best.Priority})"
+                    ? $"未匹配到启用的工艺配方{scopeHint}（取值方案或模板）"
+                    : $"匹配到{(string.Equals(best.RecipeKind, "Specific", StringComparison.OrdinalIgnoreCase) ? "取值方案" : "模板")} {best.Name} (v{best.Version}, priority={best.Priority}){scopeHint}"
             };
         }
 
@@ -81,6 +105,8 @@ namespace FanucDataCollector.Services.Recipe
         {
             var recipe = await ResolveRecipeAsync(req, ct);
             var commands = await BuildPreviewCommandsAsync(recipe.Id, ct);
+            EnforceDeviceScopePolicy(req, commands, preview: true);
+            commands = ApplyDeviceScope(commands, req.DeviceScope);
             return new RecipePreviewResult
             {
                 RecipeId = recipe.Id,
@@ -93,10 +119,18 @@ namespace FanucDataCollector.Services.Recipe
         {
             var recipe = await ResolveRecipeAsync(req, ct);
             var commands = await BuildPreviewCommandsAsync(recipe.Id, ct);
+            EnforceDeviceScopePolicy(req, commands, preview: false);
+            commands = ApplyDeviceScope(commands, req.DeviceScope);
             if (commands.Count == 0)
-                throw new InvalidOperationException("配方无参数项，无法下发");
+            {
+                var scopeHint = string.IsNullOrWhiteSpace(req.DeviceScope)
+                    ? "配方无参数项"
+                    : $"设备范围 [{req.DeviceScope.Trim()}] 下无参数项";
+                throw new InvalidOperationException($"{scopeHint}，无法下发");
+            }
 
             var strategy = NormalizeStrategy(req.FailureStrategy);
+            var deviceScope = string.IsNullOrWhiteSpace(req.DeviceScope) ? null : req.DeviceScope.Trim();
 
             using var scope = _scopeFactory.CreateScope();
             var db = Db(scope);
@@ -107,6 +141,7 @@ namespace FanucDataCollector.Services.Recipe
                 TriggerSource = string.IsNullOrWhiteSpace(req.TriggerSource) ? "manual" : req.TriggerSource.Trim(),
                 WorkOrderId = req.WorkOrderId,
                 ProductTypeId = recipe.ProductTypeId,
+                DeviceScope = deviceScope,
                 Status = "Running",
                 FailureStrategy = strategy,
                 Operator = req.Operator,
@@ -297,11 +332,27 @@ namespace FanucDataCollector.Services.Recipe
             if (old.RecipeId == null)
                 throw new InvalidOperationException("原任务无配方 ID，无法重试");
 
+            // 旧任务未存 DeviceScope 时，从明细设备推断（单设备则回填，多设备保持全量并走策略）
+            var deviceScope = old.DeviceScope;
+            if (string.IsNullOrWhiteSpace(deviceScope) && old.Items != null)
+            {
+                var devices = old.Items
+                    .Select(i => i.DeviceName)
+                    .Where(n => !string.IsNullOrWhiteSpace(n))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                if (devices.Count == 1)
+                    deviceScope = devices[0];
+            }
+
             return await DownloadAsync(new RecipeDownloadRequest
             {
                 RecipeId = old.RecipeId,
                 WorkOrderId = old.WorkOrderId,
                 ProductTypeId = old.ProductTypeId,
+                DeviceScope = deviceScope,
+                // 原任务有范围则重试必须保持；无范围则尊重全局 Require 开关
+                RequireDeviceScope = !string.IsNullOrWhiteSpace(deviceScope) ? true : null,
                 TriggerSource = "retry",
                 FailureStrategy = old.FailureStrategy,
                 Operator = @operator ?? old.Operator,
@@ -326,8 +377,35 @@ namespace FanucDataCollector.Services.Recipe
             if (!req.ProductTypeId.HasValue || req.ProductTypeId.Value <= 0)
                 throw new InvalidOperationException("请指定 recipeId 或 productTypeId");
 
-            var match = await MatchAsync(req.ProductTypeId.Value, req.Attributes, ct);
+            var match = await MatchAsync(req.ProductTypeId.Value, req.Attributes, req.TemplateRecipeId, ct);
             return match.Recipe ?? throw new InvalidOperationException(match.Message ?? "未匹配到配方");
+        }
+
+        private void EnforceDeviceScopePolicy(
+            RecipeDownloadRequest req,
+            List<RecipePreviewCommand> commands,
+            bool preview)
+        {
+            var require = req.RequireDeviceScope ?? _modules.RecipeRequireDeviceScope;
+            var hasScope = !string.IsNullOrWhiteSpace(req.DeviceScope);
+            if (require && !hasScope)
+            {
+                throw new InvalidOperationException(
+                    "已启用「强制设备范围」，禁止全量下发。请指定 deviceScope，或经工单入口/触发动作携带设备范围。");
+            }
+
+            var deviceCount = commands
+                .Select(c => c.DeviceName)
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Count();
+
+            if (!hasScope && deviceCount > 1)
+            {
+                _logger.LogWarning(
+                    "【工艺下发】未指定 DeviceScope，将{Action} {Count} 台设备（旧全量行为）。建议配置入口设备范围或 Modules.RecipeRequireDeviceScope=true",
+                    preview ? "预览" : "写入", deviceCount);
+            }
         }
 
         private async Task<List<RecipePreviewCommand>> BuildPreviewCommandsAsync(long recipeId, CancellationToken ct)
@@ -357,13 +435,23 @@ namespace FanucDataCollector.Services.Recipe
                 .Select(p => p.SignalConfigId!.Value)
                 .Distinct()
                 .ToList();
-            var signals = signalIds.Count == 0
+            var fanucSignals = signalIds.Count == 0
                 ? new Dictionary<long, FanucSignalConfig>()
                 : await db.SignalFanucConfigs.AsNoTracking()
                     .Where(s => signalIds.Contains(s.Id))
                     .ToDictionaryAsync(s => s.Id, ct);
 
-            var deviceIds = signals.Values.Select(s => s.DeviceConfigId).Distinct().ToList();
+            var remainingIds = signalIds.Where(id => !fanucSignals.ContainsKey(id)).ToList();
+            var siemensSignals = remainingIds.Count == 0
+                ? new Dictionary<long, Options.Siemens.SiemensSignalConfig>()
+                : await db.SignalSiemensConfigs.AsNoTracking()
+                    .Where(s => remainingIds.Contains(s.Id))
+                    .ToDictionaryAsync(s => s.Id, ct);
+
+            var deviceIds = fanucSignals.Values.Select(s => s.DeviceConfigId)
+                .Concat(siemensSignals.Values.Select(s => s.DeviceConfigId))
+                .Distinct()
+                .ToList();
             var devicesById = deviceIds.Count == 0
                 ? new Dictionary<long, Options.DeviceConfigDto>()
                 : await db.DeviceConfigs.AsNoTracking()
@@ -389,48 +477,88 @@ namespace FanucDataCollector.Services.Recipe
             {
                 if (p.SignalConfigId.HasValue && p.SignalConfigId.Value > 0)
                 {
-                    if (!signals.TryGetValue(p.SignalConfigId.Value, out var sig))
+                    if (fanucSignals.TryGetValue(p.SignalConfigId.Value, out var sig))
                     {
-                        list.Add(new RecipePreviewCommand
+                        if (!devicesById.TryGetValue(sig.DeviceConfigId, out var device))
                         {
-                            SignalConfigId = p.SignalConfigId,
-                            ValueText = p.ValueText,
-                            FromSignalConfig = true,
-                            Resolvable = false,
-                            Message = "信号配置不存在"
-                        });
-                        continue;
-                    }
+                            list.Add(new RecipePreviewCommand
+                            {
+                                SignalConfigId = p.SignalConfigId,
+                                SignalName = p.SignalLabel ?? sig.SignalName,
+                                AddressType = sig.AddressType,
+                                Address = sig.Address,
+                                ValueText = p.ValueText,
+                                FromSignalConfig = true,
+                                Resolvable = false,
+                                Message = "信号关联设备不存在"
+                            });
+                            continue;
+                        }
 
-                    if (!devicesById.TryGetValue(sig.DeviceConfigId, out var device))
-                    {
+                        var ok = IsSupportedAddressType(sig.AddressType, device.DeviceType, null);
                         list.Add(new RecipePreviewCommand
                         {
                             SignalConfigId = p.SignalConfigId,
                             SignalName = p.SignalLabel ?? sig.SignalName,
+                            DeviceName = device.DeviceName,
+                            DeviceType = device.DeviceType,
                             AddressType = sig.AddressType,
                             Address = sig.Address,
                             ValueText = p.ValueText,
                             FromSignalConfig = true,
-                            Resolvable = false,
-                            Message = "信号关联设备不存在"
+                            Resolvable = ok,
+                            Message = ok ? null : $"地址类型 {sig.AddressType} 暂不支持工艺下发"
                         });
                         continue;
                     }
 
-                    var ok = IsSupportedAddressType(sig.AddressType);
+                    if (siemensSignals.TryGetValue(p.SignalConfigId.Value, out var s7))
+                    {
+                        if (!devicesById.TryGetValue(s7.DeviceConfigId, out var device))
+                        {
+                            list.Add(new RecipePreviewCommand
+                            {
+                                SignalConfigId = p.SignalConfigId,
+                                SignalName = p.SignalLabel ?? s7.SignalName,
+                                AddressType = s7.AddressType,
+                                Address = s7.StartByte,
+                                ValueText = p.ValueText,
+                                FromSignalConfig = true,
+                                Resolvable = false,
+                                Message = "信号关联设备不存在"
+                            });
+                            continue;
+                        }
+
+                        var ok = IsSupportedAddressType(s7.AddressType, device.DeviceType, s7.DataType);
+                        list.Add(new RecipePreviewCommand
+                        {
+                            SignalConfigId = p.SignalConfigId,
+                            SignalName = p.SignalLabel ?? s7.SignalName,
+                            DeviceName = device.DeviceName,
+                            DeviceType = device.DeviceType,
+                            AddressType = s7.AddressType,
+                            Address = s7.StartByte,
+                            DbNumber = s7.DbNumber,
+                            StartByte = s7.StartByte,
+                            Bit = s7.Bit,
+                            DataType = s7.DataType,
+                            AddressRaw = DeviceSignalMapper.BuildSiemensAddressRaw(s7),
+                            ValueText = p.ValueText,
+                            FromSignalConfig = true,
+                            Resolvable = ok,
+                            Message = ok ? null : $"西门子地址 {s7.AddressType}/{s7.DataType} 暂不支持工艺下发"
+                        });
+                        continue;
+                    }
+
                     list.Add(new RecipePreviewCommand
                     {
                         SignalConfigId = p.SignalConfigId,
-                        SignalName = p.SignalLabel ?? sig.SignalName,
-                        DeviceName = device.DeviceName,
-                        DeviceType = device.DeviceType,
-                        AddressType = sig.AddressType,
-                        Address = sig.Address,
                         ValueText = p.ValueText,
                         FromSignalConfig = true,
-                        Resolvable = ok,
-                        Message = ok ? null : $"地址类型 {sig.AddressType} 暂不支持工艺下发（MVP 支持 R/GI/GO/DI/DO/UO）"
+                        Resolvable = false,
+                        Message = "信号配置不存在"
                     });
                     continue;
                 }
@@ -438,7 +566,7 @@ namespace FanucDataCollector.Services.Recipe
                 var deviceName = p.DeviceName?.Trim() ?? string.Empty;
                 var addressType = p.AddressType?.Trim() ?? string.Empty;
                 var address = p.Address ?? 0;
-                if (string.IsNullOrEmpty(deviceName) || string.IsNullOrEmpty(addressType) || address <= 0)
+                if (string.IsNullOrEmpty(deviceName) || string.IsNullOrEmpty(addressType))
                 {
                     list.Add(new RecipePreviewCommand
                     {
@@ -449,7 +577,7 @@ namespace FanucDataCollector.Services.Recipe
                         ValueText = p.ValueText,
                         FromSignalConfig = false,
                         Resolvable = false,
-                        Message = "自定义参数缺少设备名/地址类型/地址"
+                        Message = "自定义参数缺少设备名/地址类型"
                     });
                     continue;
                 }
@@ -470,7 +598,16 @@ namespace FanucDataCollector.Services.Recipe
                     continue;
                 }
 
-                var customOk = IsSupportedAddressType(addressType);
+                var customOk = IsSupportedAddressType(addressType, customDevice.DeviceType, null);
+                if (string.Equals(customDevice.DeviceType, "SIEMENS_S7", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (address < 0) customOk = false;
+                }
+                else if (address <= 0)
+                {
+                    customOk = false;
+                }
+
                 list.Add(new RecipePreviewCommand
                 {
                     SignalName = p.SignalLabel ?? $"{addressType}[{address}]",
@@ -478,10 +615,11 @@ namespace FanucDataCollector.Services.Recipe
                     DeviceType = customDevice.DeviceType,
                     AddressType = addressType.ToUpperInvariant(),
                     Address = address,
+                    StartByte = address,
                     ValueText = p.ValueText,
                     FromSignalConfig = false,
                     Resolvable = customOk,
-                    Message = customOk ? null : $"地址类型 {addressType} 暂不支持工艺下发（MVP 支持 R/GI/GO/DI/DO/UO）"
+                    Message = customOk ? null : $"地址类型 {addressType} 暂不支持工艺下发"
                 });
             }
 
@@ -524,8 +662,29 @@ namespace FanucDataCollector.Services.Recipe
         private static string NormalizeStrategy(string? strategy) =>
             string.Equals(strategy, "Interlock", StringComparison.OrdinalIgnoreCase) ? "Interlock" : "AlarmOnly";
 
-        private static bool IsSupportedAddressType(string addressType) =>
-            NumericTypes.Contains(addressType) || BoolTypes.Contains(addressType);
+        /// <summary>按设备名过滤预览/下发命令；空 scope 表示不过滤。</summary>
+        private static List<RecipePreviewCommand> ApplyDeviceScope(List<RecipePreviewCommand> commands, string? deviceScope)
+        {
+            if (string.IsNullOrWhiteSpace(deviceScope)) return commands;
+            var scope = deviceScope.Trim();
+            return commands
+                .Where(c => string.Equals(c.DeviceName, scope, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+        }
+
+        private static bool IsSupportedAddressType(string addressType, string? deviceType = null, string? dataType = null)
+        {
+            if (string.Equals(deviceType, "SIEMENS_S7", StringComparison.OrdinalIgnoreCase)
+                || SiemensAreas.Contains(addressType))
+            {
+                if (!SiemensAreas.Contains(addressType)) return false;
+                if (string.IsNullOrWhiteSpace(dataType)) return true;
+                return string.Equals(dataType, "Bool", StringComparison.OrdinalIgnoreCase)
+                       || SiemensNumericDataTypes.Contains(dataType);
+            }
+
+            return NumericTypes.Contains(addressType) || BoolTypes.Contains(addressType);
+        }
 
         private static bool TryBuildWriteItem(RecipeDownloadTaskItem item, out RobotWriteItemRequest req, out string error)
         {
@@ -537,6 +696,29 @@ namespace FanucDataCollector.Services.Recipe
             };
             error = string.Empty;
             var value = item.IntendedValue?.Trim() ?? string.Empty;
+            var isSiemens = string.Equals(item.DeviceType, "SIEMENS_S7", StringComparison.OrdinalIgnoreCase)
+                            || SiemensAreas.Contains(item.AddressType);
+
+            if (isSiemens)
+            {
+                req.StartByte = item.Address;
+                req.Address = item.Address;
+                // 无 DataType 时按值推断；绑定信号时写入服务会用白名单补全
+                if (bool.TryParse(value, out var b) || value is "1" or "0")
+                {
+                    req.DataType = "Bool";
+                    req.BoolValue = value is "1" || (bool.TryParse(value, out var bb) && bb);
+                    return true;
+                }
+                if (!double.TryParse(value, out var num))
+                {
+                    error = $"西门子数值解析失败: {value}";
+                    return false;
+                }
+                req.DataType = "Real";
+                req.Value = num;
+                return true;
+            }
 
             if (NumericTypes.Contains(item.AddressType))
             {

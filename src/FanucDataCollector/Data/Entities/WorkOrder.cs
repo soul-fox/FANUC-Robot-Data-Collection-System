@@ -15,6 +15,8 @@ namespace FanucDataCollector.Data.Entities
         public decimal CompletedQty { get; set; }
         /// <summary>待产产品类型（工艺匹配用，可选）</summary>
         public long? ProductTypeId { get; set; }
+        /// <summary>产品侧属性 JSON（导入混用产品属性时落库，与工单属性分袋）</summary>
+        public string? ProductAttributesJson { get; set; }
         public long? ProductionLineId { get; set; }
         public long? StationId { get; set; }
         /// <summary>是否进入开工队列（计划规则筛选后）</summary>

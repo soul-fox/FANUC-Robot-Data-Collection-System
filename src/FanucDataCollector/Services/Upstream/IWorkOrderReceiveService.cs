@@ -23,8 +23,12 @@ namespace FanucDataCollector.Services.Upstream
         public DateTime? PlannedStart { get; set; }
         public DateTime? PlannedEnd { get; set; }
         public Dictionary<string, string>? Attributes { get; set; }
+        /// <summary>产品侧属性（与工单属性分袋；工艺匹配时与工单属性合并）</summary>
+        public Dictionary<string, string>? ProductAttributes { get; set; }
         /// <summary>收单后自动工艺下发（需 Modules.Recipe）</summary>
         public bool AutoDownloadRecipe { get; set; }
+        /// <summary>自动下发时的设备范围；空=全量（多设备建议走 receive-via-intake）</summary>
+        public string? DeviceScope { get; set; }
         /// <summary>收单后自动开工（需 Modules.WorkOrder；可再联动下发）</summary>
         public bool AutoStart { get; set; }
         /// <summary>AlarmOnly / Interlock</summary>

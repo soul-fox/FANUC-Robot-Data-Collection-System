@@ -22,6 +22,23 @@ namespace FanucDataCollector.Services.Events.Actions
             });
         }
 
+        /// <summary>
+        /// 解析目标设备名：动作上的 deviceName/deviceScope 若为空字符串，回退到触发上下文设备。
+        /// （Resolve 对空模板返回 ""，不能用 ?? 串联。）
+        /// </summary>
+        public static string ResolveDeviceName(
+            TriggerActionContext context,
+            TriggerRuleAction action,
+            params string?[] preferred)
+        {
+            foreach (var raw in preferred)
+            {
+                var s = Resolve(raw, context, action)?.Trim();
+                if (!string.IsNullOrEmpty(s)) return s;
+            }
+            return context.DeviceName?.Trim() ?? string.Empty;
+        }
+
         public static long? ResolveLong(string? template, TriggerActionContext context, TriggerRuleAction? action = null)
         {
             var s = Resolve(template, context, action)?.Trim();
@@ -72,6 +89,7 @@ namespace FanucDataCollector.Services.Events.Actions
                 {
                     "devicename" => context.DeviceName,
                     "signalname" => context.SignalName,
+                    "signalvalue" => context.SignalValue,
                     "productid" => context.ProductId?.ToString(CultureInfo.InvariantCulture),
                     "sessionid" => context.SessionId,
                     "workorderid" => context.WorkOrderId?.ToString(CultureInfo.InvariantCulture),

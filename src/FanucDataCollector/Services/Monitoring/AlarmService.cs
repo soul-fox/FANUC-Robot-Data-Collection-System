@@ -35,14 +35,64 @@ namespace FanucDataCollector.Services.Monitoring
         }
 
         /// <summary>
-        /// 记录报警快照到数据库并 SignalR 推送
+        /// 记录报警快照到数据库并 SignalR 推送（记录窗口内）
         /// </summary>
-        public async Task RecordAlarmSnapshotAsync(
+        public Task RecordAlarmSnapshotAsync(
             EventTriggerEngine.RecordingWindow window,
             FanucSignalConfig signal,
             double currentValue,
             double latchedThreshold,
             AlarmConfiguration alarmConfig)
+            => RecordAlarmSnapshotCoreAsync(
+                window.DeviceName,
+                window.DeviceType,
+                signal.Id,
+                signal.SignalName,
+                currentValue,
+                latchedThreshold,
+                alarmConfig,
+                window.SessionId,
+                window.SnapshotId,
+                window.ProductId);
+
+        /// <summary>
+        /// 始终监控报警（如 Bool 位报警，无记录窗口）
+        /// </summary>
+        public Task RecordContinuousAlarmAsync(
+            string deviceName,
+            string deviceType,
+            long signalConfigId,
+            string signalName,
+            double currentValue,
+            AlarmConfiguration alarmConfig)
+        {
+            var threshold = string.Equals(alarmConfig.Condition, "BoolFalse", StringComparison.OrdinalIgnoreCase)
+                ? 0.0
+                : 1.0;
+            return RecordAlarmSnapshotCoreAsync(
+                deviceName,
+                deviceType,
+                signalConfigId,
+                signalName,
+                currentValue,
+                threshold,
+                alarmConfig,
+                sessionId: string.Empty,
+                recordingWindowId: null,
+                productId: null);
+        }
+
+        private async Task RecordAlarmSnapshotCoreAsync(
+            string deviceName,
+            string? deviceType,
+            long signalConfigId,
+            string signalName,
+            double currentValue,
+            double latchedThreshold,
+            AlarmConfiguration alarmConfig,
+            string? sessionId,
+            long? recordingWindowId,
+            long? productId)
         {
             try
             {
@@ -50,11 +100,18 @@ namespace FanucDataCollector.Services.Monitoring
                 var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
 
                 var severity = DetermineSeverity(currentValue, latchedThreshold, alarmConfig.Condition);
+                var alarmText = BuildAlarmDisplayText(signalName, currentValue, latchedThreshold, alarmConfig);
+                var isBool = EventTriggerEngine.IsBoolAlarmCondition(alarmConfig.Condition);
+                var alarmType = isBool
+                    ? "BoolSignal"
+                    : alarmConfig.ThresholdSourceType == "FromSignal"
+                        ? "DynamicThreshold"
+                        : "StaticThreshold";
 
                 var snapshotData = new Dictionary<string, object?>
                 {
-                    ["MonitoredSignal"] = signal.SignalName,
-                    ["MonitoredSignalConfigId"] = signal.Id,
+                    ["MonitoredSignal"] = signalName,
+                    ["MonitoredSignalConfigId"] = signalConfigId,
                     ["CurrentValue"] = currentValue,
                     ["LatchedThreshold"] = latchedThreshold,
                     ["Condition"] = alarmConfig.Condition,
@@ -67,29 +124,28 @@ namespace FanucDataCollector.Services.Monitoring
                     ["ThresholdOffsetMode"] = alarmConfig.ThresholdOffsetMode,
                     ["ThresholdSourceSignalConfigId"] = alarmConfig.ThresholdSourceSignalConfigId,
                     ["AlarmTime"] = DateTime.UtcNow,
-                    ["DeviceName"] = window.DeviceName,
-                    ["RecordingWindowSnapshotId"] = window.SnapshotId,
-                    ["SessionId"] = window.SessionId,
+                    ["DeviceName"] = deviceName,
+                    ["RecordingWindowSnapshotId"] = recordingWindowId,
+                    ["SessionId"] = sessionId ?? string.Empty,
                     ["Description"] = alarmConfig.Description,
+                    ["Message"] = alarmText,
                     ["Severity"] = severity,
                     ["IsConfirmed"] = false,
-                    ["AlarmType"] = alarmConfig.ThresholdSourceType == "FromSignal"
-                        ? "DynamicThreshold"
-                        : "StaticThreshold"
+                    ["AlarmType"] = alarmType
                 };
 
                 var snapshot = new EventSnapshotEntity
                 {
-                    SessionId = window.SessionId,
-                    DeviceType = string.IsNullOrWhiteSpace(window.DeviceType) ? "Unknown" : window.DeviceType,
-                    SignalConfigId = signal.Id,
+                    SessionId = sessionId ?? string.Empty,
+                    DeviceType = string.IsNullOrWhiteSpace(deviceType) ? "Unknown" : deviceType,
+                    SignalConfigId = signalConfigId,
                     SnapshotType = "Instant",
                     EventType = "Alarm",
-                    TriggerSignalName = signal.SignalName,
+                    TriggerSignalName = signalName,
                     StartTimestamp = DateTime.UtcNow,
                     SnapshotData = JsonSerializer.Serialize(snapshotData),
-                    Description = $"报警: {signal.SignalName} = {currentValue:F2}, 阈值 = {latchedThreshold:F2} ({alarmConfig.Condition})",
-                    ProductId = window.ProductId,
+                    Description = alarmText,
+                    ProductId = productId,
                     CreatedAt = DateTime.UtcNow
                 };
 
@@ -97,23 +153,23 @@ namespace FanucDataCollector.Services.Monitoring
                 await dbContext.SaveChangesAsync();
 
                 _logger.LogWarning(
-                    "【报警记录】Device={Device}, Signal={Signal}, Value={Value:F2}, Threshold={Threshold:F2}, Condition={Condition}",
-                    window.DeviceName, signal.SignalName, currentValue, latchedThreshold, alarmConfig.Condition);
+                    "【报警记录】Device={Device}, Signal={Signal}, Value={Value:F2}, Threshold={Threshold:F2}, Condition={Condition}, Text={Text}",
+                    deviceName, signalName, currentValue, latchedThreshold, alarmConfig.Condition, alarmText);
 
                 var alarmEvent = new AlarmEventDto
                 {
                     Id = snapshot.Id,
-                    DeviceName = window.DeviceName,
-                    SignalName = signal.SignalName,
+                    DeviceName = deviceName,
+                    SignalName = signalName,
                     CurrentValue = currentValue,
                     Threshold = latchedThreshold,
                     Condition = alarmConfig.Condition,
                     IsDynamic = alarmConfig.ThresholdSourceType == "FromSignal",
                     AlarmTime = DateTime.UtcNow,
-                    SessionId = window.SessionId,
-                    RecordingWindowId = window.SnapshotId,
+                    SessionId = sessionId ?? string.Empty,
+                    RecordingWindowId = recordingWindowId ?? 0,
                     Severity = severity,
-                    Description = alarmConfig.Description
+                    Description = alarmText
                 };
 
                 await _hubContext.Clients.All.ReceiveAlarm(alarmEvent);
@@ -123,6 +179,26 @@ namespace FanucDataCollector.Services.Monitoring
             {
                 _logger.LogError(ex, "记录报警快照失败");
             }
+        }
+
+        private static string BuildAlarmDisplayText(
+            string signalName,
+            double currentValue,
+            double latchedThreshold,
+            AlarmConfiguration alarmConfig)
+        {
+            if (!string.IsNullOrWhiteSpace(alarmConfig.Description))
+                return alarmConfig.Description.Trim();
+
+            if (EventTriggerEngine.IsBoolAlarmCondition(alarmConfig.Condition))
+            {
+                var state = string.Equals(alarmConfig.Condition, "BoolTrue", StringComparison.OrdinalIgnoreCase)
+                    ? "为真(ON)"
+                    : "为假(OFF)";
+                return $"{signalName} {state}";
+            }
+
+            return $"报警: {signalName} = {currentValue:F2}, 阈值 = {latchedThreshold:F2} ({alarmConfig.Condition})";
         }
 
         public async Task<List<AlarmApiDto>> GetRealtimeAlarmsAsync(int limit = 50)
@@ -576,6 +652,9 @@ from(bucket: ""{bucket}"")
 
         private string DetermineSeverity(double currentValue, double threshold, string condition)
         {
+            if (EventTriggerEngine.IsBoolAlarmCondition(condition))
+                return "High";
+
             var deviation = Math.Abs(currentValue - threshold);
             var percentage = threshold != 0 ? (deviation / Math.Abs(threshold)) * 100 : 100;
 

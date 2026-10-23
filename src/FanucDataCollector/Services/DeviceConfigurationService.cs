@@ -1,11 +1,7 @@
 ﻿using FanucDataCollector.Data;
 using FanucDataCollector.Options;
 using FanucDataCollector.Options.Fanuc;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
+using FanucDataCollector.Options.Siemens;
 using Microsoft.EntityFrameworkCore;
 
 namespace FanucDataCollector.Services
@@ -26,9 +22,6 @@ namespace FanucDataCollector.Services
                 .ToListAsync();
         }
 
-        /// <summary>
-        /// 获取指定发那科设备的完整配置（包含信号地址表）
-        /// </summary>
         public async Task<FanucConfig?> GetFanucConfigAsync(string deviceName)
         {
             var device = await _dbContext.DeviceConfigs
@@ -44,24 +37,44 @@ namespace FanucDataCollector.Services
 
             return new FanucConfig
             {
+                Id = device.Id,
                 DeviceType = device.DeviceType,
                 DeviceName = device.DeviceName,
                 Enable = device.Enable,
                 PollingIntervalMs = device.PollingIntervalMs,
                 Ip = device.Ip,
                 Port = device.Port,
+                Rack = device.Rack,
+                Slot = device.Slot,
                 Signals = signals
             };
         }
 
-        /// <summary>
-        /// 提前占位，暂时不支持西门子设备
-        /// </summary>
-        /// <param name="deviceName"></param>
-        /// <returns></returns>
-        public async Task<FanucConfig?> GetSiemensConfigAsync(string deviceName)
+        public async Task<SiemensConfig?> GetSiemensConfigAsync(string deviceName)
         {
-            return null;
+            var device = await _dbContext.DeviceConfigs
+                .FirstOrDefaultAsync(x => x.DeviceType == "SIEMENS_S7" &&
+                                          x.DeviceName == deviceName &&
+                                          x.Enable);
+            if (device == null) return null;
+
+            var signals = await _dbContext.SignalSiemensConfigs
+                .Where(x => x.DeviceConfigId == device.Id && x.Enable)
+                .ToListAsync();
+
+            return new SiemensConfig
+            {
+                Id = device.Id,
+                DeviceType = device.DeviceType,
+                DeviceName = device.DeviceName,
+                Enable = device.Enable,
+                PollingIntervalMs = device.PollingIntervalMs,
+                Ip = device.Ip,
+                Port = device.Port > 0 ? device.Port : 102,
+                Rack = device.Rack ?? 0,
+                Slot = device.Slot ?? 1,
+                Signals = signals
+            };
         }
     }
 }

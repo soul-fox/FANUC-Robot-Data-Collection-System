@@ -2,6 +2,7 @@
 using FanucDataCollector.Data.Entities;
 using FanucDataCollector.Options;
 using FanucDataCollector.Options.Fanuc;
+using FanucDataCollector.Options.Siemens;
 using Microsoft.EntityFrameworkCore;
 using System;
 using System.Collections.Generic;
@@ -24,8 +25,8 @@ namespace FanucDataCollector.Data
         // 发那科信号地址表（设备专用）
         public DbSet<FanucSignalConfig> SignalFanucConfigs { get; set; }
 
-        // 后面加西门子时可以继续添加：
-        // public DbSet<SiemensSignalConfig> SignalSiemensConfigs { get; set; }
+        // 西门子 S7 信号地址表
+        public DbSet<SiemensSignalConfig> SignalSiemensConfigs { get; set; }
 
         //新增触发规则表（通用）
         public DbSet<TriggerRuleEntity> TriggerRules { get; set; }
@@ -60,6 +61,49 @@ namespace FanucDataCollector.Data
         public DbSet<WorkOrderPlanProfile> WorkOrderPlanProfiles { get; set; }
         public DbSet<WorkOrderPlanFilter> WorkOrderPlanFilters { get; set; }
         public DbSet<WorkOrderPlanSortKey> WorkOrderPlanSortKeys { get; set; }
+        public DbSet<WorkOrderImportProfile> WorkOrderImportProfiles { get; set; }
+        public DbSet<ProductMatchProfile> ProductMatchProfiles { get; set; }
+        public DbSet<ProductMatchRule> ProductMatchRules { get; set; }
+        public DbSet<WorkIntakeProfile> WorkIntakeProfiles { get; set; }
+
+        // 工艺参数表（按设备表格主路径）
+        public DbSet<ProcessSheet> ProcessSheets { get; set; }
+        public DbSet<ProcessSheetColumn> ProcessSheetColumns { get; set; }
+        public DbSet<ProcessSheetConditionColumn> ProcessSheetConditionColumns { get; set; }
+        public DbSet<ProcessSheetRow> ProcessSheetRows { get; set; }
+        public DbSet<ProcessSheetRowCondition> ProcessSheetRowConditions { get; set; }
+        public DbSet<ProcessSheetCell> ProcessSheetCells { get; set; }
+
+        // 分段工艺库（库2）
+        public DbSet<SegmentProcessLibrary> SegmentProcessLibraries { get; set; }
+        public DbSet<SegmentProcessColumn> SegmentProcessColumns { get; set; }
+        public DbSet<SegmentProcessWriteGroup> SegmentProcessWriteGroups { get; set; }
+        public DbSet<SegmentProcessRow> SegmentProcessRows { get; set; }
+        public DbSet<SegmentProcessRowCondition> SegmentProcessRowConditions { get; set; }
+        public DbSet<SegmentProcessCell> SegmentProcessCells { get; set; }
+        public DbSet<SegmentProcessSession> SegmentProcessSessions { get; set; }
+
+        // 中间表（Lookup 补全）
+        public DbSet<LookupTable> LookupTables { get; set; }
+        public DbSet<LookupTableColumn> LookupTableColumns { get; set; }
+        public DbSet<LookupTableRow> LookupTableRows { get; set; }
+        public DbSet<LookupTableCell> LookupTableCells { get; set; }
+
+        // 子前端（线边定制布局）
+        public DbSet<SubFrontend> SubFrontends { get; set; }
+        public DbSet<SubFrontendWidgetState> SubFrontendWidgetStates { get; set; }
+
+        // 数据大屏
+        public DbSet<BigScreen> BigScreens { get; set; }
+        public DbSet<ProductionStatDaily> ProductionStatDailies { get; set; }
+        public DbSet<BigScreenInspectionRecord> BigScreenInspectionRecords { get; set; }
+        public DbSet<BigScreenActionLog> BigScreenActionLogs { get; set; }
+        public DbSet<BigScreenWidgetState> BigScreenWidgetStates { get; set; }
+        public DbSet<BigScreenWidgetValueDaily> BigScreenWidgetValueDailies { get; set; }
+        public DbSet<BigScreenMaintenanceRecord> BigScreenMaintenanceRecords { get; set; }
+        public DbSet<BigScreenRecordSession> BigScreenRecordSessions { get; set; }
+        public DbSet<BigScreenRecordSample> BigScreenRecordSamples { get; set; }
+        public DbSet<BigScreenProductionCycle> BigScreenProductionCycles { get; set; }
 
         // 阶段2：工艺配方 + 下发审计
         public DbSet<ProcessRecipe> ProcessRecipes { get; set; }

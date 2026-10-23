@@ -19,5 +19,10 @@ namespace FanucDataCollector.Options
         // 通用连接参数
         public string Ip { get; set; } = string.Empty;
         public int Port { get; set; } = 0;
+
+        /// <summary>西门子 S7 机架号（仅 SIEMENS_S7 使用）</summary>
+        public int? Rack { get; set; }
+        /// <summary>西门子 S7 槽号（仅 SIEMENS_S7 使用）</summary>
+        public int? Slot { get; set; }
     }
 }

@@ -74,12 +74,17 @@ namespace FanucDataCollector.Services.Events.Actions.Handlers
                 return;
             }
 
+            var deviceScope = ActionTemplateResolver.Resolve(action.DeviceScope, context, action);
+            if (string.IsNullOrWhiteSpace(deviceScope))
+                deviceScope = context.Vars.TryGetValue("deviceScope", out var ds) ? ds : null;
+
             var task = await download.DownloadAsync(new RecipeDownloadRequest
             {
                 RecipeId = action.RecipeId,
                 ProductTypeId = productTypeId,
                 Attributes = attrs,
                 WorkOrderId = workOrderId,
+                DeviceScope = string.IsNullOrWhiteSpace(deviceScope) ? null : deviceScope,
                 TriggerSource = $"trigger_rule:{context.Rule.Id}",
                 FailureStrategy = string.IsNullOrWhiteSpace(action.FailureStrategy) ? "AlarmOnly" : action.FailureStrategy,
                 Operator = action.Operator ?? "trigger_rule",

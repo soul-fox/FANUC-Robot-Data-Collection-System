@@ -20,5 +20,8 @@ namespace FanucDataCollector.Services.TimeSeries
         public int BatchSize { get; set; } = 100;
         public int FlushIntervalMs { get; set; } = 1000;
         public int MaxRetries { get; set; } = 3;
+
+        /// <summary>异步写入队列容量（批次数）。队列满时入队短超时失败，避免拖死采集环。</summary>
+        public int QueueCapacity { get; set; } = 128;
     }
 }

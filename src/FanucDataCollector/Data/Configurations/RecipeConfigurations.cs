@@ -84,6 +84,7 @@ namespace FanucDataCollector.Data.Configurations
             entity.Property(e => e.TriggerSource).HasColumnName("trigger_source").HasMaxLength(50).HasDefaultValue("manual");
             entity.Property(e => e.WorkOrderId).HasColumnName("work_order_id");
             entity.Property(e => e.ProductTypeId).HasColumnName("product_type_id");
+            entity.Property(e => e.DeviceScope).HasColumnName("device_scope").HasMaxLength(100);
             entity.Property(e => e.Status).HasColumnName("status").HasMaxLength(50).HasDefaultValue("Pending");
             entity.Property(e => e.FailureStrategy).HasColumnName("failure_strategy").HasMaxLength(50).HasDefaultValue("AlarmOnly");
             entity.Property(e => e.Operator).HasColumnName("operator").HasMaxLength(64);

@@ -10,7 +10,10 @@ namespace FanucDataCollector.Options
         /// <summary>单设备同时排队中的最大写请求数；满则明确失败 WRITE_QUEUE_FULL，不丢包。</summary>
         public int MaxPendingPerDevice { get; set; } = 8;
 
-        /// <summary>单次批量最多命令条数。</summary>
+        /// <summary>
+        /// 单次调用内部拆批时每片最多条数；超过则自动拆成多批顺序写入（工艺表大包场景）。
+        /// API 单次提交仍受此值约束的「每片」大小，总条数不再硬拒。
+        /// </summary>
         public int MaxCommandsPerBatch { get; set; } = 50;
 
         /// <summary>单次写入（整批）默认超时毫秒。</summary>

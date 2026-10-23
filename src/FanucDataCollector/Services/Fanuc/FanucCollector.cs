@@ -76,6 +76,9 @@ namespace FanucDataCollector.Services.Fanuc
             _logger.LogInformation(LogEvents.ServiceStarted,
                 "启动 FANUC 采集器: {DeviceName}", config.DeviceName);
 
+            // 启用/热启动时清掉历史熔断，避免旧状态阻断新采集任务
+            _exceptionHandler.ClearDeviceState(fanucConfig.DeviceName);
+
             // ==================== 获取或创建机器人通信对象 ====================
             var communication = _robotManager.GetOrCreate(fanucConfig);
 
@@ -93,17 +96,19 @@ namespace FanucDataCollector.Services.Fanuc
                 if (action.Strategy == RecoveryStrategy.Stop)
                 {
                     _logger.LogError(LogEvents.CriticalException,
-                        "设备 {Device} 初始连接失败，停止采集", fanucConfig.DeviceName);
+                        "设备 {Device} 初始连接失败且熔断，将在 60 秒后进入重连循环（不退出采集任务）",
+                        fanucConfig.DeviceName);
 
-                    deviceContext.Failure(ex, new Dictionary<string, object>
-                    {
-                        ["FailureReason"] = "InitialConnectionFailed"
-                    });
+                    _healthMetrics.RecordConnectionStateChange(
+                        fanucConfig.DeviceName, false, "FANUC", "InitialConnectionFailed");
 
-                    return;
+                    await Task.Delay(TimeSpan.FromSeconds(60), stoppingToken);
+                    // 不 return：进入下方主循环做自动重连
                 }
-
-                _logger.LogWarning("启动时连接失败，将进入自动重连流程 → {DeviceName}", fanucConfig.DeviceName);
+                else
+                {
+                    _logger.LogWarning("启动时连接失败，将进入自动重连流程 → {DeviceName}", fanucConfig.DeviceName);
+                }
             }
             else
             {
@@ -147,15 +152,19 @@ namespace FanucDataCollector.Services.Fanuc
             DateTime lastConnectedTime = DateTime.UtcNow;
 
             // ==================== 记录初始连接状态 ====================
-            _healthMetrics.RecordConnectionStateChange(fanucConfig.DeviceName, connected);
+            _healthMetrics.RecordConnectionStateChange(
+                fanucConfig.DeviceName, connected, "FANUC",
+                connected ? "InitialConnection" : "InitialConnectionFailed");
 
             while (!stoppingToken.IsCancellationRequested)
             {
                 // ==================== 检查熔断器 ====================
-                if (_exceptionHandler.IsCircuitBreakerTripped(fanucConfig.DeviceName))
+                // 熔断只暂停「已连接时的采集」，断线时仍允许重连（否则机器人修好后永远进不了重连）
+                if (_exceptionHandler.IsCircuitBreakerTripped(fanucConfig.DeviceName)
+                    && communication.IsConnected)
                 {
                     _logger.LogWarning(LogEvents.CircuitBreakerTripped,
-                        "设备 {DeviceName} 熔断器已触发，休眠 5 秒", fanucConfig.DeviceName);
+                        "设备 {DeviceName} 熔断器已触发，休眠 5 秒（连接正常，仅暂停采集）", fanucConfig.DeviceName);
 
                     await Task.Delay(5000, stoppingToken);
                     continue;
@@ -179,6 +188,10 @@ namespace FanucDataCollector.Services.Fanuc
                 // ==================== 自动重连逻辑（指数退避） ====================
                 if (!communication.IsConnected)
                 {
+                    // 首次发现断线时推前端（RecordConnectionStateChange 内部去重）
+                    _healthMetrics.RecordConnectionStateChange(
+                        fanucConfig.DeviceName, false, "FANUC", "LinkLost");
+
                     TimeSpan timeSinceLastAttempt = DateTime.Now - lastReconnectAttempt;
 
                     if (timeSinceLastAttempt.TotalSeconds >= reconnectDelaySeconds)
@@ -201,8 +214,9 @@ namespace FanucDataCollector.Services.Fanuc
                                 "机器人重连成功 → {DeviceName}（共尝试 {Attempt} 次）",
                                 fanucConfig.DeviceName, reconnectAttemptCount);
 
-                            _healthMetrics.RecordConnectionStateChange(fanucConfig.DeviceName, true);
-                            _exceptionHandler.ResetFailures(fanucConfig.DeviceName, typeof(ConnectionLostException));
+                            _healthMetrics.RecordConnectionStateChange(
+                                fanucConfig.DeviceName, true, "FANUC", "Reconnected");
+                            _exceptionHandler.ClearDeviceState(fanucConfig.DeviceName);
 
                             lastConnectedTime = DateTime.UtcNow;
                             reconnectAttemptCount = 0;
@@ -220,7 +234,11 @@ namespace FanucDataCollector.Services.Fanuc
                                 "机器人重连失败 → {DeviceName}，将在 {Delay} 秒后重试",
                                 fanucConfig.DeviceName, (int)action.WaitBeforeRetry.TotalSeconds);
 
-                            reconnectDelaySeconds = (int)action.WaitBeforeRetry.TotalSeconds;
+                            // 熔断 Stop 也只拉长等待，不退出采集任务
+                            reconnectDelaySeconds = Math.Max(
+                                (int)action.WaitBeforeRetry.TotalSeconds,
+                                5);
+                            reconnectDelaySeconds = Math.Min(reconnectDelaySeconds, MaxReconnectDelaySeconds);
                         }
                     }
 
@@ -251,10 +269,37 @@ namespace FanucDataCollector.Services.Fanuc
                         continue;
                     }
 
-                    foreach (var signal in fanucConfig.Signals)
+                    // 真机以太网下 DataTable.Refresh 极慢：整周期只 Refresh 一次，再按信号取值
+                    var enabledSignals = fanucConfig.Signals.Where(s => s.EnableAlarm).ToList();
+                    var snapRequests = enabledSignals
+                        .Select(s => (s.AddressType, s.Address))
+                        .ToList();
+                    IReadOnlyDictionary<(string Type, int Address), object?> snapshot;
+                    try
                     {
-                        if (!signal.EnableAlarm) continue;
+                        snapshot = await communication.ReadSnapshotAsync(snapRequests, stoppingToken);
+                    }
+                    catch (Exception snapEx)
+                    {
+                        _logger.LogError(snapEx, "设备 {DeviceName} 批量快照读取失败", fanucConfig.DeviceName);
+                        communication.MarkDisconnected($"Snapshot exception: {snapEx.Message}");
+                        snapshot = new Dictionary<(string, int), object?>();
+                    }
 
+                    // 快照过程中已标记断线：本周期不再假读，交给上方重连环
+                    if (!communication.IsConnected)
+                    {
+                        collectionStopwatch.Stop();
+                        _healthMetrics.RecordConnectionStateChange(
+                            fanucConfig.DeviceName, false, "FANUC", "SnapshotDetectedDisconnect");
+                        _logger.LogWarning(
+                            "采集周期检测到断线，跳过本周期写入 → {DeviceName}", fanucConfig.DeviceName);
+                        await Task.Delay(fanucConfig.PollingIntervalMs, stoppingToken);
+                        continue;
+                    }
+
+                    foreach (var signal in enabledSignals)
+                    {
                         // ==================== 为每个信号创建上下文 ====================
                         using var signalContext = _logContext.BeginNestedOperation(
                             "SignalRead",
@@ -270,30 +315,22 @@ namespace FanucDataCollector.Services.Fanuc
                         object? value = null;
                         bool isAlarm = false;
                         bool readSuccess = false;
+                        var typeKey = (signal.AddressType ?? string.Empty).Trim().ToUpperInvariant();
+                        var snapKey = (typeKey, signal.Address);
 
                         try
                         {
-                            switch (signal.AddressType?.ToUpper())
+                            if (!snapshot.TryGetValue(snapKey, out value) || value is null)
                             {
-                                case "DI": value = await communication.ReadDIAsync(signal.Address); readSuccess = true; break;
-                                case "DO": value = await communication.ReadDOAsync(signal.Address); readSuccess = true; break;
-                                case "GI": value = await communication.ReadGIAsync(signal.Address); readSuccess = true; break;
-                                case "GO": value = await communication.ReadGOAsync(signal.Address); readSuccess = true; break;
-                                case "UI": value = await communication.ReadUIAsync(signal.Address); readSuccess = true; break;
-                                case "UO": value = await communication.ReadUOAsync(signal.Address); readSuccess = true; break;
-                                case "R": value = await communication.ReadRAsync(signal.Address); readSuccess = true; break;
-                                case "PR_JOINT":
-                                    var prJoint = await communication.ReadPR_JointAsync(signal.Address);
-                                    value = string.Join(",", prJoint);
-                                    readSuccess = true;
-                                    break;
-                                case "PR_WORLD":
-                                    var prWorld = await communication.ReadPR_WorldAsync(signal.Address);
-                                    value = string.Join(",", prWorld);
-                                    readSuccess = true;
-                                    break;
-                                default: continue;
+                                // 快照未取到值：按失败处理，禁止再单点 Refresh（否则真机又会拖慢整周期）
+                                throw new InvalidOperationException(
+                                    $"快照未包含有效值: {signal.AddressType}[{signal.Address}]");
                             }
+
+                            if (value is double[] prArr)
+                                value = string.Join(",", prArr);
+
+                            readSuccess = true;
 
                             if (readSuccess)
                             {
@@ -456,6 +493,51 @@ namespace FanucDataCollector.Services.Fanuc
                                 // 条件恢复：允许下次再次边沿触发
                                 window.ActiveAlarmSignals.TryRemove(signal.Id, out _);
                             }
+
+                            // 始终监控的布尔报警（未绑定记录窗口）
+                            if (_eventTriggerEngine.TryGetContinuousBoolAlarm(
+                                    fanucConfig.DeviceName, signal.Id, out var boolAlarm) &&
+                                boolAlarm != null)
+                            {
+                                var boolMet = EvaluateAlarmCondition(
+                                    numericValue,
+                                    threshold: string.Equals(boolAlarm.Condition, "BoolFalse", StringComparison.OrdinalIgnoreCase) ? 0 : 1,
+                                    highThreshold: null,
+                                    condition: boolAlarm.Condition,
+                                    thresholdOffset: 0);
+                                if (boolMet)
+                                {
+                                    isAlarm = true;
+                                    if (_eventTriggerEngine.TryBeginContinuousBoolAlarm(fanucConfig.DeviceName, signal.Id))
+                                    {
+                                        var signalCapture = signal;
+                                        var valueCapture = numericValue;
+                                        var configCapture = boolAlarm;
+                                        var deviceCapture = fanucConfig.DeviceName;
+                                        _ = Task.Run(async () =>
+                                        {
+                                            try
+                                            {
+                                                await _alarmService.RecordContinuousAlarmAsync(
+                                                    deviceCapture,
+                                                    fanucConfig.DeviceType ?? "FANUC",
+                                                    signalCapture.Id,
+                                                    signalCapture.SignalName,
+                                                    valueCapture,
+                                                    configCapture);
+                                            }
+                                            catch (Exception ex)
+                                            {
+                                                _logger.LogError(ex, "记录布尔报警失败");
+                                            }
+                                        });
+                                    }
+                                }
+                                else
+                                {
+                                    _eventTriggerEngine.EndContinuousBoolAlarm(fanucConfig.DeviceName, signal.Id);
+                                }
+                            }
                         }
                         // ==================================================================================
 
@@ -543,76 +625,38 @@ namespace FanucDataCollector.Services.Fanuc
 
                     collectionStopwatch.Stop();
 
-                    // ==================== 写入 InfluxDB（增强版） ====================
+                    // 采集耗时与 Influx 解耦：读完即记账，不依赖写库是否成功
+                    _healthMetrics.RecordCollectionCycle(
+                        fanucConfig.DeviceName,
+                        pointsToWrite.Count,
+                        collectionStopwatch.Elapsed.TotalMilliseconds);
+
+                    // ==================== 写入 InfluxDB（异步入队，不阻塞下一轮采集） ====================
                     if (pointsToWrite.Any())
                     {
-                        // ==================== 新增：先推送到前端 ====================
                         await PublishRealtimeDataAsync(
                             fanucConfig,
                             pointsToWrite,
                             stoppingToken);
-                        // =======================================================
-
-
-                        using var writeContext = _logContext.BeginNestedOperation(
-                            "InfluxDBWrite",
-                            fanucConfig.DeviceName,
-                            cycleContext.OperationId,
-                            new Dictionary<string, object>
-                            {
-                                ["PointCount"] = pointsToWrite.Count,
-                                ["BatchSize"] = pointsToWrite.Count
-                            });
-
-                        var writeStopwatch = Stopwatch.StartNew();
 
                         try
                         {
                             _logger.LogDebug(LogEvents.WriteStart,
-                                "开始写入 InfluxDB，数据点数: {PointCount}", pointsToWrite.Count);
+                                "入队写入 InfluxDB，数据点数: {PointCount}", pointsToWrite.Count);
 
                             await _timeSeriesWriter.WritePointsAsync(pointsToWrite, stoppingToken);
 
-                            writeStopwatch.Stop();
-
-                            writeContext.Success(new Dictionary<string, object>
-                            {
-                                ["PointsWritten"] = pointsToWrite.Count,
-                                ["WriteMs"] = writeStopwatch.ElapsedMilliseconds,
-                                ["ThroughputPointsPerSec"] = pointsToWrite.Count / (writeStopwatch.ElapsedMilliseconds / 1000.0)
-                            });
-
-                            _logger.LogInformation(LogEvents.WriteSuccess,
-                                "批量写入 InfluxDB 成功 → 本次共 {Count} 条数据，耗时 {ElapsedMs}ms",
-                                pointsToWrite.Count, writeStopwatch.ElapsedMilliseconds);
-
-                            _healthMetrics.RecordCollectionCycle(
-                                fanucConfig.DeviceName,
-                                pointsToWrite.Count,
-                                collectionStopwatch.Elapsed.TotalMilliseconds);
-
-                            _healthMetrics.RecordWriteSuccess(
-                                fanucConfig.DeviceName,
-                                pointsToWrite.Count,
-                                writeStopwatch.Elapsed.TotalMilliseconds);
-
-                            _exceptionHandler.ResetFailures(fanucConfig.DeviceName, typeof(InfluxDbUnreachableException));
-                            consecutiveWriteFailures = 0;
-
+                            // 入队成功即计入本周期提交量；真正写成功由 QueuedTimeSeriesWriter 记健康指标
                             pointsWrittenThisPeriod += pointsToWrite.Count;
+                            consecutiveWriteFailures = 0;
+                            _exceptionHandler.ResetFailures(fanucConfig.DeviceName, typeof(InfluxDbUnreachableException));
                         }
                         catch (Exception writeEx)
                         {
                             consecutiveWriteFailures++;
 
-                            writeContext.Failure(writeEx, new Dictionary<string, object>
-                            {
-                                ["PointsLost"] = pointsToWrite.Count,
-                                ["ConsecutiveFailures"] = consecutiveWriteFailures
-                            });
-
                             _logger.LogError(LogEvents.WriteFailure, writeEx,
-                                "写入 InfluxDB 失败（连续第 {Count} 次），丢失 {Points} 条数据",
+                                "InfluxDB 写入入队失败（连续第 {Count} 次），丢失 {Points} 条数据",
                                 consecutiveWriteFailures, pointsToWrite.Count);
 
                             var ex = new InfluxDbUnreachableException(
@@ -703,6 +747,8 @@ namespace FanucDataCollector.Services.Fanuc
                 "GreaterThanOrEqual" => currentValue >= threshold,
                 "LessThanOrEqual" => currentValue <= threshold,
                 "OutsideRange" => EvaluateOutsideRange(currentValue, threshold, highThreshold, thresholdOffset),
+                "BoolTrue" => currentValue >= 0.5,
+                "BoolFalse" => currentValue < 0.5,
                 _ => false
             };
         }

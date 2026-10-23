@@ -33,6 +33,7 @@ namespace FanucDataCollector.Controllers
                 BigScreen = _options.BigScreen,
                 WorkOrder = _options.WorkOrder,
                 Recipe = _options.Recipe,
+                RecipeRequireDeviceScope = _options.RecipeRequireDeviceScope,
                 Upstream = _options.Upstream
             };
             return Ok(ApiResponse<ModulesStatusDto>.Ok(dto));

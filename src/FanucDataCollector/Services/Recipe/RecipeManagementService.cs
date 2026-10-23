@@ -182,13 +182,23 @@ namespace FanucDataCollector.Services.Recipe
             ValidateCondition(req);
             using var scope = _scopeFactory.CreateScope();
             var db = Db(scope);
-            if (!await db.ProcessRecipes.AnyAsync(r => r.Id == recipeId, ct))
-                throw new KeyNotFoundException("配方不存在");
+            var recipe = await db.ProcessRecipes.AsNoTracking().FirstOrDefaultAsync(r => r.Id == recipeId, ct)
+                ?? throw new KeyNotFoundException("配方不存在");
+
+            if (string.Equals(recipe.RecipeKind, "Template", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("通用配方（参数模板）不配置匹配条件；请在产品类型的「工艺数值」中为取值方案配置条件。");
+
+            var key = req.AttributeKey.Trim();
+            var attrOk = await db.ProductAttributeDefinitions.AsNoTracking()
+                .AnyAsync(a => a.ProductTypeId == recipe.ProductTypeId && a.AttributeKey == key, ct);
+            if (!attrOk)
+                throw new InvalidOperationException(
+                    $"属性 Key「{key}」不在该产品类型的属性定义中。请先在产品类型「属性管理」中配置，再用于筛选。");
 
             var entity = new RecipeMatchCondition
             {
                 RecipeId = recipeId,
-                AttributeKey = req.AttributeKey.Trim(),
+                AttributeKey = key,
                 Operator = NormalizeOperator(req.Operator),
                 AttributeValue = req.AttributeValue.Trim(),
                 DisplayOrder = req.DisplayOrder,
@@ -311,6 +321,14 @@ namespace FanucDataCollector.Services.Recipe
             var recipe = await db.ProcessRecipes.FirstOrDefaultAsync(r => r.Id == recipeId, ct)
                 ?? throw new KeyNotFoundException("配方不存在");
 
+            // 特定配方（取值方案）只允许覆盖通用参数值，不可新增独立参数结构
+            if (string.Equals(recipe.RecipeKind, "Specific", StringComparison.OrdinalIgnoreCase)
+                && (!req.SourceParameterId.HasValue || req.SourceParameterId.Value <= 0))
+            {
+                throw new InvalidOperationException(
+                    "取值方案只能覆盖通用配方中的参数值，不能新增参数项。请在「工艺配方」中维护参数结构。");
+            }
+
             var normalized = await NormalizeParameterAsync(db, recipe, req, ct);
 
             // 同一特定配方对同一通用参数只保留一条覆盖
@@ -432,22 +450,40 @@ namespace FanucDataCollector.Services.Recipe
                 }
             }
 
-            // 模式1：绑定采集信号配置
+            // 模式1：绑定采集信号配置（FANUC / SIEMENS）
             if (req.SignalConfigId.HasValue && req.SignalConfigId.Value > 0)
             {
-                var sig = await db.SignalFanucConfigs.AsNoTracking()
+                var fanucSig = await db.SignalFanucConfigs.AsNoTracking()
+                    .FirstOrDefaultAsync(s => s.Id == req.SignalConfigId.Value, ct);
+                if (fanucSig != null)
+                {
+                    var device = await db.DeviceConfigs.AsNoTracking()
+                        .FirstOrDefaultAsync(d => d.Id == fanucSig.DeviceConfigId, ct);
+                    return new NormalizedParameter
+                    {
+                        SourceParameterId = sourceParameterId,
+                        SignalConfigId = fanucSig.Id,
+                        DeviceName = device?.DeviceName,
+                        AddressType = fanucSig.AddressType,
+                        Address = fanucSig.Address,
+                        SignalLabel = string.IsNullOrWhiteSpace(req.SignalLabel) ? fanucSig.SignalName : req.SignalLabel.Trim(),
+                        ValueText = req.ValueText.Trim()
+                    };
+                }
+
+                var s7Sig = await db.SignalSiemensConfigs.AsNoTracking()
                     .FirstOrDefaultAsync(s => s.Id == req.SignalConfigId.Value, ct)
-                    ?? throw new InvalidOperationException("信号配置不存在（当前仅支持 FANUC 信号表）");
-                var device = await db.DeviceConfigs.AsNoTracking()
-                    .FirstOrDefaultAsync(d => d.Id == sig.DeviceConfigId, ct);
+                    ?? throw new InvalidOperationException("信号配置不存在");
+                var s7Device = await db.DeviceConfigs.AsNoTracking()
+                    .FirstOrDefaultAsync(d => d.Id == s7Sig.DeviceConfigId, ct);
                 return new NormalizedParameter
                 {
                     SourceParameterId = sourceParameterId,
-                    SignalConfigId = sig.Id,
-                    DeviceName = device?.DeviceName,
-                    AddressType = sig.AddressType,
-                    Address = sig.Address,
-                    SignalLabel = string.IsNullOrWhiteSpace(req.SignalLabel) ? sig.SignalName : req.SignalLabel.Trim(),
+                    SignalConfigId = s7Sig.Id,
+                    DeviceName = s7Device?.DeviceName,
+                    AddressType = s7Sig.AddressType,
+                    Address = s7Sig.StartByte,
+                    SignalLabel = string.IsNullOrWhiteSpace(req.SignalLabel) ? s7Sig.SignalName : req.SignalLabel.Trim(),
                     ValueText = req.ValueText.Trim()
                 };
             }
