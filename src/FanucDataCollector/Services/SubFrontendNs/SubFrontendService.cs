@@ -23,7 +23,8 @@ namespace FanucDataCollector.Services.SubFrontendNs
         public bool Enable { get; set; } = true;
         public string NavMode { get; set; } = "sidebar";
         public string? Description { get; set; }
-        public string LayoutJson { get; set; } = "{\"pages\":[]}";
+        /// <summary>优先使用；未传时再序列化 Layout。默认空，避免未传时落到 pages:[] 覆盖真布局。</summary>
+        public string? LayoutJson { get; set; }
         public object? Layout { get; set; }
     }
 
@@ -58,7 +59,7 @@ namespace FanucDataCollector.Services.SubFrontendNs
         public async Task<SubFrontend> CreateAsync(UpsertSubFrontendRequest req, CancellationToken ct = default)
         {
             var entity = new SubFrontend();
-            Apply(entity, req);
+            Apply(entity, req, isCreate: true);
             await EnsureUniqueCodeAsync(entity.Code, null, ct);
             _db.SubFrontends.Add(entity);
             await _db.SaveChangesAsync(ct);
@@ -69,7 +70,7 @@ namespace FanucDataCollector.Services.SubFrontendNs
         {
             var entity = await _db.SubFrontends.FirstOrDefaultAsync(x => x.Id == id, ct)
                 ?? throw new ArgumentException("子前端不存在");
-            Apply(entity, req);
+            Apply(entity, req, isCreate: false);
             await EnsureUniqueCodeAsync(entity.Code, id, ct);
             entity.UpdatedAt = DateTime.UtcNow;
             await _db.SaveChangesAsync(ct);
@@ -91,7 +92,7 @@ namespace FanucDataCollector.Services.SubFrontendNs
             if (exists) throw new ArgumentException($"编码已存在：{code}");
         }
 
-        private static void Apply(SubFrontend entity, UpsertSubFrontendRequest req)
+        private static void Apply(SubFrontend entity, UpsertSubFrontendRequest req, bool isCreate)
         {
             var code = (req.Code ?? "").Trim();
             if (string.IsNullOrWhiteSpace(code)) throw new ArgumentException("code 必填");
@@ -103,24 +104,51 @@ namespace FanucDataCollector.Services.SubFrontendNs
             if (nav is not ("sidebar" or "bottom" or "both"))
                 throw new ArgumentException("navMode 仅支持 sidebar / bottom / both");
 
-            var json = ResolveLayoutJson(req);
-            ValidateLayoutJson(json);
-
             entity.Code = code;
             entity.Name = req.Name.Trim();
             entity.Enable = req.Enable;
             entity.NavMode = nav;
             entity.Description = string.IsNullOrWhiteSpace(req.Description) ? null : req.Description.Trim();
-            entity.LayoutJson = json;
+
+            // 更新基本信息时常不带 layout：绝不能用 pages:[] 覆盖已有布局
+            if (TryResolveLayoutJson(req, out var json))
+            {
+                ValidateLayoutJson(json);
+                entity.LayoutJson = json;
+            }
+            else if (isCreate)
+            {
+                entity.LayoutJson = "{\"pages\":[]}";
+            }
         }
 
-        private static string ResolveLayoutJson(UpsertSubFrontendRequest req)
+        /// <summary>
+        /// 仅当请求显式带了 layoutJson 或 layout 时返回 true。
+        /// 未传时返回 false，更新场景应保留库内原布局。
+        /// </summary>
+        private static bool TryResolveLayoutJson(UpsertSubFrontendRequest req, out string json)
         {
-            if (req.Layout != null)
-                return JsonSerializer.Serialize(req.Layout);
+            // 优先用客户端提交的 layoutJson 原文，避免 object→再序列化丢字段
             if (!string.IsNullOrWhiteSpace(req.LayoutJson))
-                return req.LayoutJson.Trim();
-            return "{\"pages\":[]}";
+            {
+                json = req.LayoutJson.Trim();
+                return true;
+            }
+            if (req.Layout is JsonElement je)
+            {
+                if (je.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                {
+                    json = je.GetRawText();
+                    return true;
+                }
+            }
+            else if (req.Layout != null)
+            {
+                json = JsonSerializer.Serialize(req.Layout);
+                return true;
+            }
+            json = string.Empty;
+            return false;
         }
 
         private static void ValidateLayoutJson(string json)

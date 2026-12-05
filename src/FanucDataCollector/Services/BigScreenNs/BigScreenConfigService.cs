@@ -59,7 +59,7 @@ namespace FanucDataCollector.Services.BigScreenNs
         public async Task<BigScreen> CreateAsync(UpsertBigScreenRequest req, CancellationToken ct = default)
         {
             var entity = new BigScreen();
-            Apply(entity, req);
+            Apply(entity, req, isCreate: true);
             await EnsureUniqueCodeAsync(entity.Code, null, ct);
             _db.BigScreens.Add(entity);
             await _db.SaveChangesAsync(ct);
@@ -70,7 +70,7 @@ namespace FanucDataCollector.Services.BigScreenNs
         {
             var entity = await _db.BigScreens.FirstOrDefaultAsync(x => x.Id == id, ct)
                 ?? throw new ArgumentException("大屏不存在");
-            Apply(entity, req);
+            Apply(entity, req, isCreate: false);
             await EnsureUniqueCodeAsync(entity.Code, id, ct);
             entity.UpdatedAt = DateTime.UtcNow;
             await _db.SaveChangesAsync(ct);
@@ -92,7 +92,7 @@ namespace FanucDataCollector.Services.BigScreenNs
             if (exists) throw new ArgumentException($"编码已存在：{code}");
         }
 
-        private static void Apply(BigScreen entity, UpsertBigScreenRequest req)
+        private static void Apply(BigScreen entity, UpsertBigScreenRequest req, bool isCreate)
         {
             var code = (req.Code ?? "").Trim();
             if (string.IsNullOrWhiteSpace(code)) throw new ArgumentException("code 必填");
@@ -109,20 +109,36 @@ namespace FanucDataCollector.Services.BigScreenNs
             var mode = (req.ScaleMode ?? "stretch").Trim().ToLowerInvariant();
             entity.ScaleMode = mode is "cover" or "contain" or "actual" ? mode : "stretch";
             entity.Description = string.IsNullOrWhiteSpace(req.Description) ? null : req.Description.Trim();
-            entity.LayoutJson = ResolveLayoutJson(req);
+
+            // 仅改元数据、未带 layout 时保留原布局，避免被 widgets:[] 清空
+            if (TryResolveLayoutJson(req, out var json))
+                entity.LayoutJson = json;
+            else if (isCreate)
+                entity.LayoutJson = "{\"widgets\":[]}";
+
             if (entity.CreatedAt == default) entity.CreatedAt = DateTime.UtcNow;
             entity.UpdatedAt = DateTime.UtcNow;
         }
 
-        private static string ResolveLayoutJson(UpsertBigScreenRequest req)
+        private static bool TryResolveLayoutJson(UpsertBigScreenRequest req, out string json)
         {
             if (req.Layout != null)
             {
-                if (req.Layout is JsonElement el) return el.GetRawText();
-                return JsonSerializer.Serialize(req.Layout);
+                if (req.Layout is JsonElement el)
+                {
+                    json = el.GetRawText();
+                    return true;
+                }
+                json = JsonSerializer.Serialize(req.Layout);
+                return true;
             }
-            if (!string.IsNullOrWhiteSpace(req.LayoutJson)) return req.LayoutJson.Trim();
-            return "{\"widgets\":[]}";
+            if (!string.IsNullOrWhiteSpace(req.LayoutJson))
+            {
+                json = req.LayoutJson.Trim();
+                return true;
+            }
+            json = string.Empty;
+            return false;
         }
     }
 }

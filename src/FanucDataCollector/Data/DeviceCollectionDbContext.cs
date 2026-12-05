@@ -19,6 +19,9 @@ namespace FanucDataCollector.Data
         {
         }
 
+        // 总后台登录用户
+        public DbSet<AdminUser> AdminUsers { get; set; }
+
         // 设备主表
         public DbSet<DeviceConfigDto> DeviceConfigs { get; set; }
 
@@ -57,6 +60,7 @@ namespace FanucDataCollector.Data
         public DbSet<WorkOrder> WorkOrders { get; set; }
         public DbSet<WorkOrderAttributeValue> WorkOrderAttributeValues { get; set; }
         public DbSet<WorkOrderReport> WorkOrderReports { get; set; }
+        public DbSet<WorkOrderRuntimeSetting> WorkOrderRuntimeSettings { get; set; }
         public DbSet<WorkOrderReceiveLog> WorkOrderReceiveLogs { get; set; }
         public DbSet<WorkOrderPlanProfile> WorkOrderPlanProfiles { get; set; }
         public DbSet<WorkOrderPlanFilter> WorkOrderPlanFilters { get; set; }
@@ -82,6 +86,9 @@ namespace FanucDataCollector.Data
         public DbSet<SegmentProcessRowCondition> SegmentProcessRowConditions { get; set; }
         public DbSet<SegmentProcessCell> SegmentProcessCells { get; set; }
         public DbSet<SegmentProcessSession> SegmentProcessSessions { get; set; }
+
+        // 动作库（画布编排）
+        public DbSet<ActionFlow> ActionFlows { get; set; }
 
         // 中间表（Lookup 补全）
         public DbSet<LookupTable> LookupTables { get; set; }

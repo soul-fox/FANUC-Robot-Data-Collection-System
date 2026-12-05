@@ -48,6 +48,48 @@ namespace FanucDataCollector.Services.Events.Actions.Handlers
             if (string.IsNullOrWhiteSpace(raw))
                 raw = context.SignalValue;
 
+            // 入口若配置了「信号映射」，走从设备信号收单（无需导入映射），否则走原产品匹配
+            var profile = await intake.GetAsync(profileId.Value, ct);
+            var signalMapping = WorkIntakeSignalMappingParser.Parse(profile?.SignalMappingJson);
+            if (profile != null
+                && string.Equals(profile.ChannelType, "DeviceSignal", StringComparison.OrdinalIgnoreCase)
+                && WorkIntakeSignalMappingParser.HasUsableMappings(signalMapping))
+            {
+                var receive = await intake.ReceiveFromDeviceSignalsAsync(new WorkIntakeReceiveFromSignalsRequest
+                {
+                    IntakeProfileId = profileId.Value,
+                    AutoDownloadRecipe = action.DownloadRecipe,
+                    Operator = action.Operator ?? "trigger_rule",
+                    FailureStrategy = string.IsNullOrWhiteSpace(action.FailureStrategy) ? "AlarmOnly" : action.FailureStrategy,
+                    TriggerRawValue = raw
+                }, ct);
+
+                if (receive.Receive?.WorkOrderId is > 0)
+                {
+                    context.WorkOrderId = receive.Receive.WorkOrderId;
+                    context.Vars["workOrderId"] = receive.Receive.WorkOrderId.Value.ToString();
+                }
+                if (receive.Resolve?.ProductId is > 0)
+                    context.ProductId = receive.Resolve.ProductId;
+                if (!string.IsNullOrWhiteSpace(receive.DeviceScope))
+                    context.Vars["deviceScope"] = receive.DeviceScope!;
+                if (receive.DownloadTaskId.HasValue)
+                    context.Vars["downloadTaskId"] = receive.DownloadTaskId.Value.ToString();
+                context.Vars["intakeProfileId"] = profileId.Value.ToString();
+                context.Vars["intakeMessage"] = receive.Message;
+
+                _logger.LogInformation(
+                    "【规则动作】ResolveWorkIntake(信号收单) RuleId={RuleId} Intake={Intake} Success={Ok} Wo={Wo} Task={Task}",
+                    context.Rule.Id, profileId, receive.Success, receive.Receive?.WorkOrderId, receive.DownloadTaskId);
+
+                if (!receive.Success &&
+                    string.Equals(action.FailureStrategy, "Interlock", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(receive.Message);
+                }
+                return;
+            }
+
             var result = await intake.ResolveAsync(new WorkIntakeResolveRequest
             {
                 IntakeProfileId = profileId.Value,

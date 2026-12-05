@@ -52,8 +52,23 @@ public class Worker : BackgroundService
                     running.Count, string.Join(", ", running));
             }
 
-            // 保持宿主存活，设备启停由 Orchestrator 热管理
-            await Task.Delay(Timeout.Infinite, stoppingToken).ConfigureAwait(false);
+            // 保持宿主存活 + 30s 差集巡检：已启用但不在跑的设备补启（兜住任务静默死亡）
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken).ConfigureAwait(false);
+                    await _orchestrator.ReconcileEnabledDevicesAsync(stoppingToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "采集差集巡检异常（下轮继续）");
+                }
+            }
         }
         catch (OperationCanceledException)
         {

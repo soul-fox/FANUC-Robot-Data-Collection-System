@@ -24,6 +24,7 @@ namespace FanucDataCollector.Data.Configurations
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
             e.Property(x => x.UpdatedAt).HasColumnName("updated_at");
             e.HasIndex(x => x.DeviceName);
+            e.HasIndex(x => new { x.DeviceName, x.Enable, x.Priority });
             e.HasMany(x => x.Columns).WithOne(x => x.Library!).HasForeignKey(x => x.LibraryId).OnDelete(DeleteBehavior.Cascade);
             e.HasMany(x => x.WriteGroups).WithOne(x => x.Library!).HasForeignKey(x => x.LibraryId).OnDelete(DeleteBehavior.Cascade);
             e.HasMany(x => x.Rows).WithOne(x => x.Library!).HasForeignKey(x => x.LibraryId).OnDelete(DeleteBehavior.Cascade);
@@ -104,6 +105,7 @@ namespace FanucDataCollector.Data.Configurations
             e.Property(x => x.RowId).HasColumnName("row_id");
             e.Property(x => x.SourceType).HasColumnName("source_type").HasMaxLength(30);
             e.Property(x => x.SourceKey).HasColumnName("source_key").HasMaxLength(100);
+            e.Property(x => x.DisplayName).HasColumnName("display_name").HasMaxLength(100);
             e.Property(x => x.SignalConfigId).HasColumnName("signal_config_id");
             e.Property(x => x.SourceSwitchSignalId).HasColumnName("source_switch_signal_id");
             e.Property(x => x.SourceKeyMap).HasColumnName("source_key_map").HasMaxLength(2000);
@@ -112,6 +114,7 @@ namespace FanucDataCollector.Data.Configurations
             e.Property(x => x.MinValue).HasColumnName("min_value");
             e.Property(x => x.MaxValue).HasColumnName("max_value");
             e.Property(x => x.DisplayOrder).HasColumnName("display_order");
+            e.HasIndex(x => x.RowId);
         }
     }
 

@@ -1,3 +1,5 @@
+using FanucDataCollector.Services.Events.Attributes;
+
 namespace FanucDataCollector.Services.Events.Actions.Handlers
 {
     /// <summary>
@@ -44,6 +46,7 @@ namespace FanucDataCollector.Services.Events.Actions.Handlers
                     var text = await DeviceSignalTextReader.ReadAsync(sp, deviceName!, m.SignalConfigId!.Value, ct);
                     var key = m.SourceKey.Trim();
                     context.MatchAttributes[key] = text ?? string.Empty;
+                    context.PutBagValue(Attributes.ActionBagNames.Signals, key, text ?? string.Empty);
                     context.Vars[$"signal.{key}"] = text ?? string.Empty;
                 }
                 catch (Exception ex)

@@ -19,6 +19,7 @@ namespace FanucDataCollector.Data.Configurations
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
             e.Property(x => x.UpdatedAt).HasColumnName("updated_at");
             e.HasIndex(x => x.DeviceName);
+            e.HasIndex(x => new { x.DeviceName, x.Enable, x.Priority });
             e.HasMany(x => x.Columns).WithOne(x => x.Sheet!).HasForeignKey(x => x.SheetId).OnDelete(DeleteBehavior.Cascade);
             e.HasMany(x => x.ConditionColumns).WithOne(x => x.Sheet!).HasForeignKey(x => x.SheetId).OnDelete(DeleteBehavior.Cascade);
             e.HasMany(x => x.Rows).WithOne(x => x.Sheet!).HasForeignKey(x => x.SheetId).OnDelete(DeleteBehavior.Cascade);
@@ -69,6 +70,8 @@ namespace FanucDataCollector.Data.Configurations
             e.Property(x => x.ValueSource).HasColumnName("value_source").HasMaxLength(16).HasDefaultValue("Sheet");
             e.Property(x => x.LookupTableId).HasColumnName("lookup_table_id");
             e.Property(x => x.LookupColumnKey).HasColumnName("lookup_column_key").HasMaxLength(100);
+            e.Property(x => x.ValueSwitchSignalId).HasColumnName("value_switch_signal_id");
+            e.Property(x => x.ValueSwitchMap).HasColumnName("value_switch_map").HasMaxLength(2000);
             e.Property(x => x.Enable).HasColumnName("enable").HasDefaultValue(true);
             e.Property(x => x.CreatedAt).HasColumnName("created_at");
             e.HasIndex(x => x.SheetId);
@@ -110,6 +113,7 @@ namespace FanucDataCollector.Data.Configurations
             e.Property(x => x.SourceKeyMap).HasColumnName("source_key_map").HasMaxLength(2000);
             e.Property(x => x.AttributeValue).HasColumnName("attribute_value").HasMaxLength(200).IsRequired();
             e.Property(x => x.DisplayOrder).HasColumnName("display_order");
+            e.HasIndex(x => x.RowId);
             e.HasIndex(x => x.ConditionColumnId);
             e.HasOne(x => x.ConditionColumn).WithMany().HasForeignKey(x => x.ConditionColumnId)
                 .OnDelete(DeleteBehavior.SetNull);

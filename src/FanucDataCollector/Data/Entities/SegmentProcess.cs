@@ -83,6 +83,8 @@ namespace FanucDataCollector.Data.Entities
         /// <summary>SegmentGap | ProductAttribute | WorkOrderAttribute | Signal | Custom</summary>
         public string SourceType { get; set; } = "SegmentGap";
         public string SourceKey { get; set; } = string.Empty;
+        /// <summary>条件列显示名（库级统改写入各行同槽；列表优先用此名）</summary>
+        public string? DisplayName { get; set; }
         public long? SignalConfigId { get; set; }
         /// <summary>产品/工单属性：来源键随该信号当前值切换</summary>
         public long? SourceSwitchSignalId { get; set; }

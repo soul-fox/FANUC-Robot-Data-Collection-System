@@ -19,6 +19,7 @@ namespace FanucDataCollector.Data.Configurations
             entity.Property(e => e.ProductTypeId).HasColumnName("product_type_id");
             entity.Property(e => e.AttributeSource).HasColumnName("attribute_source").HasMaxLength(20).HasDefaultValue("WorkOrder");
             entity.Property(e => e.MappingsJson).HasColumnName("mappings_json").IsRequired();
+            entity.Property(e => e.ClearUnstartedOnReceive).HasColumnName("clear_unstarted_on_receive").HasDefaultValue(false);
             entity.Property(e => e.CreatedAt).HasColumnName("created_at").HasDefaultValueSql("CURRENT_TIMESTAMP");
             entity.Property(e => e.UpdatedAt).HasColumnName("updated_at").HasDefaultValueSql("CURRENT_TIMESTAMP");
         }

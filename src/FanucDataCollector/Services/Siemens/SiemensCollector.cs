@@ -10,7 +10,7 @@ using Microsoft.AspNetCore.SignalR;
 
 namespace FanucDataCollector.Services.Siemens
 {
-    /// <summary>西门子 S7 采集器（DB/I/Q/M · Bool/Int/DInt/Real/String/WString）。</summary>
+    /// <summary>西门子 S7 采集器（DB/I/Q/M · Bool/Byte/Int/UInt/DInt/UDInt/Real/LReal/String/WString）。</summary>
     public class SiemensCollector : IDeviceCollector
     {
         private readonly ILogger<SiemensCollector> _logger;

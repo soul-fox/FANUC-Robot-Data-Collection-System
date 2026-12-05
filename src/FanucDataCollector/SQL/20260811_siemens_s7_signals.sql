@@ -8,8 +8,8 @@ CREATE TABLE IF NOT EXISTS signal_siemens_configs (
   db_number INT NULL COMMENT '仅 AddressType=DB 时有效',
   start_byte INT NOT NULL DEFAULT 0,
   bit INT NULL COMMENT 'Bool 位号 0-7',
-  -- data_type: Bool / Int / DInt / Real / String / WString；String/WString 时 length=最大字符数
-  data_type VARCHAR(20) NOT NULL DEFAULT 'Bool' COMMENT 'Bool/Int/DInt/Real',
+  -- data_type: Bool/Byte/Int/UInt/DInt/UDInt/Real/LReal/String/WString；String/WString 时 length=最大字符数
+  data_type VARCHAR(20) NOT NULL DEFAULT 'Bool' COMMENT 'Bool/Byte/Int/UInt/DInt/UDInt/Real/LReal/String/WString',
   address_raw VARCHAR(100) NULL COMMENT '展示用，如 DB1.DBX0.0',
   length INT NOT NULL DEFAULT 1,
   min_value DOUBLE NULL,

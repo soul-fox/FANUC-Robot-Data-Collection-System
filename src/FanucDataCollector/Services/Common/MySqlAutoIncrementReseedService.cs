@@ -40,7 +40,9 @@ namespace FanucDataCollector.Services.Common
             "lookup_tables",
             "lookup_table_columns",
             "lookup_table_rows",
-            "lookup_table_cells"
+            "lookup_table_cells",
+            "signal_fanucconfigs",
+            "signal_siemens_configs"
         };
 
         private readonly DeviceCollectionDbContext _db;
@@ -133,5 +135,9 @@ namespace FanucDataCollector.Services.Common
             "lookup_table_rows",
             "lookup_table_cells"
         };
+
+        public static readonly string[] SignalFanuc = { "signal_fanucconfigs" };
+
+        public static readonly string[] SignalSiemens = { "signal_siemens_configs" };
     }
 }

@@ -1,9 +1,12 @@
+using System.Globalization;
 using FanucDataCollector.Controllers.Models;
 using FanucDataCollector.Data;
 using FanucDataCollector.Data.Entities;
 using FanucDataCollector.Options.Fanuc;
 using FanucDataCollector.Options.Siemens;
+using FanucDataCollector.Services.Caching;
 using FanucDataCollector.Services.Fanuc;
+using FanucDataCollector.Services.Sheets;
 using FanucDataCollector.Services.Siemens;
 using FanucDataCollector.Services.Write;
 using Microsoft.EntityFrameworkCore;
@@ -16,6 +19,7 @@ namespace FanucDataCollector.Services.Sheets
         private readonly IRobotWriteService _writeService;
         private readonly FanucRobotManager _fanucManager;
         private readonly SiemensPlcManager _siemensManager;
+        private readonly IProcessDataMatchCache _matchCache;
         private readonly ILogger<ProcessSheetService> _logger;
 
         public ProcessSheetService(
@@ -23,12 +27,14 @@ namespace FanucDataCollector.Services.Sheets
             IRobotWriteService writeService,
             FanucRobotManager fanucManager,
             SiemensPlcManager siemensManager,
+            IProcessDataMatchCache matchCache,
             ILogger<ProcessSheetService> logger)
         {
             _db = db;
             _writeService = writeService;
             _fanucManager = fanucManager;
             _siemensManager = siemensManager;
+            _matchCache = matchCache;
             _logger = logger;
         }
 
@@ -79,7 +85,7 @@ namespace FanucDataCollector.Services.Sheets
         }
 
         public Task<ProcessSheetDetailDto?> GetAsync(long id, CancellationToken ct = default)
-            => GetAsync(id, includeRows: true, ct);
+            => GetAsync(id, includeRows: false, ct);
 
         public async Task<ProcessSheetDetailDto?> GetAsync(long id, bool includeRows, CancellationToken ct = default)
         {
@@ -137,147 +143,154 @@ namespace FanucDataCollector.Services.Sheets
                 : req!.Name!.Trim();
             var newName = await AllocateProcessSheetCloneNameAsync(targetDevice, preferredName, writeCt);
 
-            await using var tx = await _db.Database.BeginTransactionAsync(writeCt);
-
-            var clone = new ProcessSheet
+            // MySqlRetryingExecutionStrategy 不支持直接 BeginTransaction，需包在执行策略内
+            var strategy = _db.Database.CreateExecutionStrategy();
+            return await strategy.ExecuteAsync(async () =>
             {
-                DeviceName = targetDevice,
-                Name = newName,
-                Enable = source.Enable,
-                Priority = source.Priority,
-                Description = source.Description,
-                CreatedAt = DateTime.UtcNow,
-                UpdatedAt = DateTime.UtcNow
-            };
-            _db.ProcessSheets.Add(clone);
-            await _db.SaveChangesAsync(writeCt);
+                await using var tx = await _db.Database.BeginTransactionAsync(writeCt);
 
-            var colMap = new Dictionary<long, long>();
-            var pendingCols = new List<(long OldId, ProcessSheetColumn Entity)>();
-            foreach (var c in (source.Columns ?? Enumerable.Empty<ProcessSheetColumn>())
-                         .OrderBy(x => x.SortOrder).ThenBy(x => x.Id))
-            {
-                var nc = new ProcessSheetColumn
+                var clone = new ProcessSheet
                 {
-                    SheetId = clone.Id,
-                    ParamName = c.ParamName,
-                    SignalConfigId = sameDevice ? c.SignalConfigId : null,
-                    AddressType = c.AddressType,
-                    Address = c.Address,
-                    DbNumber = c.DbNumber,
-                    StartByte = c.StartByte,
-                    Bit = c.Bit,
-                    DataType = c.DataType,
-                    AddressRaw = c.AddressRaw,
-                    SortOrder = c.SortOrder,
-                    ColumnKind = c.ColumnKind,
-                    ValueSource = NormalizeValueSource(c.ValueSource),
-                    LookupTableId = c.LookupTableId,
-                    LookupColumnKey = string.IsNullOrWhiteSpace(c.LookupColumnKey) ? null : c.LookupColumnKey.Trim(),
-                    Enable = c.Enable,
-                    CreatedAt = DateTime.UtcNow
+                    DeviceName = targetDevice,
+                    Name = newName,
+                    Enable = source.Enable,
+                    Priority = source.Priority,
+                    Description = source.Description,
+                    CreatedAt = DateTime.UtcNow,
+                    UpdatedAt = DateTime.UtcNow
                 };
-                _db.ProcessSheetColumns.Add(nc);
-                pendingCols.Add((c.Id, nc));
-            }
-            if (pendingCols.Count > 0)
-            {
+                _db.ProcessSheets.Add(clone);
                 await _db.SaveChangesAsync(writeCt);
-                foreach (var (oldId, entity) in pendingCols)
-                    colMap[oldId] = entity.Id;
-            }
 
-            var condColMap = new Dictionary<long, long>();
-            var pendingCondCols = new List<(long OldId, ProcessSheetConditionColumn Entity)>();
-            foreach (var c in (source.ConditionColumns ?? Enumerable.Empty<ProcessSheetConditionColumn>())
-                         .OrderBy(x => x.SortOrder).ThenBy(x => x.Id))
-            {
-                var nc = new ProcessSheetConditionColumn
+                var colMap = new Dictionary<long, long>();
+                var pendingCols = new List<(long OldId, ProcessSheetColumn Entity)>();
+                foreach (var c in (source.Columns ?? Enumerable.Empty<ProcessSheetColumn>())
+                             .OrderBy(x => x.SortOrder).ThenBy(x => x.Id))
                 {
-                    SheetId = clone.Id,
-                    Name = c.Name,
-                    SourceType = c.SourceType,
-                    AttributeKey = c.AttributeKey,
-                    SignalConfigId = sameDevice ? c.SignalConfigId : null,
-                    LookupTableId = c.LookupTableId,
-                    SourceSwitchSignalId = sameDevice ? c.SourceSwitchSignalId : null,
-                    SourceKeyMap = sameDevice ? c.SourceKeyMap : null,
-                    SortOrder = c.SortOrder,
-                    Enable = c.Enable,
-                    CreatedAt = DateTime.UtcNow
-                };
-                _db.ProcessSheetConditionColumns.Add(nc);
-                pendingCondCols.Add((c.Id, nc));
-            }
-            if (pendingCondCols.Count > 0)
-            {
-                await _db.SaveChangesAsync(writeCt);
-                foreach (var (oldId, entity) in pendingCondCols)
-                    condColMap[oldId] = entity.Id;
-            }
-
-            if (includeRows && source.Rows != null && source.Rows.Count > 0)
-            {
-                const int batchSize = 80;
-                var rows = source.Rows.OrderBy(r => r.SortOrder).ThenBy(r => r.Id).ToList();
-                for (var i = 0; i < rows.Count; i++)
-                {
-                    var r = rows[i];
-                    var nr = new ProcessSheetRow
+                    var nc = new ProcessSheetColumn
                     {
                         SheetId = clone.Id,
-                        Enable = r.Enable,
-                        SortOrder = r.SortOrder,
-                        Remark = r.Remark,
+                        ParamName = c.ParamName,
+                        SignalConfigId = sameDevice ? c.SignalConfigId : null,
+                        AddressType = c.AddressType,
+                        Address = c.Address,
+                        DbNumber = c.DbNumber,
+                        StartByte = c.StartByte,
+                        Bit = c.Bit,
+                        DataType = c.DataType,
+                        AddressRaw = c.AddressRaw,
+                        SortOrder = c.SortOrder,
+                        ColumnKind = c.ColumnKind,
+                        ValueSource = NormalizeValueSource(c.ValueSource),
+                        LookupTableId = c.LookupTableId,
+                        LookupColumnKey = string.IsNullOrWhiteSpace(c.LookupColumnKey) ? null : c.LookupColumnKey.Trim(),
+                        ValueSwitchSignalId = sameDevice ? c.ValueSwitchSignalId : null,
+                        ValueSwitchMap = sameDevice ? c.ValueSwitchMap : null,
+                        Enable = c.Enable,
                         CreatedAt = DateTime.UtcNow
                     };
-                    _db.ProcessSheetRows.Add(nr);
-                    await _db.SaveChangesAsync(writeCt);
-
-                    var conds = (r.Conditions ?? Enumerable.Empty<ProcessSheetRowCondition>())
-                        .OrderBy(c => c.DisplayOrder).ThenBy(c => c.Id);
-                    foreach (var cond in conds)
-                    {
-                        long? newCondColId = null;
-                        if (cond.ConditionColumnId is > 0
-                            && condColMap.TryGetValue(cond.ConditionColumnId.Value, out var mappedCondColId))
-                            newCondColId = mappedCondColId;
-                        _db.ProcessSheetRowConditions.Add(new ProcessSheetRowCondition
-                        {
-                            RowId = nr.Id,
-                            ConditionColumnId = newCondColId,
-                            SourceType = cond.SourceType,
-                            AttributeKey = cond.AttributeKey,
-                            SignalConfigId = sameDevice ? cond.SignalConfigId : null,
-                            SourceSwitchSignalId = sameDevice ? cond.SourceSwitchSignalId : null,
-                            SourceKeyMap = sameDevice ? cond.SourceKeyMap : null,
-                            AttributeValue = cond.AttributeValue,
-                            DisplayOrder = cond.DisplayOrder
-                        });
-                    }
-
-                    foreach (var cell in r.Cells ?? Enumerable.Empty<ProcessSheetCell>())
-                    {
-                        if (!colMap.TryGetValue(cell.ColumnId, out var newColId)) continue;
-                        _db.ProcessSheetCells.Add(new ProcessSheetCell
-                        {
-                            RowId = nr.Id,
-                            ColumnId = newColId,
-                            ValueText = cell.ValueText ?? string.Empty
-                        });
-                    }
-
-                    if ((i + 1) % batchSize == 0)
-                        await _db.SaveChangesAsync(writeCt);
+                    _db.ProcessSheetColumns.Add(nc);
+                    pendingCols.Add((c.Id, nc));
                 }
-                await _db.SaveChangesAsync(writeCt);
-            }
+                if (pendingCols.Count > 0)
+                {
+                    await _db.SaveChangesAsync(writeCt);
+                    foreach (var (oldId, entity) in pendingCols)
+                        colMap[oldId] = entity.Id;
+                }
 
-            await tx.CommitAsync(writeCt);
-            _logger.LogInformation(
-                "已复制工艺参数表 SourceId={SourceId} → CloneId={CloneId} Device={Device} Name={Name} IncludeRows={IncludeRows}",
-                id, clone.Id, targetDevice, newName, includeRows);
-            return (await GetAsync(clone.Id, includeRows: false, writeCt))!;
+                var condColMap = new Dictionary<long, long>();
+                var pendingCondCols = new List<(long OldId, ProcessSheetConditionColumn Entity)>();
+                foreach (var c in (source.ConditionColumns ?? Enumerable.Empty<ProcessSheetConditionColumn>())
+                             .OrderBy(x => x.SortOrder).ThenBy(x => x.Id))
+                {
+                    var nc = new ProcessSheetConditionColumn
+                    {
+                        SheetId = clone.Id,
+                        Name = c.Name,
+                        SourceType = c.SourceType,
+                        AttributeKey = c.AttributeKey,
+                        SignalConfigId = sameDevice ? c.SignalConfigId : null,
+                        LookupTableId = c.LookupTableId,
+                        SourceSwitchSignalId = sameDevice ? c.SourceSwitchSignalId : null,
+                        SourceKeyMap = sameDevice ? c.SourceKeyMap : null,
+                        SortOrder = c.SortOrder,
+                        Enable = c.Enable,
+                        CreatedAt = DateTime.UtcNow
+                    };
+                    _db.ProcessSheetConditionColumns.Add(nc);
+                    pendingCondCols.Add((c.Id, nc));
+                }
+                if (pendingCondCols.Count > 0)
+                {
+                    await _db.SaveChangesAsync(writeCt);
+                    foreach (var (oldId, entity) in pendingCondCols)
+                        condColMap[oldId] = entity.Id;
+                }
+
+                if (includeRows && source.Rows != null && source.Rows.Count > 0)
+                {
+                    const int batchSize = 80;
+                    var rows = source.Rows.OrderBy(r => r.SortOrder).ThenBy(r => r.Id).ToList();
+                    for (var i = 0; i < rows.Count; i++)
+                    {
+                        var r = rows[i];
+                        var nr = new ProcessSheetRow
+                        {
+                            SheetId = clone.Id,
+                            Enable = r.Enable,
+                            SortOrder = r.SortOrder,
+                            Remark = r.Remark,
+                            CreatedAt = DateTime.UtcNow
+                        };
+                        _db.ProcessSheetRows.Add(nr);
+                        await _db.SaveChangesAsync(writeCt);
+
+                        var conds = (r.Conditions ?? Enumerable.Empty<ProcessSheetRowCondition>())
+                            .OrderBy(c => c.DisplayOrder).ThenBy(c => c.Id);
+                        foreach (var cond in conds)
+                        {
+                            long? newCondColId = null;
+                            if (cond.ConditionColumnId is > 0
+                                && condColMap.TryGetValue(cond.ConditionColumnId.Value, out var mappedCondColId))
+                                newCondColId = mappedCondColId;
+                            _db.ProcessSheetRowConditions.Add(new ProcessSheetRowCondition
+                            {
+                                RowId = nr.Id,
+                                ConditionColumnId = newCondColId,
+                                SourceType = cond.SourceType,
+                                AttributeKey = cond.AttributeKey,
+                                SignalConfigId = sameDevice ? cond.SignalConfigId : null,
+                                SourceSwitchSignalId = sameDevice ? cond.SourceSwitchSignalId : null,
+                                SourceKeyMap = sameDevice ? cond.SourceKeyMap : null,
+                                AttributeValue = cond.AttributeValue,
+                                DisplayOrder = cond.DisplayOrder
+                            });
+                        }
+
+                        foreach (var cell in r.Cells ?? Enumerable.Empty<ProcessSheetCell>())
+                        {
+                            if (!colMap.TryGetValue(cell.ColumnId, out var newColId)) continue;
+                            _db.ProcessSheetCells.Add(new ProcessSheetCell
+                            {
+                                RowId = nr.Id,
+                                ColumnId = newColId,
+                                ValueText = cell.ValueText ?? string.Empty
+                            });
+                        }
+
+                        if ((i + 1) % batchSize == 0)
+                            await _db.SaveChangesAsync(writeCt);
+                    }
+                    await _db.SaveChangesAsync(writeCt);
+                }
+
+                await tx.CommitAsync(writeCt);
+                _logger.LogInformation(
+                    "已复制工艺参数表 SourceId={SourceId} → CloneId={CloneId} Device={Device} Name={Name} IncludeRows={IncludeRows}",
+                    id, clone.Id, targetDevice, newName, includeRows);
+                return (await GetAsync(clone.Id, includeRows: false, writeCt))!;
+            });
         }
 
         public async Task<ProcessSheetDetailDto> UpdateMetaAsync(long id, ProcessSheetMetaRequest req, CancellationToken ct = default)
@@ -293,17 +306,18 @@ namespace FanucDataCollector.Services.Sheets
             entity.Description = string.IsNullOrWhiteSpace(req.Description) ? null : req.Description.Trim();
             entity.UpdatedAt = DateTime.UtcNow;
             await _db.SaveChangesAsync(ct);
-
-            var full = await LoadSheetTrackedAsync(id, asNoTracking: true, ct);
-            return ToDetail(full!);
+            InvalidateProcessCache(entity.DeviceName, id);
+            return (await GetAsync(id, includeRows: false, ct))!;
         }
 
         public async Task DeleteAsync(long id, CancellationToken ct = default)
         {
             var entity = await _db.ProcessSheets.FirstOrDefaultAsync(s => s.Id == id, ct);
             if (entity == null) return;
+            var device = entity.DeviceName;
             _db.ProcessSheets.Remove(entity);
             await _db.SaveChangesAsync(ct);
+            InvalidateProcessCache(device, id);
         }
 
         public async Task<int> DeleteManyAsync(IReadOnlyList<long> ids, CancellationToken ct = default)
@@ -312,8 +326,10 @@ namespace FanucDataCollector.Services.Sheets
             if (idList.Count == 0) return 0;
             var entities = await _db.ProcessSheets.Where(s => idList.Contains(s.Id)).ToListAsync(ct);
             if (entities.Count == 0) return 0;
+            var devices = entities.Select(e => e.DeviceName).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             _db.ProcessSheets.RemoveRange(entities);
             await _db.SaveChangesAsync(ct);
+            foreach (var d in devices) _matchCache.InvalidateProcessSheets(d);
             return entities.Count;
         }
 
@@ -329,14 +345,62 @@ namespace FanucDataCollector.Services.Sheets
             var deleted = await _db.ProcessSheetRows.CountAsync(r => r.SheetId == id, writeCt);
             if (deleted == 0) return 0;
 
+            var strategy = _db.Database.CreateExecutionStrategy();
+            await strategy.ExecuteAsync(async () =>
+            {
             await using var tx = await _db.Database.BeginTransactionAsync(writeCt);
             await _db.ProcessSheetCells.Where(c => c.Row!.SheetId == id).ExecuteDeleteAsync(writeCt);
             await _db.ProcessSheetRowConditions.Where(c => c.Row!.SheetId == id).ExecuteDeleteAsync(writeCt);
             await _db.ProcessSheetRows.Where(r => r.SheetId == id).ExecuteDeleteAsync(writeCt);
-            sheet.UpdatedAt = DateTime.UtcNow;
-            await _db.SaveChangesAsync(writeCt);
-            await tx.CommitAsync(writeCt);
+                sheet.UpdatedAt = DateTime.UtcNow;
+                await _db.SaveChangesAsync(writeCt);
+                await tx.CommitAsync(writeCt);
+            });
+            InvalidateProcessCache(sheet.DeviceName, id);
             return deleted;
+        }
+
+        public async Task<int> DeleteRowsAsync(long id, IReadOnlyList<long> rowIds, CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            var ids = (rowIds ?? Array.Empty<long>()).Where(x => x > 0).Distinct().ToList();
+            if (ids.Count == 0) return 0;
+
+            var writeCt = CancellationToken.None;
+            _db.Database.SetCommandTimeout(TimeSpan.FromMinutes(5));
+
+            var sheet = await _db.ProcessSheets.FirstOrDefaultAsync(s => s.Id == id, writeCt)
+                ?? throw new InvalidOperationException("工艺参数表不存在");
+
+            var deleted = await _db.ProcessSheetRows.CountAsync(r => r.SheetId == id && ids.Contains(r.Id), writeCt);
+            if (deleted == 0) return 0;
+
+            var strategy = _db.Database.CreateExecutionStrategy();
+            await strategy.ExecuteAsync(async () =>
+            {
+                await using var tx = await _db.Database.BeginTransactionAsync(writeCt);
+                await _db.ProcessSheetCells
+                    .Where(c => c.Row!.SheetId == id && ids.Contains(c.RowId))
+                    .ExecuteDeleteAsync(writeCt);
+                await _db.ProcessSheetRowConditions
+                    .Where(c => c.Row!.SheetId == id && ids.Contains(c.RowId))
+                    .ExecuteDeleteAsync(writeCt);
+                await _db.ProcessSheetRows
+                    .Where(r => r.SheetId == id && ids.Contains(r.Id))
+                    .ExecuteDeleteAsync(writeCt);
+                sheet.UpdatedAt = DateTime.UtcNow;
+                await _db.SaveChangesAsync(writeCt);
+                await tx.CommitAsync(writeCt);
+            });
+            InvalidateProcessCache(sheet.DeviceName, id);
+            return deleted;
+        }
+
+        private void InvalidateProcessCache(string? deviceName, long sheetId)
+        {
+            _matchCache.InvalidateProcessSheet(sheetId);
+            if (!string.IsNullOrWhiteSpace(deviceName))
+                _matchCache.InvalidateProcessSheets(deviceName);
         }
 
         public async Task<ProcessSheetDetailDto> SaveGridAsync(long id, ProcessSheetGridRequest req, CancellationToken ct = default)
@@ -345,100 +409,149 @@ namespace FanucDataCollector.Services.Sheets
             var writeCt = CancellationToken.None;
             _db.Database.SetCommandTimeout(TimeSpan.FromMinutes(5));
 
-            var sheet = await _db.ProcessSheets.FirstOrDefaultAsync(s => s.Id == id, writeCt)
-                ?? throw new InvalidOperationException("工艺参数表不存在");
+            if (!await _db.ProcessSheets.AsNoTracking().AnyAsync(s => s.Id == id, writeCt))
+                throw new InvalidOperationException("工艺参数表不存在");
 
+            var strategy = _db.Database.CreateExecutionStrategy();
+            return await strategy.ExecuteAsync(async () =>
+            {
+            var sheet = await _db.ProcessSheets.FirstAsync(s => s.Id == id, writeCt);
             await using var tx = await _db.Database.BeginTransactionAsync(writeCt);
-            await _db.ProcessSheetCells.Where(c => c.Row!.SheetId == id).ExecuteDeleteAsync(writeCt);
-            await _db.ProcessSheetRowConditions.Where(c => c.Row!.SheetId == id).ExecuteDeleteAsync(writeCt);
-            await _db.ProcessSheetRows.Where(r => r.SheetId == id).ExecuteDeleteAsync(writeCt);
-            await _db.ProcessSheetColumns.Where(c => c.SheetId == id).ExecuteDeleteAsync(writeCt);
-            await _db.ProcessSheetConditionColumns.Where(c => c.SheetId == id).ExecuteDeleteAsync(writeCt);
-            _db.ChangeTracker.Clear();
-            sheet = await _db.ProcessSheets.FirstAsync(s => s.Id == id, writeCt);
 
-            var columns = (req.Columns ?? new List<ProcessSheetColumnDto>())
-                .OrderBy(c => c.SortOrder)
-                .ToList();
+            // —— 参数列：按 Id/名称 upsert，保留稳定 Id ——
+            var existingCols = await _db.ProcessSheetColumns.Where(c => c.SheetId == id).ToListAsync(writeCt);
+            var colById = existingCols.ToDictionary(c => c.Id);
+            var colByName = new Dictionary<string, ProcessSheetColumn>(StringComparer.OrdinalIgnoreCase);
+            foreach (var c in existingCols)
+                colByName[c.ParamName] = c;
+
             var colKeyToEntity = new Dictionary<string, ProcessSheetColumn>(StringComparer.OrdinalIgnoreCase);
-            var columnEntities = new List<ProcessSheetColumn>();
-
+            var keptCols = new HashSet<ProcessSheetColumn>();
+            var columns = (req.Columns ?? new List<ProcessSheetColumnDto>()).OrderBy(c => c.SortOrder).ToList();
             for (var i = 0; i < columns.Count; i++)
             {
                 var c = columns[i];
                 if (string.IsNullOrWhiteSpace(c.ParamName))
                     throw new InvalidOperationException($"第 {i + 1} 列缺少参数名称");
                 var kind = ProcessColumnKinds.Normalize(c.ColumnKind);
-                // 写入列允许暂不配信号/地址，先建表结构，下发前再补地址
+                var name = c.ParamName.Trim();
 
-                var entity = new ProcessSheetColumn
+                ProcessSheetColumn? entity = null;
+                if (c.Id is > 0 && colById.TryGetValue(c.Id.Value, out var byIdHit))
+                    entity = byIdHit;
+                else if (colByName.TryGetValue(name, out var byNameHit))
+                    entity = byNameHit;
+
+                if (entity == null)
+                {
+                    entity = new ProcessSheetColumn
                 {
                     SheetId = sheet.Id,
-                    ParamName = c.ParamName.Trim(),
-                    SignalConfigId = c.SignalConfigId,
-                    AddressType = string.IsNullOrWhiteSpace(c.AddressType)
-                        ? (ProcessColumnKinds.IsDisplay(kind) ? "VIEW" : "")
-                        : c.AddressType.Trim().ToUpperInvariant(),
-                    Address = c.Address,
-                    DbNumber = c.DbNumber,
-                    StartByte = c.StartByte,
-                    Bit = c.Bit,
-                    DataType = string.IsNullOrWhiteSpace(c.DataType) ? null : c.DataType.Trim(),
-                    AddressRaw = string.IsNullOrWhiteSpace(c.AddressRaw) ? null : c.AddressRaw.Trim(),
-                    SortOrder = c.SortOrder != 0 ? c.SortOrder : i,
-                    ColumnKind = kind,
-                    ValueSource = NormalizeValueSource(c.ValueSource),
-                    LookupTableId = c.LookupTableId,
-                    LookupColumnKey = string.IsNullOrWhiteSpace(c.LookupColumnKey) ? null : c.LookupColumnKey.Trim(),
-                    Enable = c.Enable,
                     CreatedAt = DateTime.UtcNow
                 };
                 _db.ProcessSheetColumns.Add(entity);
-                columnEntities.Add(entity);
+                }
+
+                entity.ParamName = name;
+                entity.SignalConfigId = c.SignalConfigId;
+                entity.AddressType = string.IsNullOrWhiteSpace(c.AddressType)
+                    ? (ProcessColumnKinds.IsDisplay(kind) ? "VIEW" : "")
+                    : c.AddressType.Trim().ToUpperInvariant();
+                entity.Address = c.Address;
+                entity.DbNumber = c.DbNumber;
+                entity.StartByte = c.StartByte;
+                entity.Bit = c.Bit;
+                entity.DataType = string.IsNullOrWhiteSpace(c.DataType) ? null : c.DataType.Trim();
+                entity.AddressRaw = string.IsNullOrWhiteSpace(c.AddressRaw) ? null : c.AddressRaw.Trim();
+                await ApplyWriteColumnFromSignalAsync(entity, c.SignalConfigId, writeCt);
+                entity.SortOrder = c.SortOrder != 0 ? c.SortOrder : i;
+                entity.ColumnKind = kind;
+                entity.ValueSource = NormalizeValueSource(c.ValueSource);
+                entity.LookupTableId = c.LookupTableId;
+                entity.LookupColumnKey = string.IsNullOrWhiteSpace(c.LookupColumnKey) ? null : c.LookupColumnKey.Trim();
+                ApplyColumnValueSwitch(entity, c);
+                entity.Enable = c.Enable;
+
+                colByName[entity.ParamName] = entity;
+                keptCols.Add(entity);
                 var key = !string.IsNullOrWhiteSpace(c.ClientKey)
                     ? c.ClientKey!
-                    : (c.Id?.ToString() ?? $"col-{i}");
+                    : (c.Id?.ToString() ?? entity.Id.ToString());
                 colKeyToEntity[key] = entity;
             }
 
-            var condColKeyToEntity = PersistConditionColumnsReplace(sheet.Id, req.ConditionColumns);
+            var orphanCols = existingCols.Where(c => !keptCols.Contains(c)).ToList();
+            if (orphanCols.Count > 0)
+            {
+                var orphanColIds = orphanCols.Select(c => c.Id).ToList();
+                await _db.ProcessSheetCells
+                    .Where(cell => orphanColIds.Contains(cell.ColumnId))
+                    .ExecuteDeleteAsync(writeCt);
+                _db.ProcessSheetColumns.RemoveRange(orphanCols);
+            }
+
+            // —— 条件列：按 Id/名称 upsert ——
+            var condColKeyToEntity = await UpsertConditionColumnsAsync(id, req.ConditionColumns, writeCt);
             await _db.SaveChangesAsync(writeCt);
 
+            foreach (var kv in colKeyToEntity.ToList())
+            {
+                if (kv.Value.Id > 0)
+                    colKeyToEntity[kv.Value.Id.ToString()] = kv.Value;
+            }
             foreach (var kv in condColKeyToEntity.ToList())
                 condColKeyToEntity[kv.Value.Id.ToString()] = kv.Value;
+
             var orderedCondCols = condColKeyToEntity.Values
                 .Distinct()
                 .OrderBy(c => c.SortOrder).ThenBy(c => c.Id)
                 .ToList();
 
-            var rowsReq = (req.Rows ?? new List<ProcessSheetRowDto>())
-                .OrderBy(r => r.SortOrder)
-                .ToList();
-            var rowEntities = new List<ProcessSheetRow>();
+            // —— 数据行：按 Id upsert，保留稳定行 Id ——
+            var existingRows = await _db.ProcessSheetRows.Where(r => r.SheetId == id).ToListAsync(writeCt);
+            var rowById = existingRows.ToDictionary(r => r.Id);
+            var keptRows = new HashSet<ProcessSheetRow>();
+            var rowsReq = (req.Rows ?? new List<ProcessSheetRowDto>()).OrderBy(r => r.SortOrder).ToList();
             const int batchSize = 80;
 
             for (var ri = 0; ri < rowsReq.Count; ri++)
             {
                 var r = rowsReq[ri];
-                var rowEntity = new ProcessSheetRow
+                ProcessSheetRow rowEntity;
+                if (r.Id is > 0 && rowById.TryGetValue(r.Id.Value, out var existingRow))
+                {
+                    rowEntity = existingRow;
+                    await _db.ProcessSheetRowConditions.Where(c => c.RowId == rowEntity.Id).ExecuteDeleteAsync(writeCt);
+                    await _db.ProcessSheetCells.Where(c => c.RowId == rowEntity.Id).ExecuteDeleteAsync(writeCt);
+                }
+                else
+                {
+                    rowEntity = new ProcessSheetRow
                 {
                     SheetId = sheet.Id,
-                    Enable = r.Enable,
-                    SortOrder = r.SortOrder != 0 ? r.SortOrder : ri,
-                    Remark = string.IsNullOrWhiteSpace(r.Remark) ? null : r.Remark.Trim(),
                     CreatedAt = DateTime.UtcNow
                 };
+                    _db.ProcessSheetRows.Add(rowEntity);
+                }
+
+                keptRows.Add(rowEntity);
+                rowEntity.Enable = r.Enable;
+                rowEntity.SortOrder = r.SortOrder != 0 ? r.SortOrder : ri;
+                rowEntity.Remark = string.IsNullOrWhiteSpace(r.Remark) ? null : r.Remark.Trim();
 
                 foreach (var cond in ResolveRowConditions(r, condColKeyToEntity, orderedCondCols))
                     rowEntity.Conditions.Add(cond);
 
+                var seenColIds = new HashSet<long>();
                 foreach (var kv in r.Cells ?? new Dictionary<string, string>())
                 {
                     if (!colKeyToEntity.TryGetValue(kv.Key, out var col))
                         col = colKeyToEntity.Values.FirstOrDefault(x => x.Id.ToString() == kv.Key);
                     if (col == null) continue;
-                    var text = kv.Value?.Trim() ?? string.Empty;
-                    if (text.Length == 0) continue;
+                    // 同一列可能被 clientKey/id/paramName 重复提交，按列去重
+                    if (col.Id > 0 && !seenColIds.Add(col.Id)) continue;
+                    // 空值按 0 落库，避免前端未填时单元格丢失
+                    var text = string.IsNullOrWhiteSpace(kv.Value) ? "0" : kv.Value.Trim();
                     rowEntity.Cells.Add(new ProcessSheetCell
                     {
                         Column = col,
@@ -446,21 +559,99 @@ namespace FanucDataCollector.Services.Sheets
                     });
                 }
 
-                _db.ProcessSheetRows.Add(rowEntity);
-                rowEntities.Add(rowEntity);
-
                 if ((ri + 1) % batchSize == 0)
                     await _db.SaveChangesAsync(writeCt);
+            }
+
+            await _db.SaveChangesAsync(writeCt);
+
+            var orphanRows = existingRows.Where(r => !keptRows.Contains(r)).ToList();
+            if (orphanRows.Count > 0)
+            {
+                var orphanIds = orphanRows.Select(r => r.Id).ToList();
+                await _db.ProcessSheetCells.Where(c => orphanIds.Contains(c.RowId)).ExecuteDeleteAsync(writeCt);
+                await _db.ProcessSheetRowConditions.Where(c => orphanIds.Contains(c.RowId)).ExecuteDeleteAsync(writeCt);
+                await _db.ProcessSheetRows.Where(r => orphanIds.Contains(r.Id)).ExecuteDeleteAsync(writeCt);
             }
 
             sheet.UpdatedAt = DateTime.UtcNow;
             await _db.SaveChangesAsync(writeCt);
             await tx.CommitAsync(writeCt);
+            InvalidateProcessCache(sheet.DeviceName, id);
+            return (await GetAsync(id, includeRows: false, writeCt))!;
+            });
+        }
 
-            sheet.Columns = columnEntities;
-            sheet.ConditionColumns = orderedCondCols;
-            sheet.Rows = rowEntities;
-            return ToDetail(sheet);
+        /// <summary>条件列按 Id/名称更新；保留稳定 Id（供 SaveGrid / 结构保存共用）。</summary>
+        private async Task<Dictionary<string, ProcessSheetConditionColumn>> UpsertConditionColumnsAsync(
+            long sheetId,
+            IReadOnlyList<ProcessSheetConditionColumnDto>? columns,
+            CancellationToken ct)
+        {
+            var existingCond = await _db.ProcessSheetConditionColumns.Where(c => c.SheetId == sheetId).ToListAsync(ct);
+            var condById = existingCond.ToDictionary(c => c.Id);
+            var condByName = new Dictionary<string, ProcessSheetConditionColumn>(StringComparer.OrdinalIgnoreCase);
+            foreach (var c in existingCond)
+                condByName[c.Name] = c;
+
+            var map = new Dictionary<string, ProcessSheetConditionColumn>(StringComparer.OrdinalIgnoreCase);
+            var kept = new HashSet<ProcessSheetConditionColumn>();
+            var list = (columns ?? Array.Empty<ProcessSheetConditionColumnDto>()).OrderBy(c => c.SortOrder).ToList();
+            for (var i = 0; i < list.Count; i++)
+            {
+                var c = list[i];
+                var sourceType = NormalizeSourceType(c.SourceType);
+                var attrKey = ResolveConditionAttributeKey(sourceType, c.AttributeKey, c.SignalConfigId);
+                var name = !string.IsNullOrWhiteSpace(c.Name) ? c.Name.Trim()
+                    : (!string.IsNullOrEmpty(attrKey) ? attrKey : string.Empty);
+                if (string.IsNullOrEmpty(name)) continue;
+                if (string.IsNullOrEmpty(attrKey)) attrKey = name;
+
+                ProcessSheetConditionColumn? entity = null;
+                if (c.Id is > 0 && condById.TryGetValue(c.Id.Value, out var byIdHit))
+                    entity = byIdHit;
+                else if (condByName.TryGetValue(name, out var byNameHit))
+                    entity = byNameHit;
+
+                if (entity == null)
+                {
+                    entity = new ProcessSheetConditionColumn
+                    {
+                        SheetId = sheetId,
+                        CreatedAt = DateTime.UtcNow
+                    };
+                    _db.ProcessSheetConditionColumns.Add(entity);
+                }
+
+                entity.Name = name;
+                entity.SourceType = sourceType;
+                entity.AttributeKey = attrKey;
+                entity.SignalConfigId = sourceType == "Signal" ? c.SignalConfigId : null;
+                entity.LookupTableId = c.LookupTableId;
+                entity.SourceSwitchSignalId = ConditionSourceSwitch.NormalizeSignalId(sourceType, c.SourceSwitchSignalId);
+                entity.SourceKeyMap = ConditionSourceSwitch.Serialize(sourceType, c.SourceSwitchSignalId, c.SourceKeyRules);
+                entity.SortOrder = c.SortOrder != 0 ? c.SortOrder : i;
+                entity.Enable = c.Enable;
+
+                condByName[entity.Name] = entity;
+                kept.Add(entity);
+                var key = !string.IsNullOrWhiteSpace(c.ClientKey)
+                    ? c.ClientKey!
+                    : (c.Id?.ToString() ?? $"cond-col-{i}");
+                map[key] = entity;
+            }
+
+            var orphans = existingCond.Where(c => !kept.Contains(c)).ToList();
+            if (orphans.Count > 0)
+            {
+                var orphanCondIds = orphans.Select(c => c.Id).ToList();
+                await _db.ProcessSheetRowConditions
+                    .Where(rc => rc.ConditionColumnId != null && orphanCondIds.Contains(rc.ConditionColumnId.Value))
+                    .ExecuteDeleteAsync(ct);
+                _db.ProcessSheetConditionColumns.RemoveRange(orphans);
+            }
+
+            return map;
         }
 
         public async Task<ProcessSheetDetailDto> AppendGridAsync(long id, ProcessSheetGridRequest req, CancellationToken ct = default)
@@ -502,8 +693,10 @@ namespace FanucDataCollector.Services.Sheets
                     exist.ValueSource = NormalizeValueSource(c.ValueSource);
                     exist.LookupTableId = c.LookupTableId;
                     exist.LookupColumnKey = string.IsNullOrWhiteSpace(c.LookupColumnKey) ? null : c.LookupColumnKey.Trim();
+                    ApplyColumnValueSwitch(exist, c);
                     colKeyToEntity[key] = exist;
                     colKeyToEntity[exist.Id.ToString()] = exist;
+                    colKeyToEntity[exist.ParamName] = exist;
                     continue;
                 }
                 var kind = ProcessColumnKinds.Normalize(c.ColumnKind);
@@ -531,6 +724,7 @@ namespace FanucDataCollector.Services.Sheets
                     Enable = c.Enable,
                     CreatedAt = DateTime.UtcNow
                 };
+                ApplyColumnValueSwitch(entity, c);
                 _db.ProcessSheetColumns.Add(entity);
                 byName[name] = entity;
                 colKeyToEntity[key] = entity;
@@ -554,9 +748,7 @@ namespace FanucDataCollector.Services.Sheets
             {
                 var c = reqCondCols[i];
                 var sourceType = NormalizeSourceType(c.SourceType);
-                var attrKey = (c.AttributeKey ?? string.Empty).Trim();
-                if (string.IsNullOrEmpty(attrKey) && sourceType == "Signal" && c.SignalConfigId is > 0)
-                    attrKey = $"signal:{c.SignalConfigId}";
+                var attrKey = ResolveConditionAttributeKey(sourceType, c.AttributeKey, c.SignalConfigId);
                 var name = !string.IsNullOrWhiteSpace(c.Name) ? c.Name.Trim()
                     : (!string.IsNullOrEmpty(attrKey) ? attrKey : string.Empty);
                 if (string.IsNullOrEmpty(name)) continue;
@@ -608,6 +800,8 @@ namespace FanucDataCollector.Services.Sheets
                 if (!string.IsNullOrWhiteSpace(c.ClientKey)) colKeyToEntity[c.ClientKey!] = col;
                 if (c.Id is > 0) colKeyToEntity[c.Id.Value.ToString()] = col;
                 colKeyToEntity[col.Id.ToString()] = col;
+                // 兼容前端按 ParamName 提交单元格
+                colKeyToEntity[col.ParamName] = col;
             }
 
             foreach (var c in reqCondCols)
@@ -717,13 +911,16 @@ namespace FanucDataCollector.Services.Sheets
                 foreach (var cond in ResolveRowConditions(r, condColKeyToEntity, orderedCondCols))
                     rowEntity.Conditions.Add(cond);
 
+                var seenColIds = new HashSet<long>();
                 foreach (var kv in r.Cells ?? new Dictionary<string, string>())
                 {
                     if (!colKeyToEntity.TryGetValue(kv.Key, out var col))
                         col = colKeyToEntity.Values.FirstOrDefault(x => x.Id.ToString() == kv.Key);
                     if (col == null) continue;
-                    var text = kv.Value?.Trim() ?? string.Empty;
-                    if (text.Length == 0) continue;
+                    // 同一列可能被 clientKey/id/paramName 重复提交，按列去重
+                    if (col.Id > 0 && !seenColIds.Add(col.Id)) continue;
+                    // 空值按 0 落库，避免前端未填时单元格丢失
+                    var text = string.IsNullOrWhiteSpace(kv.Value) ? "0" : kv.Value.Trim();
                     rowEntity.Cells.Add(new ProcessSheetCell { Column = col, ValueText = text });
                 }
 
@@ -734,10 +931,8 @@ namespace FanucDataCollector.Services.Sheets
 
             sheet.UpdatedAt = DateTime.UtcNow;
             await _db.SaveChangesAsync(writeCt);
-            sheet.Columns = existingCols;
-            sheet.ConditionColumns = orderedCondCols;
-            sheet.Rows = new List<ProcessSheetRow>();
-            return ToDetail(sheet);
+            InvalidateProcessCache(sheet.DeviceName, id);
+            return (await GetAsync(id, includeRows: false, writeCt))!;
         }
 
         public async Task UpdateRowAsync(long sheetId, long rowId, ProcessSheetRowDto req, CancellationToken ct = default)
@@ -791,6 +986,8 @@ namespace FanucDataCollector.Services.Sheets
             var sheet = await _db.ProcessSheets.FirstAsync(s => s.Id == sheetId, ct);
             sheet.UpdatedAt = DateTime.UtcNow;
             await _db.SaveChangesAsync(ct);
+            // 单行保存必须失效匹配快照，否则会继续用旧期望值（如期望仍显示 2，库内已是 1）
+            InvalidateProcessCache(sheet.DeviceName, sheetId);
         }
 
         public async Task<ConditionUniquenessResult> CheckConditionUniqueAsync(
@@ -851,20 +1048,18 @@ namespace FanucDataCollector.Services.Sheets
             for (var ci = 0; ci < raw.Count; ci++)
             {
                 var cond = raw[ci];
-                var sourceType = NormalizeSourceType(cond.SourceType);
-                var key = (cond.AttributeKey ?? string.Empty).Trim();
-                if (sourceType == "Signal" && string.IsNullOrEmpty(key) && cond.SignalConfigId is > 0)
-                    key = $"signal:{cond.SignalConfigId}";
-                if (string.IsNullOrEmpty(key) && sourceType != "Signal")
-                    continue;
-                if (sourceType == "Signal" && cond.SignalConfigId is not > 0 && string.IsNullOrEmpty(key))
+                    var sourceType = NormalizeSourceType(cond.SourceType);
+                var key = ResolveConditionAttributeKey(sourceType, cond.AttributeKey, cond.SignalConfigId);
+                    if (string.IsNullOrEmpty(key) && sourceType != "Signal")
+                        continue;
+                if (sourceType == "Signal" && cond.SignalConfigId is not > 0)
                     continue;
                 list.Add(new ProcessSheetRowCondition
-                {
+                    {
                     ConditionColumnId = cond.ConditionColumnId is > 0 ? cond.ConditionColumnId : null,
-                    SourceType = sourceType,
-                    AttributeKey = string.IsNullOrEmpty(key) ? $"signal:{cond.SignalConfigId}" : key,
-                    SignalConfigId = sourceType == "Signal" ? cond.SignalConfigId : null,
+                        SourceType = sourceType,
+                        AttributeKey = key,
+                        SignalConfigId = sourceType == "Signal" ? cond.SignalConfigId : null,
                     SourceSwitchSignalId = ConditionSourceSwitch.NormalizeSignalId(sourceType, cond.SourceSwitchSignalId),
                     SourceKeyMap = ConditionSourceSwitch.Serialize(sourceType, cond.SourceSwitchSignalId, cond.SourceKeyRules),
                     AttributeValue = (cond.AttributeValue ?? string.Empty).Trim()
@@ -884,6 +1079,62 @@ namespace FanucDataCollector.Services.Sheets
 
         public async Task<ProcessSheetRowsPageDto> ListRowsAsync(long id, int skip, int take, CancellationToken ct = default)
             => await ListRowsAsync(id, skip, take, includeTotal: true, ct);
+
+        public async Task<ProcessSheetRowDto?> GetRowAsync(long sheetId, long rowId, CancellationToken ct = default)
+        {
+            var row = await _db.ProcessSheetRows.AsNoTracking()
+                .Where(r => r.SheetId == sheetId && r.Id == rowId)
+                .Select(r => new { r.Id, r.Enable, r.SortOrder, r.Remark })
+                .FirstOrDefaultAsync(ct);
+            if (row == null) return null;
+
+            var condCols = await _db.ProcessSheetConditionColumns.AsNoTracking()
+                .Where(c => c.SheetId == sheetId)
+                .Select(c => c.Id)
+                .ToListAsync(ct);
+            var condColIds = new HashSet<long>(condCols);
+
+            var rowConds = await _db.ProcessSheetRowConditions.AsNoTracking()
+                .Where(c => c.RowId == rowId)
+                .OrderBy(c => c.DisplayOrder)
+                .ToListAsync(ct);
+            var cellsRaw = await _db.ProcessSheetCells.AsNoTracking()
+                .Where(c => c.RowId == rowId)
+                .Select(c => new { c.ColumnId, c.ValueText })
+                .ToListAsync(ct);
+
+            var cells = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var cell in cellsRaw)
+                cells[cell.ColumnId.ToString()] = cell.ValueText ?? string.Empty;
+
+            var conditionCells = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var c in rowConds)
+            {
+                if (c.ConditionColumnId is > 0 && condColIds.Contains(c.ConditionColumnId.Value))
+                    conditionCells[c.ConditionColumnId.Value.ToString()] = c.AttributeValue ?? string.Empty;
+            }
+
+            return new ProcessSheetRowDto
+            {
+                Id = row.Id,
+                Enable = row.Enable,
+                SortOrder = row.SortOrder,
+                Remark = row.Remark,
+                ClientKey = row.Id.ToString(),
+                Conditions = rowConds.Select(c => new ProcessSheetConditionDto
+                {
+                    ConditionColumnId = c.ConditionColumnId,
+                    SourceType = string.IsNullOrWhiteSpace(c.SourceType) ? "ProductAttribute" : c.SourceType,
+                    AttributeKey = c.AttributeKey,
+                    SignalConfigId = c.SignalConfigId,
+                    SourceSwitchSignalId = c.SourceSwitchSignalId,
+                    SourceKeyRules = ConditionSourceSwitch.Deserialize(c.SourceKeyMap),
+                    AttributeValue = c.AttributeValue
+                }).ToList(),
+                ConditionCells = conditionCells,
+                Cells = cells
+            };
+        }
 
         public async Task<ProcessSheetRowsPageDto> ListRowsAsync(long id, int skip, int take, bool includeTotal, CancellationToken ct = default)
         {
@@ -1001,6 +1252,7 @@ namespace FanucDataCollector.Services.Sheets
             foreach (var c in existing)
                 byName[c.ParamName] = c;
 
+            var keptCols = new HashSet<ProcessSheetColumn>();
             var order = 0;
             foreach (var c in (req.Columns ?? new()).OrderBy(x => x.SortOrder))
             {
@@ -1035,14 +1287,29 @@ namespace FanucDataCollector.Services.Sheets
                 entity.Bit = c.Bit;
                 entity.DataType = string.IsNullOrWhiteSpace(c.DataType) ? null : c.DataType.Trim();
                 entity.AddressRaw = string.IsNullOrWhiteSpace(c.AddressRaw) ? null : c.AddressRaw.Trim();
+                // 切换写入信号后，若客户端仍带旧地址，以信号配置为准覆盖
+                await ApplyWriteColumnFromSignalAsync(entity, c.SignalConfigId, writeCt);
                 entity.SortOrder = c.SortOrder != 0 ? c.SortOrder : order;
                 entity.ColumnKind = kind;
                 entity.ValueSource = NormalizeValueSource(c.ValueSource);
                 entity.LookupTableId = c.LookupTableId;
                 entity.LookupColumnKey = string.IsNullOrWhiteSpace(c.LookupColumnKey) ? null : c.LookupColumnKey.Trim();
+                ApplyColumnValueSwitch(entity, c);
                 entity.Enable = c.Enable;
                 byName[entity.ParamName] = entity;
+                keptCols.Add(entity);
                 order++;
+            }
+
+            // 请求中未出现的参数列视为已删除（与条件列 orphans 逻辑一致）
+            var orphanCols = existing.Where(c => !keptCols.Contains(c)).ToList();
+            if (orphanCols.Count > 0)
+            {
+                var orphanColIds = orphanCols.Select(c => c.Id).ToList();
+                await _db.ProcessSheetCells
+                    .Where(cell => orphanColIds.Contains(cell.ColumnId))
+                    .ExecuteDeleteAsync(writeCt);
+                _db.ProcessSheetColumns.RemoveRange(orphanCols);
             }
 
             if (req.ConditionColumns != null)
@@ -1058,9 +1325,7 @@ namespace FanucDataCollector.Services.Sheets
                 foreach (var c in req.ConditionColumns.OrderBy(x => x.SortOrder))
                 {
                     var sourceType = NormalizeSourceType(c.SourceType);
-                    var attrKey = (c.AttributeKey ?? string.Empty).Trim();
-                    if (string.IsNullOrEmpty(attrKey) && sourceType == "Signal" && c.SignalConfigId is > 0)
-                        attrKey = $"signal:{c.SignalConfigId}";
+                    var attrKey = ResolveConditionAttributeKey(sourceType, c.AttributeKey, c.SignalConfigId);
                     var name = !string.IsNullOrWhiteSpace(c.Name) ? c.Name.Trim()
                         : (!string.IsNullOrEmpty(attrKey) ? attrKey : string.Empty);
                     if (string.IsNullOrEmpty(name)) continue;
@@ -1098,11 +1363,18 @@ namespace FanucDataCollector.Services.Sheets
 
                 var orphans = existingCond.Where(c => !kept.Contains(c)).ToList();
                 if (orphans.Count > 0)
+                {
+                    var orphanCondIds = orphans.Select(c => c.Id).ToList();
+                    await _db.ProcessSheetRowConditions
+                        .Where(rc => rc.ConditionColumnId != null && orphanCondIds.Contains(rc.ConditionColumnId.Value))
+                        .ExecuteDeleteAsync(writeCt);
                     _db.ProcessSheetConditionColumns.RemoveRange(orphans);
+                }
             }
 
             sheet.UpdatedAt = DateTime.UtcNow;
             await _db.SaveChangesAsync(writeCt);
+            InvalidateProcessCache(sheet.DeviceName, id);
             return (await GetAsync(id, includeRows: false, writeCt))!;
         }
 
@@ -1114,27 +1386,393 @@ namespace FanucDataCollector.Services.Sheets
 
             var attrs = NormalizeAttributes(req.Attributes);
 
-            // 预读本设备工艺表中出现的信号条件值
-            var signalIds = await _db.ProcessSheets.AsNoTracking()
-                .Where(s => s.DeviceName == deviceName && s.Enable)
-                .SelectMany(s => s.Rows.Where(r => r.Enable).SelectMany(r => r.Conditions))
-                .Where(c => c.SourceType == "Signal" && c.SignalConfigId != null)
-                .Select(c => c.SignalConfigId!.Value)
-                .Distinct()
-                .ToListAsync(ct);
-            var switchIds = await _db.ProcessSheets.AsNoTracking()
-                .Where(s => s.DeviceName == deviceName && s.Enable)
-                .SelectMany(s => s.Rows.Where(r => r.Enable).SelectMany(r => r.Conditions))
-                .Where(c => c.SourceSwitchSignalId != null)
-                .Select(c => c.SourceSwitchSignalId!.Value)
-                .Distinct()
-                .ToListAsync(ct);
-            foreach (var sid in switchIds)
+            ProcessSheetMatchSnapshot snap;
+            if (_matchCache.TryGetProcessSheets(deviceName, out var cached) && cached != null)
             {
-                if (!signalIds.Contains(sid)) signalIds.Add(sid);
+                snap = cached;
             }
+            else
+            {
+                snap = await BuildProcessMatchSnapshotAsync(deviceName, ct);
+                _matchCache.SetProcessSheets(deviceName, snap);
+            }
+
+            var sheets = snap.Sheets.AsEnumerable();
+            if (req.SheetId is > 0)
+                sheets = sheets.Where(s => s.Id == req.SheetId.Value);
+            var sheetList = sheets.OrderByDescending(s => s.Priority).ThenBy(s => s.Name).ToList();
+
+            if (sheetList.Count == 0)
+            {
+                return new ProcessSheetMatchResult
+                {
+                    Matched = false,
+                    Message = req.SheetId is > 0
+                        ? $"指定工艺表 #{req.SheetId} 不存在、未启用或不属于设备 {deviceName}"
+                        : $"设备 {deviceName} 没有启用的工艺参数表"
+                };
+            }
+
+            // 指定行 / 跨表取值下发：跳过属性匹配，直接组装写入项（手动试下发）
+            if (req.SheetId is > 0
+                && (req.RowId is > 0 || (req.ValueSourceSheetId is > 0 && req.ValueSourceRowId is > 0)))
+            {
+                var forcedSheet = snap.Sheets.FirstOrDefault(s => s.Id == req.SheetId.Value);
+                if (forcedSheet == null)
+                {
+                    return new ProcessSheetMatchResult
+                    {
+                        Matched = false,
+                        Message = $"指定工艺表 #{req.SheetId} 不存在、未启用或不属于设备 {deviceName}"
+                    };
+                }
+
+                ProcessRowSnap valueRow;
+                string forcedMsg;
+                if (req.ValueSourceSheetId is > 0 && req.ValueSourceRowId is > 0)
+                {
+                    var srcSheet = snap.Sheets.FirstOrDefault(s => s.Id == req.ValueSourceSheetId.Value);
+                    if (srcSheet == null)
+                    {
+                        return new ProcessSheetMatchResult
+                        {
+                            Matched = false,
+                            Message = $"取值源工艺表 #{req.ValueSourceSheetId} 不存在、未启用或不属于设备 {deviceName}"
+                        };
+                    }
+
+                    var srcRow = srcSheet.Rows.FirstOrDefault(r => r.Id == req.ValueSourceRowId.Value);
+                    if (srcRow == null)
+                    {
+                        return new ProcessSheetMatchResult
+                        {
+                            Matched = false,
+                            Message = $"工艺表「{srcSheet.Name}」中不存在行 #{req.ValueSourceRowId}"
+                        };
+                    }
+
+                    valueRow = RemapRowCellsByParamName(forcedSheet, srcSheet, srcRow);
+                    forcedMsg = srcSheet.Id == forcedSheet.Id
+                        ? "已按指定行组装（未校验工单/产品条件）"
+                        : $"已按源表「{srcSheet.Name}」行 #{srcRow.Id} 取值，写入表「{forcedSheet.Name}」地址（未校验工单/产品条件）";
+                }
+                else
+                {
+                    var forcedRow = forcedSheet.Rows.FirstOrDefault(r => r.Id == req.RowId!.Value);
+                    if (forcedRow == null)
+                    {
+                        return new ProcessSheetMatchResult
+                        {
+                            Matched = false,
+                            Message = $"工艺表「{forcedSheet.Name}」中不存在行 #{req.RowId}"
+                        };
+                    }
+
+                    valueRow = forcedRow;
+                    forcedMsg = "已按指定行组装（未校验工单/产品条件）";
+                }
+
+                var forcedSignals = await ReadProcessSignalValuesAsync(deviceName, new[] { forcedSheet }, includeDisabledRows: true, ct);
+                return BuildMatchResultFromHit(
+                    forcedSheet,
+                    valueRow,
+                    attrs,
+                    forcedSignals,
+                    forcedMsg);
+            }
+
+            // 从快照收集信号 ID（替代多次 SelectMany 查库）
+            var signalValues = await ReadProcessSignalValuesAsync(deviceName, sheetList, includeDisabledRows: false, ct);
+
+            ProcessSheetSnap? hitSheet = null;
+            ProcessRowSnap? hitRow = null;
+            var totalHits = 0;
+            var scannedRows = 0;
+
+            // 未命中时：1) 失配最少的参考行；2) 属性条件全过、仅信号挡住的行（避免误以为「按几个字段挑了一行」）
+            ProcessSheetSnap? nearestSheet = null;
+            ProcessRowSnap? nearestRow = null;
+            List<ProcessSheetMatchMismatchDto>? nearestMismatches = null;
+
+            ProcessSheetSnap? attrOkSheet = null;
+            ProcessRowSnap? attrOkRow = null;
+            List<ProcessSheetMatchMismatchDto>? attrOkSignalMismatches = null;
+
+            // 属性全过 + 金物位置信号已对上（避免只亮出「位置期望=2」的 attrOk 行）
+            ProcessSheetSnap? positionOkSheet = null;
+            ProcessRowSnap? positionOkRow = null;
+            List<ProcessSheetMatchMismatchDto>? positionOkSignalMismatches = null;
+
+            ProcessSheetSnap? signalOkSheet = null;
+            ProcessRowSnap? signalOkRow = null;
+            List<ProcessSheetMatchMismatchDto>? signalOkAttrMismatches = null;
+
+            ProcessSheetSnap? comparedSheet = null;
+            ProcessRowSnap? comparedRow = null;
+            List<ProcessSheetMatchMismatchDto>? comparedMismatches = null;
+            var compareRowId = req.CompareRowId is > 0 ? req.CompareRowId.Value : 0L;
+
+            foreach (var sheet in sheetList)
+            {
+                var condColMap = sheet.ConditionColumns.ToDictionary(
+                    c => c.Id,
+                    c => new ProcessSheetConditionColumn
+                    {
+                        Id = c.Id,
+                        Name = c.Name,
+                        SourceType = c.SourceType,
+                        AttributeKey = c.AttributeKey,
+                        SignalConfigId = c.SignalConfigId,
+                        LookupTableId = c.LookupTableId,
+                        SourceSwitchSignalId = c.SourceSwitchSignalId,
+                        SourceKeyMap = c.SourceKeyMap,
+                        Enable = c.Enable,
+                        SortOrder = c.SortOrder
+                    });
+
+                foreach (var rowSnap in sheet.Rows.Where(r => r.Enable).OrderBy(r => r.SortOrder).ThenBy(r => r.Id))
+                {
+                    scannedRows++;
+                    var rowEntity = new ProcessSheetRow
+                    {
+                        Id = rowSnap.Id,
+                        Enable = rowSnap.Enable,
+                        SortOrder = rowSnap.SortOrder,
+                        Conditions = rowSnap.Conditions.Select(c => new ProcessSheetRowCondition
+                        {
+                            ConditionColumnId = c.ConditionColumnId,
+                            SourceType = c.SourceType,
+                            AttributeKey = c.AttributeKey,
+                            AttributeValue = c.AttributeValue,
+                            SignalConfigId = c.SignalConfigId,
+                            SourceSwitchSignalId = c.SourceSwitchSignalId,
+                            SourceKeyMap = c.SourceKeyMap,
+                            DisplayOrder = c.DisplayOrder
+                        }).ToList()
+                    };
+                    // 每一行都对「全部启用条件」做 AND 评估，不是先按少数字段挑行再比其它字段
+                    var mismatches = EvaluateRowMismatches(rowEntity, attrs, signalValues, condColMap);
+                    if (mismatches.Count == 0)
+                    {
+                    totalHits++;
+                    if (hitSheet == null)
+                    {
+                        hitSheet = sheet;
+                            hitRow = rowSnap;
+                        }
+                    }
+                    else if (hitSheet == null)
+                    {
+                        if (nearestMismatches == null
+                            || mismatches.Count < nearestMismatches.Count
+                            || (mismatches.Count == nearestMismatches.Count
+                                && (nearestRow == null
+                                    || rowSnap.SortOrder < nearestRow.SortOrder
+                                    || (rowSnap.SortOrder == nearestRow.SortOrder && rowSnap.Id < nearestRow.Id))))
+                        {
+                            nearestSheet = sheet;
+                            nearestRow = rowSnap;
+                            nearestMismatches = mismatches;
+                        }
+
+                        var signalOnly = mismatches.Where(IsSignalSourceMismatch).ToList();
+                        var attrOnly = mismatches.Where(m => !IsSignalSourceMismatch(m)).ToList();
+                        if (attrOnly.Count == 0 && signalOnly.Count > 0)
+                        {
+                            if (attrOkSignalMismatches == null
+                                || signalOnly.Count < attrOkSignalMismatches.Count
+                                || (signalOnly.Count == attrOkSignalMismatches.Count
+                                    && (attrOkRow == null
+                                        || rowSnap.SortOrder < attrOkRow.SortOrder
+                                        || (rowSnap.SortOrder == attrOkRow.SortOrder && rowSnap.Id < attrOkRow.Id))))
+                            {
+                                attrOkSheet = sheet;
+                                attrOkRow = rowSnap;
+                                attrOkSignalMismatches = signalOnly;
+                            }
+
+                            // 金物位置已对上：失配列表里不再出现「金物位置」
+                            var positionMatched = !signalOnly.Any(m =>
+                                !string.IsNullOrEmpty(m.ColumnName)
+                                && m.ColumnName.IndexOf("金物位置", StringComparison.Ordinal) >= 0);
+                            if (positionMatched)
+                            {
+                                if (positionOkSignalMismatches == null
+                                    || signalOnly.Count < positionOkSignalMismatches.Count
+                                    || (signalOnly.Count == positionOkSignalMismatches.Count
+                                        && (positionOkRow == null
+                                            || rowSnap.SortOrder < positionOkRow.SortOrder
+                                            || (rowSnap.SortOrder == positionOkRow.SortOrder
+                                                && rowSnap.Id < positionOkRow.Id))))
+                                {
+                                    positionOkSheet = sheet;
+                                    positionOkRow = rowSnap;
+                                    positionOkSignalMismatches = signalOnly;
+                                }
+                            }
+                        }
+                        if (signalOnly.Count == 0 && attrOnly.Count > 0)
+                        {
+                            if (signalOkAttrMismatches == null
+                                || attrOnly.Count < signalOkAttrMismatches.Count
+                                || (attrOnly.Count == signalOkAttrMismatches.Count
+                                    && (signalOkRow == null
+                                        || rowSnap.SortOrder < signalOkRow.SortOrder
+                                        || (rowSnap.SortOrder == signalOkRow.SortOrder && rowSnap.Id < signalOkRow.Id))))
+                            {
+                                signalOkSheet = sheet;
+                                signalOkRow = rowSnap;
+                                signalOkAttrMismatches = attrOnly;
+                            }
+                        }
+                    }
+
+                    if (compareRowId > 0 && rowSnap.Id == compareRowId)
+                    {
+                        comparedSheet = sheet;
+                        comparedRow = rowSnap;
+                        comparedMismatches = mismatches;
+                    }
+                }
+
+                if (hitSheet != null) break;
+            }
+
+            if (hitSheet == null || hitRow == null)
+            {
+                var msg =
+                    $"未匹配到工艺行（已扫描 {scannedRows} 行启用数据；每一行需全部条件一致，不是先按少数字段锁定一行）。";
+                if (positionOkRow != null && positionOkSignalMismatches is { Count: > 0 })
+                {
+                    msg +=
+                        $"发现「属性已对上且金物位置信号已对上」的行：表「{positionOkSheet?.Name}」排序#{positionOkRow.SortOrder}（行Id={positionOkRow.Id}），" +
+                        $"仍被 {positionOkSignalMismatches.Count} 项其它信号挡住（常见为金物类型/H/d0/D/t/焊缝道数等；请逐项对照，勿只看位置）。";
+                }
+                else if (attrOkRow != null && attrOkSignalMismatches is { Count: > 0 })
+                {
+                    msg +=
+                        $"发现「工单/属性条件已全部对上」的行：表「{attrOkSheet?.Name}」排序#{attrOkRow.SortOrder}（行Id={attrOkRow.Id}），" +
+                        $"但仍被 {attrOkSignalMismatches.Count} 项设备信号条件挡住（信号读数与表行期望不一致；试匹配 JSON 不会替代信号读数）。";
+                }
+                else if (signalOkRow != null && signalOkAttrMismatches is { Count: > 0 })
+                {
+                    msg +=
+                        $"发现「设备信号条件已全部对上」的行：表「{signalOkSheet?.Name}」排序#{signalOkRow.SortOrder}（行Id={signalOkRow.Id}），" +
+                        $"但仍被 {signalOkAttrMismatches.Count} 项工单/属性条件挡住。";
+                }
+                else if (nearestMismatches is { Count: > 0 } && nearestSheet != null && nearestRow != null)
+                {
+                    msg +=
+                        $"失配最少的参考行：表「{nearestSheet.Name}」排序#{nearestRow.SortOrder}（行Id={nearestRow.Id}），仍有 {nearestMismatches.Count} 项对不上。";
+                }
+
+                if (compareRowId > 0)
+                {
+                    if (comparedRow == null)
+                        msg += $"请求对照行 Id={compareRowId} 未在启用行中找到。";
+                    else if (comparedMismatches is { Count: 0 })
+                        msg += $"对照行 Id={compareRowId} 在当前读数下条件已全部对上（若仍显示未命中请刷新缓存/重试）。";
+                    else
+                        msg +=
+                            $"对照行 Id={comparedRow.Id}（排序#{comparedRow.SortOrder}）仍有 {comparedMismatches.Count} 项对不上，详见 comparedRowMismatches。";
+                }
+
+                // UnmatchedConditions：优先「位置已对上」→「属性全过」→「信号全过」→ 失配最少；
+                // 若指定了 CompareRowId，优先展示该行失配
+                List<ProcessSheetMatchMismatchDto> showMismatches;
+                if (comparedMismatches is { Count: > 0 })
+                    showMismatches = comparedMismatches;
+                else if (positionOkSignalMismatches is { Count: > 0 })
+                    showMismatches = positionOkSignalMismatches;
+                else if (attrOkSignalMismatches is { Count: > 0 })
+                    showMismatches = attrOkSignalMismatches;
+                else if (signalOkAttrMismatches is { Count: > 0 })
+                    showMismatches = signalOkAttrMismatches;
+                else
+                    showMismatches = nearestMismatches ?? new List<ProcessSheetMatchMismatchDto>();
+
+                return new ProcessSheetMatchResult
+                {
+                    Matched = false,
+                    // 指定表未命中时带回 SheetId，便于子前端按绑定表分桶标红
+                    SheetId = req.SheetId is > 0 ? req.SheetId : nearestSheet?.Id,
+                    SheetName = req.SheetId is > 0
+                        ? sheetList.FirstOrDefault(s => s.Id == req.SheetId.Value)?.Name
+                        : nearestSheet?.Name,
+                    Message = msg,
+                    UnmatchedConditions = showMismatches,
+                    NearestSheetId = nearestSheet?.Id,
+                    NearestSheetName = nearestSheet?.Name,
+                    NearestRowId = nearestRow?.Id,
+                    NearestRowSortOrder = nearestRow?.SortOrder,
+                    AttrOkRowId = attrOkRow?.Id,
+                    AttrOkRowSortOrder = attrOkRow?.SortOrder,
+                    AttrOkSheetName = attrOkSheet?.Name,
+                    AttrOkSignalMismatches = attrOkSignalMismatches ?? new List<ProcessSheetMatchMismatchDto>(),
+                    SignalOkRowId = signalOkRow?.Id,
+                    SignalOkRowSortOrder = signalOkRow?.SortOrder,
+                    SignalOkSheetName = signalOkSheet?.Name,
+                    SignalOkAttrMismatches = signalOkAttrMismatches ?? new List<ProcessSheetMatchMismatchDto>(),
+                    PositionOkRowId = positionOkRow?.Id,
+                    PositionOkRowSortOrder = positionOkRow?.SortOrder,
+                    PositionOkSheetName = positionOkSheet?.Name,
+                    PositionOkSignalMismatches = positionOkSignalMismatches ?? new List<ProcessSheetMatchMismatchDto>(),
+                    ComparedRowId = comparedRow?.Id,
+                    ComparedRowSortOrder = comparedRow?.SortOrder,
+                    ComparedSheetName = comparedSheet?.Name,
+                    ComparedRowMismatches = comparedMismatches ?? new List<ProcessSheetMatchMismatchDto>(),
+                    ScannedRowCount = scannedRows
+                };
+            }
+
+            if (totalHits > 1)
+            {
+                _logger.LogWarning(
+                    "工艺参数表多行命中 Device={Device} Hits={Hits}，已取 Sheet={SheetId} Row={RowId}",
+                    deviceName, totalHits, hitSheet.Id, hitRow.Id);
+            }
+
+            return BuildMatchResultFromHit(
+                hitSheet,
+                hitRow,
+                attrs,
+                signalValues,
+                totalHits > 1 ? $"匹配成功（本表有 {totalHits} 行命中，已取排序最前一行）" : "匹配成功");
+        }
+
+        private async Task<Dictionary<long, string>> ReadProcessSignalValuesAsync(
+            string deviceName,
+            IEnumerable<ProcessSheetSnap> sheets,
+            bool includeDisabledRows,
+            CancellationToken ct)
+        {
+            var signalIdSet = new HashSet<long>();
+            foreach (var s in sheets)
+            {
+                foreach (var c in s.ConditionColumns)
+                {
+                    if (c.SignalConfigId is > 0) signalIdSet.Add(c.SignalConfigId.Value);
+                    if (c.SourceSwitchSignalId is > 0) signalIdSet.Add(c.SourceSwitchSignalId.Value);
+                    ConditionSourceSwitch.CollectRuleSignalIds(c.SourceKeyMap, signalIdSet);
+                }
+                foreach (var col in s.Columns)
+                {
+                    if (col.ValueSwitchSignalId is > 0) signalIdSet.Add(col.ValueSwitchSignalId.Value);
+                    ConditionSourceSwitch.CollectRuleSignalIds(col.ValueSwitchMap, signalIdSet);
+                }
+                foreach (var row in s.Rows.Where(r => includeDisabledRows || r.Enable))
+                {
+                    foreach (var cond in row.Conditions)
+                    {
+                        if (cond.SignalConfigId is > 0) signalIdSet.Add(cond.SignalConfigId.Value);
+                        if (cond.SourceSwitchSignalId is > 0) signalIdSet.Add(cond.SourceSwitchSignalId.Value);
+                        ConditionSourceSwitch.CollectRuleSignalIds(cond.SourceKeyMap, signalIdSet);
+                    }
+                }
+            }
+
             var signalValues = new Dictionary<long, string>();
-            foreach (var sid in signalIds)
+            foreach (var sid in signalIdSet)
             {
                 try
                 {
@@ -1146,89 +1784,84 @@ namespace FanucDataCollector.Services.Sheets
                     _logger.LogWarning(ex, "读取工艺匹配信号 {SignalId} 失败", sid);
                 }
             }
+            return signalValues;
+        }
 
-            var sheetsQuery = _db.ProcessSheets.AsNoTracking()
-                .Include(s => s.Columns)
-                .Include(s => s.ConditionColumns)
-                .Include(s => s.Rows).ThenInclude(r => r.Conditions)
-                .Include(s => s.Rows).ThenInclude(r => r.Cells)
-                .Where(s => s.DeviceName == deviceName && s.Enable);
-            if (req.SheetId is > 0)
-                sheetsQuery = sheetsQuery.Where(s => s.Id == req.SheetId.Value);
-
-            var sheets = await sheetsQuery
-                .OrderByDescending(s => s.Priority)
-                .ThenBy(s => s.Name)
-                .ToListAsync(ct);
-
-            if (sheets.Count == 0)
+        /// <summary>
+        /// 将源行单元格按 ParamName 映射到目标表列 Id，用于跨表「同参数值、不同地址」下发。
+        /// </summary>
+        private static ProcessRowSnap RemapRowCellsByParamName(
+            ProcessSheetSnap targetSheet,
+            ProcessSheetSnap sourceSheet,
+            ProcessRowSnap sourceRow)
+        {
+            var valueByParam = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var srcColById = sourceSheet.Columns.ToDictionary(c => c.Id);
+            foreach (var kv in sourceRow.CellsByColumnId)
             {
-                return new ProcessSheetMatchResult
-                {
-                    Matched = false,
-                    Message = req.SheetId is > 0
-                        ? $"指定工艺表 #{req.SheetId} 不存在、未启用或不属于设备 {deviceName}"
-                        : $"设备 {deviceName} 没有启用的工艺参数表"
-                };
+                if (!srcColById.TryGetValue(kv.Key, out var col)) continue;
+                var name = (col.ParamName ?? "").Trim();
+                if (string.IsNullOrEmpty(name)) continue;
+                if (ProcessColumnKinds.IsDisplay(col.ColumnKind)) continue;
+                valueByParam[name] = kv.Value ?? "";
             }
 
-            ProcessSheet? hitSheet = null;
-            ProcessSheetRow? hitRow = null;
-            var totalHits = 0;
-
-            foreach (var sheet in sheets)
+            var cells = new Dictionary<long, string>();
+            foreach (var col in targetSheet.Columns)
             {
-                var condColMap = (sheet.ConditionColumns ?? Enumerable.Empty<ProcessSheetConditionColumn>())
-                    .ToDictionary(c => c.Id);
-                var rows = sheet.Rows
-                    .Where(r => r.Enable)
-                    .OrderBy(r => r.SortOrder)
-                    .ThenBy(r => r.Id)
-                    .ToList();
-
-                foreach (var row in rows)
-                {
-                    if (!RowMatches(row, attrs, signalValues, condColMap)) continue;
-                    totalHits++;
-                    if (hitSheet == null)
-                    {
-                        hitSheet = sheet;
-                        hitRow = row;
-                    }
-                }
-
-                // 按优先级：已命中最高优先级表后不再看更低优先级表（仍统计本表内多行）
-                if (hitSheet != null)
-                    break;
+                var name = (col.ParamName ?? "").Trim();
+                if (string.IsNullOrEmpty(name)) continue;
+                if (valueByParam.TryGetValue(name, out var v))
+                    cells[col.Id] = v;
             }
 
-            if (hitSheet == null || hitRow == null)
-                return new ProcessSheetMatchResult { Matched = false, Message = "没有匹配到工艺行（需全部条件全等）" };
-
-            if (totalHits > 1)
+            return new ProcessRowSnap
             {
-                _logger.LogWarning(
-                    "工艺参数表多行命中 Device={Device} Hits={Hits}，已取 Sheet={SheetId} Row={RowId}",
-                    deviceName, totalHits, hitSheet.Id, hitRow.Id);
-            }
+                Id = sourceRow.Id,
+                Enable = sourceRow.Enable,
+                SortOrder = sourceRow.SortOrder,
+                Conditions = sourceRow.Conditions,
+                CellsByColumnId = cells
+            };
+        }
 
+        private static ProcessSheetMatchResult BuildMatchResultFromHit(
+            ProcessSheetSnap hitSheet,
+            ProcessRowSnap hitRow,
+            IReadOnlyDictionary<string, string> attrs,
+            IReadOnlyDictionary<long, string> signalValues,
+            string message)
+        {
             var columns = hitSheet.Columns.OrderBy(c => c.SortOrder).ThenBy(c => c.Id).ToList();
-            var cellMap = hitRow.Cells.ToDictionary(c => c.ColumnId, c => c.ValueText);
             var items = new List<ProcessSheetWriteItemDto>();
             var displayItems = new List<ProcessSheetDisplayItemDto>();
+            var conditionValues = BuildConditionValueMap(hitSheet, hitRow);
             foreach (var c in columns)
             {
-                if (!c.Enable) continue; // 备用/停用列：不下发、也不进仅显示结果
-                var cellValue = cellMap.TryGetValue(c.Id, out var v) ? v : string.Empty;
-                var value = cellValue;
-                // Lookup 列优先取 MatchAttributes[LookupColumnKey]，缺键时回退单元格
-                if (string.Equals(NormalizeValueSource(c.ValueSource), "Lookup", StringComparison.Ordinal)
-                    && !string.IsNullOrWhiteSpace(c.LookupColumnKey)
-                    && attrs.TryGetValue(c.LookupColumnKey.Trim(), out var attrVal)
-                    && attrVal != null)
+                if (!c.Enable) continue;
+                var cellValue = hitRow.CellsByColumnId.TryGetValue(c.Id, out var v) ? v : string.Empty;
+                var colEntity = new ProcessSheetColumn
                 {
-                    value = attrVal;
-                }
+                    Id = c.Id,
+                    ParamName = c.ParamName,
+                    ColumnKind = c.ColumnKind,
+                    ValueSource = c.ValueSource,
+                    LookupTableId = c.LookupTableId,
+                    LookupColumnKey = c.LookupColumnKey,
+                    SignalConfigId = c.SignalConfigId,
+                    AddressType = c.AddressType ?? "",
+                    Address = c.Address,
+                    DbNumber = c.DbNumber,
+                    StartByte = c.StartByte,
+                    Bit = c.Bit,
+                    DataType = c.DataType,
+                    AddressRaw = c.AddressRaw,
+                    ValueSwitchSignalId = c.ValueSwitchSignalId,
+                    ValueSwitchMap = c.ValueSwitchMap,
+                    Enable = c.Enable,
+                    SortOrder = c.SortOrder
+                };
+                var value = ResolveColumnValue(colEntity, cellValue, attrs, signalValues, conditionValues);
                 if (ProcessColumnKinds.IsDisplay(c.ColumnKind))
                 {
                     displayItems.Add(new ProcessSheetDisplayItemDto
@@ -1241,15 +1874,15 @@ namespace FanucDataCollector.Services.Sheets
                 }
                 items.Add(new ProcessSheetWriteItemDto
                 {
-                    ParamName = c.ParamName,
-                    SignalConfigId = c.SignalConfigId,
-                    AddressType = c.AddressType,
-                    Address = c.Address ?? c.StartByte ?? 0,
-                    DbNumber = c.DbNumber,
-                    StartByte = c.StartByte,
-                    Bit = c.Bit,
-                    DataType = c.DataType,
-                    AddressRaw = c.AddressRaw,
+                ParamName = c.ParamName,
+                SignalConfigId = c.SignalConfigId,
+                AddressType = c.AddressType,
+                Address = c.Address ?? c.StartByte ?? 0,
+                DbNumber = c.DbNumber,
+                StartByte = c.StartByte,
+                Bit = c.Bit,
+                DataType = c.DataType,
+                AddressRaw = c.AddressRaw,
                     ValueText = value
                 });
             }
@@ -1257,7 +1890,7 @@ namespace FanucDataCollector.Services.Sheets
             return new ProcessSheetMatchResult
             {
                 Matched = true,
-                Message = totalHits > 1 ? $"匹配成功（本表有 {totalHits} 行命中，已取排序最前一行）" : "匹配成功",
+                Message = message,
                 SheetId = hitSheet.Id,
                 SheetName = hitSheet.Name,
                 RowId = hitRow.Id,
@@ -1277,6 +1910,124 @@ namespace FanucDataCollector.Services.Sheets
                 Items = items,
                 DisplayItems = displayItems
             };
+        }
+
+        private async Task<ProcessSheetMatchSnapshot> BuildProcessMatchSnapshotAsync(string deviceName, CancellationToken ct)
+        {
+            var sheets = await _db.ProcessSheets.AsNoTracking()
+                .Where(s => s.DeviceName == deviceName && s.Enable)
+                .OrderByDescending(s => s.Priority).ThenBy(s => s.Name)
+                .Select(s => new { s.Id, s.Name, s.Priority })
+                .ToListAsync(ct);
+
+            var result = new ProcessSheetMatchSnapshot { DeviceName = deviceName, BuiltAtUtc = DateTime.UtcNow };
+            if (sheets.Count == 0) return result;
+
+            var sheetIds = sheets.Select(s => s.Id).ToList();
+            var columns = await _db.ProcessSheetColumns.AsNoTracking()
+                .Where(c => sheetIds.Contains(c.SheetId)).ToListAsync(ct);
+            var condCols = await _db.ProcessSheetConditionColumns.AsNoTracking()
+                .Where(c => sheetIds.Contains(c.SheetId)).ToListAsync(ct);
+            var rows = await _db.ProcessSheetRows.AsNoTracking()
+                .Where(r => sheetIds.Contains(r.SheetId))
+                .Select(r => new { r.Id, r.SheetId, r.Enable, r.SortOrder })
+                .ToListAsync(ct);
+            var rowIds = rows.Select(r => r.Id).ToList();
+            var conditions = rowIds.Count == 0
+                ? new List<ProcessSheetRowCondition>()
+                : await _db.ProcessSheetRowConditions.AsNoTracking()
+                    .Where(c => rowIds.Contains(c.RowId)).ToListAsync(ct);
+            var cells = rowIds.Count == 0
+                ? new List<(long RowId, long ColumnId, string ValueText)>()
+                : (await _db.ProcessSheetCells.AsNoTracking()
+                    .Where(c => rowIds.Contains(c.RowId))
+                    .Select(c => new { c.RowId, c.ColumnId, c.ValueText })
+                    .ToListAsync(ct))
+                .Select(c => (RowId: c.RowId, ColumnId: c.ColumnId, ValueText: c.ValueText ?? "")).ToList();
+
+            var colsBySheet = columns.GroupBy(c => c.SheetId).ToDictionary(g => g.Key, g => g.ToList());
+            var condColsBySheet = condCols.GroupBy(c => c.SheetId).ToDictionary(g => g.Key, g => g.ToList());
+            var rowsBySheet = rows.GroupBy(r => r.SheetId).ToDictionary(g => g.Key, g => g.ToList());
+            var condsByRow = conditions.GroupBy(c => c.RowId).ToDictionary(g => g.Key, g => g.ToList());
+            var cellsByRow = new Dictionary<long, Dictionary<long, string>>();
+            foreach (var c in cells)
+            {
+                if (!cellsByRow.TryGetValue(c.RowId, out var d))
+                    cellsByRow[c.RowId] = d = new Dictionary<long, string>();
+                d[c.ColumnId] = c.ValueText;
+            }
+
+            foreach (var s in sheets)
+            {
+                colsBySheet.TryGetValue(s.Id, out var scols);
+                condColsBySheet.TryGetValue(s.Id, out var scconds);
+                rowsBySheet.TryGetValue(s.Id, out var srows);
+                result.Sheets.Add(new ProcessSheetSnap
+                {
+                    Id = s.Id,
+                    Name = s.Name,
+                    Priority = s.Priority,
+                    Columns = (scols ?? new()).Select(c => new ProcessColumnSnap
+                    {
+                        Id = c.Id,
+                        ParamName = c.ParamName,
+                        ColumnKind = c.ColumnKind,
+                        ValueSource = c.ValueSource,
+                        LookupTableId = c.LookupTableId,
+                        LookupColumnKey = c.LookupColumnKey,
+                        SignalConfigId = c.SignalConfigId,
+                        AddressType = c.AddressType,
+                        Address = c.Address,
+                        DbNumber = c.DbNumber,
+                        StartByte = c.StartByte,
+                        Bit = c.Bit,
+                        DataType = c.DataType,
+                        AddressRaw = c.AddressRaw,
+                        ValueSwitchSignalId = c.ValueSwitchSignalId,
+                        ValueSwitchMap = c.ValueSwitchMap,
+                        Enable = c.Enable,
+                        SortOrder = c.SortOrder
+                    }).ToList(),
+                    ConditionColumns = (scconds ?? new()).Select(c => new ProcessCondColSnap
+                    {
+                        Id = c.Id,
+                        Name = c.Name,
+                        SourceType = c.SourceType,
+                        AttributeKey = c.AttributeKey,
+                        SignalConfigId = c.SignalConfigId,
+                        LookupTableId = c.LookupTableId,
+                        SourceSwitchSignalId = c.SourceSwitchSignalId,
+                        SourceKeyMap = c.SourceKeyMap,
+                        Enable = c.Enable,
+                        SortOrder = c.SortOrder
+                    }).ToList(),
+                    Rows = (srows ?? new()).Select(r =>
+                    {
+                        condsByRow.TryGetValue(r.Id, out var rc);
+                        cellsByRow.TryGetValue(r.Id, out var cellsMap);
+                        return new ProcessRowSnap
+                        {
+                            Id = r.Id,
+                            Enable = r.Enable,
+                            SortOrder = r.SortOrder,
+                            Conditions = (rc ?? new()).Select(c => new ProcessCondSnap
+                            {
+                                ConditionColumnId = c.ConditionColumnId,
+                                SourceType = c.SourceType,
+                                AttributeKey = c.AttributeKey,
+                                AttributeValue = c.AttributeValue,
+                                SignalConfigId = c.SignalConfigId,
+                                SourceSwitchSignalId = c.SourceSwitchSignalId,
+                                SourceKeyMap = c.SourceKeyMap,
+                                DisplayOrder = c.DisplayOrder
+                            }).ToList(),
+                            CellsByColumnId = cellsMap ?? new Dictionary<long, string>()
+                        };
+                    }).ToList()
+                });
+            }
+
+            return result;
         }
 
         public async Task<ProcessSheetDownloadResult> DownloadAsync(ProcessSheetMatchRequest req, CancellationToken ct = default)
@@ -1417,12 +2168,29 @@ namespace FanucDataCollector.Services.Sheets
             IReadOnlyDictionary<string, string> attrs,
             IReadOnlyDictionary<long, string> signalValues,
             IReadOnlyDictionary<long, ProcessSheetConditionColumn>? conditionColumns = null)
+            => EvaluateRowMismatches(row, attrs, signalValues, conditionColumns).Count == 0;
+
+        /// <summary>
+        /// 评估一行：返回空列表表示命中；否则为未匹配条件明细（会评完全部条件，不只停在第一项）。
+        /// </summary>
+        private static List<ProcessSheetMatchMismatchDto> EvaluateRowMismatches(
+            ProcessSheetRow row,
+            IReadOnlyDictionary<string, string> attrs,
+            IReadOnlyDictionary<long, string> signalValues,
+            IReadOnlyDictionary<long, ProcessSheetConditionColumn>? conditionColumns = null)
         {
+            var mismatches = new List<ProcessSheetMatchMismatchDto>();
             var conditions = row.Conditions?.ToList() ?? new List<ProcessSheetRowCondition>();
             if (conditions.Count == 0)
-                return false; // 无条件行不作为兜底（避免误下发）；需要兜底时显式配条件
+            {
+                mismatches.Add(new ProcessSheetMatchMismatchDto
+                {
+                    ColumnName = "(整行)",
+                    Reason = "无有效条件"
+                });
+                return mismatches;
+            }
 
-            // 跳过绑定到已停用条件列的条件；若跳过后天可评条件为空，等同无条件
             var active = conditions
                 .Where(c =>
                 {
@@ -1435,41 +2203,193 @@ namespace FanucDataCollector.Services.Sheets
                 .OrderBy(x => x.DisplayOrder)
                 .ToList();
             if (active.Count == 0)
-                return false;
+            {
+                mismatches.Add(new ProcessSheetMatchMismatchDto
+                {
+                    ColumnName = "(整行)",
+                    Reason = "无有效条件"
+                });
+                return mismatches;
+            }
 
+            var evaluated = 0;
             foreach (var c in active)
             {
-                var source = NormalizeSourceType(c.SourceType);
-                // 信号列可暂不绑信号：跳过该维度（与停用列类似，便于先建列后补）
-                if (source == "Signal" && c.SignalConfigId is not > 0)
+                var colName = ResolveConditionColumnName(c, conditionColumns);
+
+                // 条件列定义优先（行上可能缺 SourceKeyMap / 默认键）
+                var fallbackType = NormalizeSourceType(c.SourceType);
+                var fallbackKey = (c.AttributeKey ?? "").Trim();
+                var fallbackSignalId = c.SignalConfigId;
+                var switchId = c.SourceSwitchSignalId;
+                var sourceKeyMap = c.SourceKeyMap;
+                if (c.ConditionColumnId is > 0
+                    && conditionColumns != null
+                    && conditionColumns.TryGetValue(c.ConditionColumnId.Value, out var colMeta))
+                {
+                    fallbackType = NormalizeSourceType(colMeta.SourceType);
+                    if (!string.IsNullOrWhiteSpace(colMeta.AttributeKey))
+                        fallbackKey = colMeta.AttributeKey.Trim();
+                    if (colMeta.SignalConfigId is > 0)
+                        fallbackSignalId = colMeta.SignalConfigId;
+                    if (colMeta.SourceSwitchSignalId is > 0)
+                        switchId = colMeta.SourceSwitchSignalId;
+                    if (!string.IsNullOrWhiteSpace(colMeta.SourceKeyMap))
+                        sourceKeyMap = colMeta.SourceKeyMap;
+                }
+
+                string? driveValue = null;
+                if (switchId is > 0 && signalValues.TryGetValue(switchId.Value, out var driveRaw))
+                    driveValue = driveRaw;
+
+                if (!ConditionSourceSwitch.TryResolveSource(
+                        fallbackType,
+                        fallbackKey,
+                        fallbackSignalId,
+                        switchId,
+                        sourceKeyMap,
+                        signalValues,
+                        out var resolvedType,
+                        out var attributeKey,
+                        out var signalConfigId))
+                {
+                    mismatches.Add(MakeMismatch(
+                        colName, fallbackType, fallbackKey, c.AttributeValue, null,
+                        "来源无法解析（无默认键且切换规则未命中）",
+                        switchId, driveValue, null));
+                    continue;
+                }
+
+                var isSignal = string.Equals(resolvedType, "Signal", StringComparison.OrdinalIgnoreCase);
+                if (isSignal && signalConfigId is not > 0)
+                    continue;
+
+                // 表侧期望为导入占位（空/0/9999…）→ 本条件不参与筛选
+                if (MatchPlaceholder.IsIgnored(c.AttributeValue))
                     continue;
 
                 string actual;
-                if (source == "Signal")
+                string? missReason = null;
+                if (isSignal)
                 {
-                    if (!signalValues.TryGetValue(c.SignalConfigId!.Value, out actual!))
-                        return false;
+                    if (!signalValues.TryGetValue(signalConfigId!.Value, out actual!))
+                    {
+                        actual = string.Empty;
+                        missReason = "信号未读到";
+                    }
                     actual ??= string.Empty;
                 }
                 else
                 {
-                    // LookupOutput / Custom / 产品/工单：均从 MatchAttributes 按键取值
-                    if (!ConditionSourceSwitch.TryResolveKey(
-                            c.AttributeKey, c.SourceSwitchSignalId, c.SourceKeyMap, signalValues, out var key))
-                        return false;
-                    attrs.TryGetValue(key, out actual!);
+                    if (!attrs.TryGetValue(attributeKey, out actual!))
+                    {
+                        var hit = attrs.FirstOrDefault(kv =>
+                            string.Equals(kv.Key, attributeKey, StringComparison.OrdinalIgnoreCase));
+                        if (string.IsNullOrEmpty(hit.Key))
+                        {
+                            actual = string.Empty;
+                            missReason = "缺属性";
+                        }
+                        else actual = hit.Value;
+                    }
                     actual ??= string.Empty;
                 }
 
-                var cmp = source == "WorkOrderAttribute"
+                // 实际值为 null/空：不得整列跳过；应与「导入占位符写成」行对齐
+                // （期望侧若为占位已在上方跳过，故空实际值只会落在期望为真实值的行 → 判不等）
+                evaluated++;
+                var expected = c.AttributeValue ?? string.Empty;
+
+                // 空/null 实际值：等价于匹配期望侧占位（防御：期望未标 ignore 时仍按占位族比对）
+                if (MatchPlaceholder.IsEmptyOrNull(actual))
+                {
+                    if (MatchPlaceholder.IsIgnored(expected))
+                        continue;
+                    mismatches.Add(MakeMismatch(
+                        colName, resolvedType, attributeKey, expected, actual,
+                        missReason ?? "空值未匹配（期望非导入占位）",
+                        switchId, driveValue, signalConfigId));
+                    continue;
+                }
+
+                if (ValuesEqualForMatch(resolvedType, actual, expected))
+                    continue;
+
+                mismatches.Add(MakeMismatch(
+                    colName, resolvedType, attributeKey, expected, actual,
+                    missReason ?? "值不等",
+                    switchId, driveValue, signalConfigId));
+            }
+
+            if (evaluated == 0 && mismatches.Count == 0)
+            {
+                mismatches.Add(new ProcessSheetMatchMismatchDto
+                {
+                    ColumnName = "(整行)",
+                    Reason = "无有效条件"
+                });
+            }
+
+            return mismatches;
+        }
+
+        private static string ResolveConditionColumnName(
+            ProcessSheetRowCondition c,
+            IReadOnlyDictionary<long, ProcessSheetConditionColumn>? conditionColumns)
+        {
+            if (c.ConditionColumnId is > 0
+                && conditionColumns != null
+                && conditionColumns.TryGetValue(c.ConditionColumnId.Value, out var col)
+                && !string.IsNullOrWhiteSpace(col.Name))
+                return col.Name.Trim();
+            if (!string.IsNullOrWhiteSpace(c.AttributeKey))
+                return c.AttributeKey.Trim();
+            return "条件";
+        }
+
+        private static ProcessSheetMatchMismatchDto MakeMismatch(
+            string columnName,
+            string sourceType,
+            string attributeKey,
+            string? expected,
+            string? actual,
+            string reason,
+            long? driveSignalId,
+            string? driveValue,
+            long? resolvedSignalConfigId)
+            => new()
+            {
+                ColumnName = columnName,
+                SourceType = sourceType,
+                AttributeKey = attributeKey,
+                Expected = expected,
+                Actual = actual,
+                Reason = reason,
+                DriveSignalId = driveSignalId is > 0 ? driveSignalId : null,
+                DriveValue = driveValue,
+                ResolvedSignalConfigId = resolvedSignalConfigId is > 0 ? resolvedSignalConfigId : null
+            };
+
+        /// <summary>失配项是否来自设备信号（试匹配 JSON 无法替代）。</summary>
+        private static bool IsSignalSourceMismatch(ProcessSheetMatchMismatchDto m)
+            => string.Equals(m.SourceType, "Signal", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>对齐分段库：去空白 + 工单区分大小写 + 数值等价（3/3.0）。</summary>
+        private static bool ValuesEqualForMatch(string resolvedType, string? actual, string? expected)
+        {
+            var a = (actual ?? string.Empty).Trim();
+            var e = (expected ?? string.Empty).Trim();
+            var cmp = string.Equals(resolvedType, "WorkOrderAttribute", StringComparison.OrdinalIgnoreCase)
                     ? StringComparison.Ordinal
                     : StringComparison.OrdinalIgnoreCase;
-                if (!string.Equals(actual, c.AttributeValue ?? string.Empty, cmp))
+            if (string.Equals(a, e, cmp)) return true;
+            if (double.TryParse(a, NumberStyles.Float, CultureInfo.InvariantCulture, out var na)
+                && double.TryParse(e, NumberStyles.Float, CultureInfo.InvariantCulture, out var ne))
+                return Math.Abs(na - ne) < 1e-9;
+            if (double.TryParse(a, NumberStyles.Float, CultureInfo.CurrentCulture, out na)
+                && double.TryParse(e, NumberStyles.Float, CultureInfo.CurrentCulture, out ne))
+                return Math.Abs(na - ne) < 1e-9;
                     return false;
-            }
-            // 若全部条件都因「信号未绑定」被跳过，视为无有效条件
-            return active.Any(c =>
-                NormalizeSourceType(c.SourceType) != "Signal" || c.SignalConfigId is > 0);
         }
 
         private static string NormalizeSourceType(string? t) => (t ?? "ProductAttribute").Trim() switch
@@ -1481,10 +2401,165 @@ namespace FanucDataCollector.Services.Sheets
             _ => "ProductAttribute"
         };
 
+        /// <summary>
+        /// 信号条件列：AttributeKey 必须与 SignalConfigId 对齐，避免切换信号后仍残留旧的 signal:旧Id。
+        /// </summary>
+        private static string ResolveConditionAttributeKey(string sourceType, string? attributeKey, long? signalConfigId)
+        {
+            if (string.Equals(sourceType, "Signal", StringComparison.OrdinalIgnoreCase))
+            {
+                if (signalConfigId is > 0)
+                    return $"signal:{signalConfigId.Value}";
+                return (attributeKey ?? string.Empty).Trim();
+            }
+            return (attributeKey ?? string.Empty).Trim();
+        }
+
+        /// <summary>写入列绑定信号时，用信号地址覆盖列地址（切换信号后立即生效）。</summary>
+        private async Task ApplyWriteColumnFromSignalAsync(
+            ProcessSheetColumn entity,
+            long? signalConfigId,
+            CancellationToken ct)
+        {
+            if (signalConfigId is not > 0) return;
+            if (ProcessColumnKinds.IsDisplay(entity.ColumnKind)) return;
+
+            var fanuc = await _db.SignalFanucConfigs.AsNoTracking()
+                .FirstOrDefaultAsync(s => s.Id == signalConfigId.Value, ct);
+            if (fanuc != null)
+            {
+                entity.SignalConfigId = fanuc.Id;
+                entity.AddressType = (fanuc.AddressType ?? "").Trim().ToUpperInvariant();
+                entity.Address = fanuc.Address;
+                entity.DbNumber = null;
+                entity.StartByte = null;
+                entity.Bit = null;
+                entity.DataType = string.IsNullOrWhiteSpace(fanuc.DataType) ? null : fanuc.DataType.Trim();
+                entity.AddressRaw = string.IsNullOrWhiteSpace(entity.AddressType)
+                    ? null
+                    : $"{entity.AddressType}[{fanuc.Address}]";
+                return;
+            }
+
+            var s7 = await _db.SignalSiemensConfigs.AsNoTracking()
+                .FirstOrDefaultAsync(s => s.Id == signalConfigId.Value, ct);
+            if (s7 == null) return;
+
+            entity.SignalConfigId = s7.Id;
+            entity.AddressType = (s7.AddressType ?? "DB").Trim().ToUpperInvariant();
+            entity.Address = s7.StartByte;
+            entity.DbNumber = s7.DbNumber;
+            entity.StartByte = s7.StartByte;
+            entity.Bit = s7.Bit;
+            entity.DataType = string.IsNullOrWhiteSpace(s7.DataType) ? null : s7.DataType.Trim();
+            entity.AddressRaw = string.IsNullOrWhiteSpace(s7.AddressRaw) ? null : s7.AddressRaw.Trim();
+        }
+
+        /// <summary>列默认值来源落库：Sheet | Lookup | Condition</summary>
         private static string NormalizeValueSource(string? t)
-            => string.Equals((t ?? string.Empty).Trim(), "Lookup", StringComparison.OrdinalIgnoreCase)
-                ? "Lookup"
-                : "Sheet";
+        {
+            var s = (t ?? string.Empty).Trim();
+            if (string.Equals(s, "Lookup", StringComparison.OrdinalIgnoreCase)) return "Lookup";
+            if (string.Equals(s, "Condition", StringComparison.OrdinalIgnoreCase)) return "Condition";
+            return "Sheet";
+        }
+
+        /// <summary>匹配时值来源（含切换规则）：Sheet | Lookup | Condition | 属性类</summary>
+        private static string NormalizeValueSourceKind(string? t) => (t ?? "Sheet").Trim() switch
+        {
+            "Lookup" => "Lookup",
+            "Condition" => "Condition",
+            "WorkOrderAttribute" => "WorkOrderAttribute",
+            "ProductAttribute" => "ProductAttribute",
+            "Custom" => "Custom",
+            _ => "Sheet"
+        };
+
+        private static void ApplyColumnValueSwitch(ProcessSheetColumn entity, ProcessSheetColumnDto dto)
+        {
+            entity.ValueSwitchSignalId = ConditionSourceSwitch.NormalizeSignalId(dto.ValueSwitchSignalId);
+            entity.ValueSwitchMap = ConditionSourceSwitch.Serialize(
+                null, dto.ValueSwitchSignalId, dto.ValueSourceRules);
+        }
+
+        private static string ResolveColumnValue(
+            ProcessSheetColumn c,
+            string cellValue,
+            IReadOnlyDictionary<string, string> attrs,
+            IReadOnlyDictionary<long, string> signalValues,
+            IReadOnlyDictionary<string, string>? conditionValuesByKey = null)
+        {
+            var fallbackKey = (c.LookupColumnKey ?? string.Empty).Trim();
+            if (!ConditionSourceSwitch.TryResolveSource(
+                    NormalizeValueSourceKind(c.ValueSource),
+                    fallbackKey,
+                    null,
+                    c.ValueSwitchSignalId,
+                    c.ValueSwitchMap,
+                    signalValues,
+                    out var sourceKind,
+                    out var key,
+                    out _))
+            {
+                // 切换失败时回退单元格，避免整表匹配成功却无值
+                return cellValue;
+            }
+
+            sourceKind = NormalizeValueSourceKind(sourceKind);
+            if (sourceKind == "Sheet")
+                return cellValue;
+
+            // 本表条件列：取匹配行上该条件列的期望值（按当前 sheet 的条件列隔离）
+            if (sourceKind == "Condition")
+            {
+                if (!string.IsNullOrEmpty(key)
+                    && conditionValuesByKey != null
+                    && conditionValuesByKey.TryGetValue(key, out var condVal)
+                    && condVal != null)
+                {
+                    return condVal;
+                }
+                return cellValue;
+            }
+
+            if (!string.IsNullOrEmpty(key) && attrs.TryGetValue(key, out var attrVal) && attrVal != null)
+                return attrVal;
+
+            // Lookup/属性缺键时回退单元格（与旧 Lookup 行为一致）
+            return cellValue;
+        }
+
+        /// <summary>
+        /// 构建「当前匹配行」条件列取值字典：条件列 Id、Name 均可索引。
+        /// 仅使用 hitSheet 自身的 ConditionColumns，避免跨工艺表串值。
+        /// </summary>
+        private static Dictionary<string, string> BuildConditionValueMap(
+            ProcessSheetSnap hitSheet,
+            ProcessRowSnap hitRow)
+        {
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var byId = hitSheet.ConditionColumns.ToDictionary(c => c.Id, c => c);
+            foreach (var cond in hitRow.Conditions)
+            {
+                var val = cond.AttributeValue ?? string.Empty;
+                if (cond.ConditionColumnId is > 0)
+                {
+                    var idKey = cond.ConditionColumnId.Value.ToString();
+                    map[idKey] = val;
+                    if (byId.TryGetValue(cond.ConditionColumnId.Value, out var meta)
+                        && !string.IsNullOrWhiteSpace(meta.Name))
+                    {
+                        map[meta.Name.Trim()] = val;
+                    }
+                }
+                else if (!string.IsNullOrWhiteSpace(cond.AttributeKey))
+                {
+                    // 兜底：旧数据无 ConditionColumnId 时按 AttributeKey 对齐条件列名
+                    map[cond.AttributeKey.Trim()] = val;
+                }
+            }
+            return map;
+        }
 
         private async Task<string?> ReadSignalTextAsync(string deviceName, long signalConfigId, CancellationToken ct)
         {
@@ -1597,9 +2672,7 @@ namespace FanucDataCollector.Services.Sheets
             {
                 var c = list[i];
                 var sourceType = NormalizeSourceType(c.SourceType);
-                var attrKey = (c.AttributeKey ?? string.Empty).Trim();
-                if (string.IsNullOrEmpty(attrKey) && sourceType == "Signal" && c.SignalConfigId is > 0)
-                    attrKey = $"signal:{c.SignalConfigId}";
+                var attrKey = ResolveConditionAttributeKey(sourceType, c.AttributeKey, c.SignalConfigId);
                 var name = !string.IsNullOrWhiteSpace(c.Name) ? c.Name.Trim()
                     : (!string.IsNullOrEmpty(attrKey) ? attrKey : string.Empty);
                 if (string.IsNullOrEmpty(name)) continue;
@@ -1680,12 +2753,12 @@ namespace FanucDataCollector.Services.Sheets
                     }
                 }
 
+                var sourceType = NormalizeSourceType(col.SourceType);
                 var rc = new ProcessSheetRowCondition
                 {
-                    SourceType = NormalizeSourceType(col.SourceType),
-                    AttributeKey = col.AttributeKey,
-                    SignalConfigId = NormalizeSourceType(col.SourceType) == "Signal"
-                        ? col.SignalConfigId : null,
+                    SourceType = sourceType,
+                    AttributeKey = ResolveConditionAttributeKey(sourceType, col.AttributeKey, col.SignalConfigId),
+                    SignalConfigId = sourceType == "Signal" ? col.SignalConfigId : null,
                     SourceSwitchSignalId = col.SourceSwitchSignalId,
                     SourceKeyMap = col.SourceKeyMap,
                     AttributeValue = value,
@@ -1711,19 +2784,17 @@ namespace FanucDataCollector.Services.Sheets
             {
                 var dto = raw[ci];
                 var sourceType = NormalizeSourceType(dto.SourceType);
-                var key = (dto.AttributeKey ?? string.Empty).Trim();
-                if (sourceType == "Signal" && string.IsNullOrEmpty(key) && dto.SignalConfigId is > 0)
-                    key = $"signal:{dto.SignalConfigId}";
+                var key = ResolveConditionAttributeKey(sourceType, dto.AttributeKey, dto.SignalConfigId);
                 if (string.IsNullOrEmpty(key) && sourceType != "Signal")
                     continue;
-                if (sourceType == "Signal" && dto.SignalConfigId is not > 0 && string.IsNullOrEmpty(key))
+                if (sourceType == "Signal" && dto.SignalConfigId is not > 0)
                     continue;
 
                 var rc = new ProcessSheetRowCondition
                 {
                     ConditionColumnId = dto.ConditionColumnId is > 0 ? dto.ConditionColumnId : null,
                     SourceType = sourceType,
-                    AttributeKey = string.IsNullOrEmpty(key) ? $"signal:{dto.SignalConfigId}" : key,
+                    AttributeKey = key,
                     SignalConfigId = sourceType == "Signal" ? dto.SignalConfigId : null,
                     SourceSwitchSignalId = ConditionSourceSwitch.NormalizeSignalId(sourceType, dto.SourceSwitchSignalId),
                     SourceKeyMap = ConditionSourceSwitch.Serialize(sourceType, dto.SourceSwitchSignalId, dto.SourceKeyRules),
@@ -1840,6 +2911,8 @@ namespace FanucDataCollector.Services.Sheets
                     ValueSource = NormalizeValueSource(c.ValueSource),
                     LookupTableId = c.LookupTableId,
                     LookupColumnKey = c.LookupColumnKey,
+                    ValueSwitchSignalId = c.ValueSwitchSignalId,
+                    ValueSourceRules = ConditionSourceSwitch.Deserialize(c.ValueSwitchMap),
                     Enable = c.Enable,
                     ClientKey = c.Id.ToString()
                 }).ToList() ?? new List<ProcessSheetColumnDto>();

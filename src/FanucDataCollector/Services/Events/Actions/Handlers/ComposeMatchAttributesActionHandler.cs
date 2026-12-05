@@ -1,10 +1,12 @@
+using FanucDataCollector.Services.Events.Attributes;
 using FanucDataCollector.Services.WorkOrder;
 
 namespace FanucDataCollector.Services.Events.Actions.Handlers
 {
     /// <summary>
-    /// 合成工艺匹配条件：工单属性为底，上下文中已有 MatchAttributes（通常来自 ReadSignals）同键覆盖。
-    /// 结果：同键信号优先于工单。
+    /// 合成匹配条件（通用 ComposeAttributes）：
+    /// - 若配置 composeMappings：按映射显式写入 outputBag（默认 match）
+    /// - 否则兼容旧行为：工单属性打底，MatchAttributes（通常来自 ReadSignals）同键覆盖
     /// </summary>
     public class ComposeMatchAttributesActionHandler : ITriggerActionHandler
     {
@@ -23,23 +25,41 @@ namespace FanucDataCollector.Services.Events.Actions.Handlers
 
         public async Task ExecuteAsync(TriggerActionContext context, TriggerRuleAction action, CancellationToken ct = default)
         {
-            var signalLayer = new Dictionary<string, string>(context.MatchAttributes, StringComparer.Ordinal);
+            using var scope = _scopeFactory.CreateScope();
+            var sp = scope.ServiceProvider;
+            var outputBag = string.IsNullOrWhiteSpace(action.OutputBag)
+                ? ActionBagNames.Match
+                : action.OutputBag.Trim();
 
-            var composed = new Dictionary<string, string>(StringComparer.Ordinal);
-            var workOrderId = ActionTemplateResolver.ResolveWorkOrderId(context, action);
-
-            if (workOrderId is > 0)
+            var composeMappings = AttributeMappingEngine.ReadMappings(action, "composeMappings");
+            if (composeMappings.Count > 0)
             {
-                using var scope = _scopeFactory.CreateScope();
-                var workOrders = scope.ServiceProvider.GetRequiredService<IWorkOrderManagementService>();
-                var woAttrs = await workOrders.GetAttributesAsync(workOrderId.Value, ct);
-                foreach (var kv in woAttrs)
-                {
-                    if (string.IsNullOrWhiteSpace(kv.Key)) continue;
-                    composed[kv.Key.Trim()] = kv.Value?.Trim() ?? string.Empty;
-                }
-                context.WorkOrderId = workOrderId;
-                context.Vars["workOrderId"] = workOrderId.Value.ToString();
+                if (string.Equals(outputBag, ActionBagNames.Match, StringComparison.OrdinalIgnoreCase))
+                    context.MatchAttributes.Clear();
+                else
+                    context.GetOrCreateBag(outputBag).Clear();
+
+                var n = await AttributeMappingEngine.ResolveAndApplyAsync(
+                    context, composeMappings, outputBag, sp, ct);
+
+                context.Vars["matchAttributeCount"] = context.MatchAttributes.Count.ToString();
+                _logger.LogInformation(
+                    "【规则动作】ComposeMatchAttributes(显式) RuleId={RuleId} Bag={Bag} Count={Count}",
+                    context.Rule.Id, outputBag, n);
+                return;
+            }
+
+            // —— 旧路径 ——
+            var signalLayer = new Dictionary<string, string>(context.MatchAttributes, StringComparer.Ordinal);
+            var merged = new Dictionary<string, string>(StringComparer.Ordinal);
+
+            var woId = ActionTemplateResolver.ResolveWorkOrderId(context, action);
+            if (woId is > 0)
+            {
+                context.WorkOrderId = woId;
+                var workOrders = sp.GetRequiredService<IWorkOrderManagementService>();
+                foreach (var kv in await workOrders.GetAttributesAsync(woId.Value, ct))
+                    merged[kv.Key] = kv.Value ?? "";
             }
             else
             {
@@ -48,14 +68,10 @@ namespace FanucDataCollector.Services.Events.Actions.Handlers
                     context.Rule.Id);
             }
 
-            // 信号优先
             foreach (var kv in signalLayer)
-            {
-                if (string.IsNullOrWhiteSpace(kv.Key)) continue;
-                composed[kv.Key.Trim()] = kv.Value ?? string.Empty;
-            }
+                merged[kv.Key] = kv.Value;
 
-            if (composed.Count == 0)
+            if (merged.Count == 0)
             {
                 var msg = "ComposeMatchAttributes：合成结果为空（无工单属性且无已读信号）";
                 _logger.LogWarning("【规则动作】{Msg} RuleId={RuleId}", msg, context.Rule.Id);
@@ -65,13 +81,13 @@ namespace FanucDataCollector.Services.Events.Actions.Handlers
             }
 
             context.MatchAttributes.Clear();
-            foreach (var kv in composed)
+            foreach (var kv in merged)
                 context.MatchAttributes[kv.Key] = kv.Value;
 
-            context.Vars["matchAttributeCount"] = composed.Count.ToString();
+            context.Vars["matchAttributeCount"] = context.MatchAttributes.Count.ToString();
             _logger.LogInformation(
                 "【规则动作】ComposeMatchAttributes 完成 RuleId={RuleId} Wo={Wo} Count={Count} SignalKeys={SignalKeys}",
-                context.Rule.Id, workOrderId, composed.Count, signalLayer.Count);
+                context.Rule.Id, woId, merged.Count, signalLayer.Count);
         }
     }
 }

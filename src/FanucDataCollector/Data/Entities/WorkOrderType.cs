@@ -6,6 +6,7 @@ namespace FanucDataCollector.Data.Entities
         public string Name { get; set; } = string.Empty;
         public string? Description { get; set; }
         public long? ProductionLineId { get; set; }
+        public bool Enable { get; set; } = true;
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 
         public ProductionLine? ProductionLine { get; set; }

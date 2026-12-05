@@ -6,7 +6,7 @@ namespace FanucDataCollector.Services.WorkIntake
     public class WorkIntakePullConfig
     {
         public string BaseUrl { get; set; } = string.Empty;
-        /// <summary>GET（v1 仅支持 GET）</summary>
+        /// <summary>GET | POST。GET 参数走 URL Query；POST 参数走 JSON Body。</summary>
         public string Method { get; set; } = "GET";
         /// <summary>相对路径，如 /api/orders</summary>
         public string? Path { get; set; }
@@ -18,7 +18,10 @@ namespace FanucDataCollector.Services.WorkIntake
         public int PollIntervalSeconds { get; set; } = 60;
         /// <summary>响应中数组路径，点号分隔；空则自动推断（根数组 / data / items）</summary>
         public string? ItemsJsonPath { get; set; }
+        /// <summary>GET：URL 查询参数；POST：合并进 JSON Body</summary>
         public Dictionary<string, string>? Query { get; set; }
+        /// <summary>POST 静态 Body 字段（可与 Query、pull-now 覆盖合并；同名后者覆盖）</summary>
+        public Dictionary<string, string>? Body { get; set; }
         public Dictionary<string, string>? Headers { get; set; }
         /// <summary>是否参与后台轮询（仍可手动 pull-now）</summary>
         public bool EnablePoll { get; set; } = true;

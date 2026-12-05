@@ -5,6 +5,7 @@ using FanucDataCollector.Data;
 using FanucDataCollector.Data.Entities;
 using FanucDataCollector.Options.Fanuc;
 using FanucDataCollector.Options.Siemens;
+using FanucDataCollector.Services.Caching;
 using FanucDataCollector.Services.Fanuc;
 using FanucDataCollector.Services.Siemens;
 using FanucDataCollector.Services.Sheets;
@@ -27,6 +28,7 @@ namespace FanucDataCollector.Services.SegmentProcessNs
         private readonly FanucRobotManager _fanucManager;
         private readonly SiemensPlcManager _siemensManager;
         private readonly IWorkOrderManagementService _workOrders;
+        private readonly IProcessDataMatchCache _matchCache;
         private readonly ILogger<SegmentProcessService> _logger;
 
         public SegmentProcessService(
@@ -35,6 +37,7 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             FanucRobotManager fanucManager,
             SiemensPlcManager siemensManager,
             IWorkOrderManagementService workOrders,
+            IProcessDataMatchCache matchCache,
             ILogger<SegmentProcessService> logger)
         {
             _db = db;
@@ -42,6 +45,7 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             _fanucManager = fanucManager;
             _siemensManager = siemensManager;
             _workOrders = workOrders;
+            _matchCache = matchCache;
             _logger = logger;
         }
 
@@ -90,7 +94,7 @@ namespace FanucDataCollector.Services.SegmentProcessNs
         }
 
         public Task<SegmentProcessLibraryDetailDto?> GetAsync(long id, CancellationToken ct = default)
-            => GetAsync(id, includeRows: true, ct);
+            => GetAsync(id, includeRows: false, ct);
 
         public async Task<SegmentProcessLibraryDetailDto?> GetAsync(long id, bool includeRows, CancellationToken ct = default)
         {
@@ -149,135 +153,141 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                 : req!.Name!.Trim();
             var newName = await AllocateSegmentLibraryCloneNameAsync(targetDevice, preferredName, writeCt);
 
-            await using var tx = await _db.Database.BeginTransactionAsync(writeCt);
-
-            var clone = new SegmentProcessLibrary
+            // MySqlRetryingExecutionStrategy 不支持直接 BeginTransaction，需包在执行策略内
+            var strategy = _db.Database.CreateExecutionStrategy();
+            return await strategy.ExecuteAsync(async () =>
             {
-                DeviceName = targetDevice,
-                Name = newName,
-                Enable = source.Enable,
-                Priority = source.Priority,
-                Description = source.Description,
-                MaxSegments = source.MaxSegments,
-                SegmentCountMode = source.SegmentCountMode,
-                SegmentCountSignalConfigId = sameDevice ? source.SegmentCountSignalConfigId : null,
-                GapSignalsJson = sameDevice ? source.GapSignalsJson : null,
-                SessionTtlSeconds = source.SessionTtlSeconds,
-                CreatedAt = DateTime.UtcNow,
-                UpdatedAt = DateTime.UtcNow
-            };
-            _db.SegmentProcessLibraries.Add(clone);
-            await _db.SaveChangesAsync(writeCt);
+                await using var tx = await _db.Database.BeginTransactionAsync(writeCt);
 
-            var colMap = new Dictionary<long, long>();
-            var pendingCols = new List<(long OldId, SegmentProcessColumn Entity)>();
-            foreach (var c in (source.Columns ?? Enumerable.Empty<SegmentProcessColumn>())
-                         .OrderBy(x => x.SortOrder).ThenBy(x => x.Id))
-            {
-                var nc = new SegmentProcessColumn
+                var clone = new SegmentProcessLibrary
                 {
-                    LibraryId = clone.Id,
-                    ParamName = c.ParamName,
-                    AddressType = c.AddressType,
-                    AddressOffset = c.AddressOffset,
-                    DbNumber = c.DbNumber,
-                    StartByteOffset = c.StartByteOffset,
-                    Bit = c.Bit,
-                    DataType = c.DataType,
-                    SortOrder = c.SortOrder,
-                    ColumnKind = c.ColumnKind,
-                    Enable = c.Enable,
-                    CreatedAt = DateTime.UtcNow
+                    DeviceName = targetDevice,
+                    Name = newName,
+                    Enable = source.Enable,
+                    Priority = source.Priority,
+                    Description = source.Description,
+                    MaxSegments = source.MaxSegments,
+                    SegmentCountMode = source.SegmentCountMode,
+                    SegmentCountSignalConfigId = sameDevice ? source.SegmentCountSignalConfigId : null,
+                    GapSignalsJson = sameDevice ? source.GapSignalsJson : null,
+                    SessionTtlSeconds = source.SessionTtlSeconds,
+                    CreatedAt = DateTime.UtcNow,
+                    UpdatedAt = DateTime.UtcNow
                 };
-                _db.SegmentProcessColumns.Add(nc);
-                pendingCols.Add((c.Id, nc));
-            }
-            if (pendingCols.Count > 0)
-            {
+                _db.SegmentProcessLibraries.Add(clone);
                 await _db.SaveChangesAsync(writeCt);
-                foreach (var (oldId, entity) in pendingCols)
-                    colMap[oldId] = entity.Id;
-            }
 
-            foreach (var g in (source.WriteGroups ?? Enumerable.Empty<SegmentProcessWriteGroup>())
-                         .OrderBy(x => x.SegmentIndex).ThenBy(x => x.Id))
-            {
-                _db.SegmentProcessWriteGroups.Add(new SegmentProcessWriteGroup
+                var colMap = new Dictionary<long, long>();
+                var pendingCols = new List<(long OldId, SegmentProcessColumn Entity)>();
+                foreach (var c in (source.Columns ?? Enumerable.Empty<SegmentProcessColumn>())
+                             .OrderBy(x => x.SortOrder).ThenBy(x => x.Id))
                 {
-                    LibraryId = clone.Id,
-                    SegmentIndex = g.SegmentIndex,
-                    AddressType = g.AddressType,
-                    BaseAddress = g.BaseAddress,
-                    DbNumber = g.DbNumber,
-                    StartByte = g.StartByte,
-                    Bit = g.Bit,
-                    DataType = g.DataType,
-                    AddressRaw = g.AddressRaw,
-                    SignalConfigId = sameDevice ? g.SignalConfigId : null
-                });
-            }
-            await _db.SaveChangesAsync(writeCt);
-
-            if (includeRows && source.Rows != null && source.Rows.Count > 0)
-            {
-                const int batchSize = 80;
-                var rows = source.Rows.OrderBy(r => r.SortOrder).ThenBy(r => r.Id).ToList();
-                for (var i = 0; i < rows.Count; i++)
-                {
-                    var r = rows[i];
-                    var nr = new SegmentProcessRow
+                    var nc = new SegmentProcessColumn
                     {
                         LibraryId = clone.Id,
-                        Enable = r.Enable,
-                        SortOrder = r.SortOrder,
-                        Priority = r.Priority,
-                        Remark = r.Remark,
+                        ParamName = c.ParamName,
+                        AddressType = c.AddressType,
+                        AddressOffset = c.AddressOffset,
+                        DbNumber = c.DbNumber,
+                        StartByteOffset = c.StartByteOffset,
+                        Bit = c.Bit,
+                        DataType = c.DataType,
+                        SortOrder = c.SortOrder,
+                        ColumnKind = c.ColumnKind,
+                        Enable = c.Enable,
                         CreatedAt = DateTime.UtcNow
                     };
-                    _db.SegmentProcessRows.Add(nr);
+                    _db.SegmentProcessColumns.Add(nc);
+                    pendingCols.Add((c.Id, nc));
+                }
+                if (pendingCols.Count > 0)
+                {
                     await _db.SaveChangesAsync(writeCt);
+                    foreach (var (oldId, entity) in pendingCols)
+                        colMap[oldId] = entity.Id;
+                }
 
-                    foreach (var cond in (r.Conditions ?? Enumerable.Empty<SegmentProcessRowCondition>())
-                                 .OrderBy(c => c.DisplayOrder).ThenBy(c => c.Id))
+                foreach (var g in (source.WriteGroups ?? Enumerable.Empty<SegmentProcessWriteGroup>())
+                             .OrderBy(x => x.SegmentIndex).ThenBy(x => x.Id))
+                {
+                    _db.SegmentProcessWriteGroups.Add(new SegmentProcessWriteGroup
                     {
-                        _db.SegmentProcessRowConditions.Add(new SegmentProcessRowCondition
-                        {
-                            RowId = nr.Id,
-                            SourceType = cond.SourceType,
-                            SourceKey = cond.SourceKey,
-                            SignalConfigId = sameDevice ? cond.SignalConfigId : null,
-                            SourceSwitchSignalId = sameDevice ? cond.SourceSwitchSignalId : null,
-                            SourceKeyMap = sameDevice ? cond.SourceKeyMap : null,
-                            Operator = cond.Operator,
-                            ValueText = cond.ValueText,
-                            MinValue = cond.MinValue,
-                            MaxValue = cond.MaxValue,
-                            DisplayOrder = cond.DisplayOrder
-                        });
-                    }
-
-                    foreach (var cell in r.Cells ?? Enumerable.Empty<SegmentProcessCell>())
-                    {
-                        if (!colMap.TryGetValue(cell.ColumnId, out var newColId)) continue;
-                        _db.SegmentProcessCells.Add(new SegmentProcessCell
-                        {
-                            RowId = nr.Id,
-                            ColumnId = newColId,
-                            ValueText = cell.ValueText ?? string.Empty
-                        });
-                    }
-
-                    if ((i + 1) % batchSize == 0)
-                        await _db.SaveChangesAsync(writeCt);
+                        LibraryId = clone.Id,
+                        SegmentIndex = g.SegmentIndex,
+                        AddressType = g.AddressType,
+                        BaseAddress = g.BaseAddress,
+                        DbNumber = g.DbNumber,
+                        StartByte = g.StartByte,
+                        Bit = g.Bit,
+                        DataType = g.DataType,
+                        AddressRaw = g.AddressRaw,
+                        SignalConfigId = sameDevice ? g.SignalConfigId : null
+                    });
                 }
                 await _db.SaveChangesAsync(writeCt);
-            }
 
-            await tx.CommitAsync(writeCt);
-            _logger.LogInformation(
-                "已复制分段工艺库 SourceId={SourceId} → CloneId={CloneId} Device={Device} Name={Name} IncludeRows={IncludeRows}",
-                id, clone.Id, targetDevice, newName, includeRows);
-            return (await GetAsync(clone.Id, includeRows: false, writeCt))!;
+                if (includeRows && source.Rows != null && source.Rows.Count > 0)
+                {
+                    const int batchSize = 80;
+                    var rows = source.Rows.OrderBy(r => r.SortOrder).ThenBy(r => r.Id).ToList();
+                    for (var i = 0; i < rows.Count; i++)
+                    {
+                        var r = rows[i];
+                        var nr = new SegmentProcessRow
+                        {
+                            LibraryId = clone.Id,
+                            Enable = r.Enable,
+                            SortOrder = r.SortOrder,
+                            Priority = r.Priority,
+                            Remark = r.Remark,
+                            CreatedAt = DateTime.UtcNow
+                        };
+                        _db.SegmentProcessRows.Add(nr);
+                        await _db.SaveChangesAsync(writeCt);
+
+                        foreach (var cond in (r.Conditions ?? Enumerable.Empty<SegmentProcessRowCondition>())
+                                     .OrderBy(c => c.DisplayOrder).ThenBy(c => c.Id))
+                        {
+                            _db.SegmentProcessRowConditions.Add(new SegmentProcessRowCondition
+                            {
+                                RowId = nr.Id,
+                                SourceType = cond.SourceType,
+                                SourceKey = cond.SourceKey,
+                                DisplayName = cond.DisplayName,
+                                SignalConfigId = sameDevice ? cond.SignalConfigId : null,
+                                SourceSwitchSignalId = sameDevice ? cond.SourceSwitchSignalId : null,
+                                SourceKeyMap = sameDevice ? cond.SourceKeyMap : null,
+                                Operator = cond.Operator,
+                                ValueText = cond.ValueText,
+                                MinValue = cond.MinValue,
+                                MaxValue = cond.MaxValue,
+                                DisplayOrder = cond.DisplayOrder
+                            });
+                        }
+
+                        foreach (var cell in r.Cells ?? Enumerable.Empty<SegmentProcessCell>())
+                        {
+                            if (!colMap.TryGetValue(cell.ColumnId, out var newColId)) continue;
+                            _db.SegmentProcessCells.Add(new SegmentProcessCell
+                            {
+                                RowId = nr.Id,
+                                ColumnId = newColId,
+                                ValueText = cell.ValueText ?? string.Empty
+                            });
+                        }
+
+                        if ((i + 1) % batchSize == 0)
+                            await _db.SaveChangesAsync(writeCt);
+                    }
+                    await _db.SaveChangesAsync(writeCt);
+                }
+
+                await tx.CommitAsync(writeCt);
+                _logger.LogInformation(
+                    "已复制分段工艺库 SourceId={SourceId} → CloneId={CloneId} Device={Device} Name={Name} IncludeRows={IncludeRows}",
+                    id, clone.Id, targetDevice, newName, includeRows);
+                return (await GetAsync(clone.Id, includeRows: false, writeCt))!;
+            });
         }
 
         public async Task<SegmentProcessLibraryDetailDto> UpdateMetaAsync(long id, SegmentProcessLibraryMetaRequest req, CancellationToken ct = default)
@@ -297,7 +307,8 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             entity.SessionTtlSeconds = Math.Max(30, req.SessionTtlSeconds);
             entity.UpdatedAt = DateTime.UtcNow;
             await _db.SaveChangesAsync(ct);
-            return ToDetail((await LoadLibraryAsync(id, true, ct))!);
+            _matchCache.InvalidateSegmentLibrary(id);
+            return (await GetAsync(id, includeRows: false, ct))!;
         }
 
         public async Task DeleteAsync(long id, CancellationToken ct = default)
@@ -306,6 +317,7 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             if (entity == null) return;
             _db.SegmentProcessLibraries.Remove(entity);
             await _db.SaveChangesAsync(ct);
+            _matchCache.InvalidateSegmentLibrary(id);
         }
 
         public async Task<int> DeleteManyAsync(IReadOnlyList<long> ids, CancellationToken ct = default)
@@ -316,6 +328,7 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             if (entities.Count == 0) return 0;
             _db.SegmentProcessLibraries.RemoveRange(entities);
             await _db.SaveChangesAsync(ct);
+            foreach (var id in idList) _matchCache.InvalidateSegmentLibrary(id);
             return entities.Count;
         }
 
@@ -331,13 +344,55 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             var deleted = await _db.SegmentProcessRows.CountAsync(r => r.LibraryId == id, writeCt);
             if (deleted == 0) return 0;
 
-            await using var tx = await _db.Database.BeginTransactionAsync(writeCt);
-            await _db.SegmentProcessCells.Where(c => c.Row!.LibraryId == id).ExecuteDeleteAsync(writeCt);
-            await _db.SegmentProcessRowConditions.Where(c => c.Row!.LibraryId == id).ExecuteDeleteAsync(writeCt);
-            await _db.SegmentProcessRows.Where(r => r.LibraryId == id).ExecuteDeleteAsync(writeCt);
-            lib.UpdatedAt = DateTime.UtcNow;
-            await _db.SaveChangesAsync(writeCt);
-            await tx.CommitAsync(writeCt);
+            // MySqlRetryingExecutionStrategy 不支持直接 BeginTransaction，需包在执行策略内
+            var strategy = _db.Database.CreateExecutionStrategy();
+            await strategy.ExecuteAsync(async () =>
+            {
+                await using var tx = await _db.Database.BeginTransactionAsync(writeCt);
+                await _db.SegmentProcessCells.Where(c => c.Row!.LibraryId == id).ExecuteDeleteAsync(writeCt);
+                await _db.SegmentProcessRowConditions.Where(c => c.Row!.LibraryId == id).ExecuteDeleteAsync(writeCt);
+                await _db.SegmentProcessRows.Where(r => r.LibraryId == id).ExecuteDeleteAsync(writeCt);
+                lib.UpdatedAt = DateTime.UtcNow;
+                await _db.SaveChangesAsync(writeCt);
+                await tx.CommitAsync(writeCt);
+            });
+            _matchCache.InvalidateSegmentLibrary(id);
+            return deleted;
+        }
+
+        public async Task<int> DeleteRowsAsync(long id, IReadOnlyList<long> rowIds, CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            var ids = (rowIds ?? Array.Empty<long>()).Where(x => x > 0).Distinct().ToList();
+            if (ids.Count == 0) return 0;
+
+            var writeCt = CancellationToken.None;
+            _db.Database.SetCommandTimeout(TimeSpan.FromMinutes(5));
+
+            var lib = await _db.SegmentProcessLibraries.FirstOrDefaultAsync(x => x.Id == id, writeCt)
+                ?? throw new InvalidOperationException("分段工艺库不存在");
+
+            var deleted = await _db.SegmentProcessRows.CountAsync(r => r.LibraryId == id && ids.Contains(r.Id), writeCt);
+            if (deleted == 0) return 0;
+
+            var strategy = _db.Database.CreateExecutionStrategy();
+            await strategy.ExecuteAsync(async () =>
+            {
+                await using var tx = await _db.Database.BeginTransactionAsync(writeCt);
+                await _db.SegmentProcessCells
+                    .Where(c => c.Row!.LibraryId == id && ids.Contains(c.RowId))
+                    .ExecuteDeleteAsync(writeCt);
+                await _db.SegmentProcessRowConditions
+                    .Where(c => c.Row!.LibraryId == id && ids.Contains(c.RowId))
+                    .ExecuteDeleteAsync(writeCt);
+                await _db.SegmentProcessRows
+                    .Where(r => r.LibraryId == id && ids.Contains(r.Id))
+                    .ExecuteDeleteAsync(writeCt);
+                lib.UpdatedAt = DateTime.UtcNow;
+                await _db.SaveChangesAsync(writeCt);
+                await tx.CommitAsync(writeCt);
+            });
+            _matchCache.InvalidateSegmentLibrary(id);
             return deleted;
         }
 
@@ -348,8 +403,14 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             var writeCt = CancellationToken.None;
             _db.Database.SetCommandTimeout(TimeSpan.FromMinutes(5));
 
-            var lib = await _db.SegmentProcessLibraries.FirstOrDefaultAsync(x => x.Id == id, writeCt)
-                ?? throw new InvalidOperationException("分段工艺库不存在");
+            if (!await _db.SegmentProcessLibraries.AsNoTracking().AnyAsync(x => x.Id == id, writeCt))
+                throw new InvalidOperationException("分段工艺库不存在");
+
+            // MySqlRetryingExecutionStrategy 不支持直接 BeginTransaction，需包在执行策略内
+            var strategy = _db.Database.CreateExecutionStrategy();
+            return await strategy.ExecuteAsync(async () =>
+            {
+            var lib = await _db.SegmentProcessLibraries.FirstAsync(x => x.Id == id, writeCt);
 
             var deviceType = await ResolveDeviceTypeAsync(lib.DeviceName, writeCt);
             var defaultAddressType = DefaultAddressType(deviceType);
@@ -439,26 +500,19 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                 var condOrder = 0;
                 foreach (var cond in r.Conditions ?? new())
                 {
-                    row.Conditions.Add(new SegmentProcessRowCondition
-                    {
-                        SourceType = NormalizeSourceType(cond.SourceType),
-                        SourceKey = cond.SourceKey?.Trim() ?? "",
-                        SignalConfigId = cond.SignalConfigId,
-                        SourceSwitchSignalId = ConditionSourceSwitch.NormalizeSignalId(cond.SourceType, cond.SourceSwitchSignalId),
-                        SourceKeyMap = ConditionSourceSwitch.Serialize(cond.SourceType, cond.SourceSwitchSignalId, cond.SourceKeyRules),
-                        Operator = NormalizeOperator(cond.Operator),
-                        ValueText = TrimOrNull(cond.ValueText),
-                        MinValue = cond.MinValue,
-                        MaxValue = cond.MaxValue,
-                        DisplayOrder = cond.DisplayOrder != 0 ? cond.DisplayOrder : condOrder++
-                    });
+                    if (!TryBuildRowCondition(cond, condOrder, out var entity, out var nextOrder))
+                        continue;
+                    condOrder = nextOrder;
+                    row.Conditions.Add(entity);
                 }
+                var seenColIds = new HashSet<long>();
                 foreach (var kv in r.Cells ?? new())
                 {
                     if (!colMap.TryGetValue(kv.Key, out var col)) continue;
-                    // 空单元格跳过，减小写入量
-                    var text = kv.Value?.Trim() ?? "";
-                    if (text.Length == 0) continue;
+                    // 同一列可能被 clientKey/id/paramName 重复提交，按列去重
+                    if (col.Id > 0 && !seenColIds.Add(col.Id)) continue;
+                    // 空值按 0 落库，避免前端未填时单元格丢失
+                    var text = string.IsNullOrWhiteSpace(kv.Value) ? "0" : kv.Value.Trim();
                     row.Cells.Add(new SegmentProcessCell { Column = col, ValueText = text });
                 }
                 _db.SegmentProcessRows.Add(row);
@@ -473,11 +527,10 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             await _db.SaveChangesAsync(writeCt);
             await tx.CommitAsync(writeCt);
 
-            // 用内存图组装返回，避免再次全量 Include 查询被客户端超时打断
-            lib.Columns = columns;
-            lib.WriteGroups = writeGroups;
-            lib.Rows = rows;
-            return ToDetail(lib);
+            _matchCache.InvalidateSegmentLibrary(id);
+            // 保存响应不回全量行
+            return (await GetAsync(id, includeRows: false, writeCt))!;
+            });
         }
 
         public async Task<SegmentProcessLibraryDetailDto> AppendGridAsync(long id, SegmentProcessLibraryGridRequest req, CancellationToken ct = default)
@@ -548,7 +601,7 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             }
             await _db.SaveChangesAsync(writeCt);
 
-            // 已有列补上 clientKey / id 映射，便于单元格定位
+            // 已有列补上 clientKey / id / ParamName 映射，便于单元格定位
             foreach (var c in req.Columns ?? new())
             {
                 if (string.IsNullOrWhiteSpace(c.ParamName)) continue;
@@ -556,12 +609,45 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                 if (!string.IsNullOrWhiteSpace(c.ClientKey)) colMap[c.ClientKey!] = col;
                 if (c.Id is > 0) colMap[c.Id.Value.ToString()] = col;
                 colMap[col.Id.ToString()] = col;
+                colMap[col.ParamName] = col;
+            }
+            foreach (var col in existingCols)
+            {
+                colMap[col.Id.ToString()] = col;
+                if (!string.IsNullOrWhiteSpace(col.ParamName))
+                    colMap[col.ParamName] = col;
             }
 
             var startOrder = await _db.SegmentProcessRows.AsNoTracking()
                 .Where(r => r.LibraryId == id)
                 .Select(r => (int?)r.SortOrder)
                 .MaxAsync(writeCt) ?? -1;
+            // 新行未带 DisplayName 时，沿用库内同槽已保存的显示名
+            var existingRowIds = await _db.SegmentProcessRows.AsNoTracking()
+                .Where(r => r.LibraryId == id)
+                .Select(r => r.Id)
+                .ToListAsync(writeCt);
+            Dictionary<int, string> slotDisplayNames;
+            if (existingRowIds.Count == 0)
+            {
+                slotDisplayNames = new Dictionary<int, string>();
+            }
+            else
+            {
+                var named = await _db.SegmentProcessRowConditions.AsNoTracking()
+                    .Where(c => existingRowIds.Contains(c.RowId)
+                                && c.DisplayName != null && c.DisplayName != "")
+                    .Select(c => new { c.DisplayOrder, c.DisplayName })
+                    .ToListAsync(writeCt);
+                slotDisplayNames = named
+                    .GroupBy(x => x.DisplayOrder)
+                    .ToDictionary(
+                        g => g.Key,
+                        g => g.GroupBy(x => x.DisplayName!)
+                            .OrderByDescending(x => x.Count())
+                            .Select(x => x.Key)
+                            .First());
+            }
             var rowOrder = startOrder + 1;
             const int batchSize = 80;
             var added = 0;
@@ -579,25 +665,22 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                 var condOrder = 0;
                 foreach (var cond in r.Conditions ?? new())
                 {
-                    row.Conditions.Add(new SegmentProcessRowCondition
-                    {
-                        SourceType = NormalizeSourceType(cond.SourceType),
-                        SourceKey = cond.SourceKey?.Trim() ?? "",
-                        SignalConfigId = cond.SignalConfigId,
-                        SourceSwitchSignalId = ConditionSourceSwitch.NormalizeSignalId(cond.SourceType, cond.SourceSwitchSignalId),
-                        SourceKeyMap = ConditionSourceSwitch.Serialize(cond.SourceType, cond.SourceSwitchSignalId, cond.SourceKeyRules),
-                        Operator = NormalizeOperator(cond.Operator),
-                        ValueText = TrimOrNull(cond.ValueText),
-                        MinValue = cond.MinValue,
-                        MaxValue = cond.MaxValue,
-                        DisplayOrder = cond.DisplayOrder != 0 ? cond.DisplayOrder : condOrder++
-                    });
+                    if (!TryBuildRowCondition(cond, condOrder, out var entity, out var nextOrder))
+                        continue;
+                    if (string.IsNullOrWhiteSpace(entity.DisplayName)
+                        && slotDisplayNames.TryGetValue(entity.DisplayOrder, out var slotName))
+                        entity.DisplayName = slotName;
+                    condOrder = nextOrder;
+                    row.Conditions.Add(entity);
                 }
+                var seenColIds = new HashSet<long>();
                 foreach (var kv in r.Cells ?? new())
                 {
                     if (!colMap.TryGetValue(kv.Key, out var col)) continue;
-                    var text = kv.Value?.Trim() ?? "";
-                    if (text.Length == 0) continue;
+                    // 同一列可能被 clientKey/id/paramName 重复提交，按列去重
+                    if (col.Id > 0 && !seenColIds.Add(col.Id)) continue;
+                    // 空值按 0 落库，避免前端未填时单元格丢失
+                    var text = string.IsNullOrWhiteSpace(kv.Value) ? "0" : kv.Value.Trim();
                     row.Cells.Add(new SegmentProcessCell { Column = col, ValueText = text });
                 }
                 _db.SegmentProcessRows.Add(row);
@@ -609,17 +692,9 @@ namespace FanucDataCollector.Services.SegmentProcessNs
 
             lib.UpdatedAt = DateTime.UtcNow;
             await _db.SaveChangesAsync(writeCt);
+            _matchCache.InvalidateSegmentLibrary(id);
 
-            var writeGroups = await _db.SegmentProcessWriteGroups.AsNoTracking()
-                .Where(g => g.LibraryId == id)
-                .OrderBy(g => g.SegmentIndex)
-                .ToListAsync(writeCt);
-            lib.Columns = existingCols;
-            lib.WriteGroups = writeGroups;
-            lib.Rows = new List<SegmentProcessRow>();
-            var detail = ToDetail(lib);
-            detail.Rows = new List<SegmentProcessRowDto>(); // 不回传海量行
-            return detail;
+            return (await GetAsync(id, includeRows: false, writeCt))!;
         }
 
         public async Task UpdateRowAsync(long libraryId, long rowId, SegmentProcessRowDto req, CancellationToken ct = default)
@@ -632,6 +707,15 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             row.Priority = req.Priority;
             row.Remark = TrimOrNull(req.Remark);
 
+            // 前端单行保存通常不带 DisplayName，先快照以免统改过的显示名被冲掉
+            var oldDisplayNames = await _db.SegmentProcessRowConditions.AsNoTracking()
+                .Where(c => c.RowId == rowId && c.DisplayName != null && c.DisplayName != "")
+                .Select(c => new { c.DisplayOrder, c.DisplayName })
+                .ToListAsync(ct);
+            var nameByOrder = oldDisplayNames
+                .GroupBy(x => x.DisplayOrder)
+                .ToDictionary(g => g.Key, g => g.First().DisplayName);
+
             await _db.SegmentProcessRowConditions.Where(c => c.RowId == rowId).ExecuteDeleteAsync(ct);
             await _db.SegmentProcessCells.Where(c => c.RowId == rowId).ExecuteDeleteAsync(ct);
 
@@ -640,23 +724,32 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             {
                 var sourceType = NormalizeSourceType(cond.SourceType);
                 var key = cond.SourceKey?.Trim() ?? "";
-                if (sourceType == "Signal" && string.IsNullOrEmpty(key) && cond.SignalConfigId is > 0)
-                    key = $"signal:{cond.SignalConfigId}";
+                // 信号条件：SourceKey 必须跟随 SignalConfigId，避免切换后仍用旧键
+                if (sourceType == "Signal")
+                {
+                    if (cond.SignalConfigId is not > 0) continue;
+                    key = $"signal:{cond.SignalConfigId.Value}";
+                }
                 if (sourceType != "SegmentGap" && sourceType != "Signal" && string.IsNullOrEmpty(key))
                     continue;
+                var displayOrder = cond.DisplayOrder != 0 ? cond.DisplayOrder : order;
+                var displayName = TrimOrNull(cond.DisplayName);
+                if (displayName == null)
+                    nameByOrder.TryGetValue(displayOrder, out displayName);
                 _db.SegmentProcessRowConditions.Add(new SegmentProcessRowCondition
                 {
                     RowId = rowId,
                     SourceType = sourceType,
                     SourceKey = key,
-                    SignalConfigId = cond.SignalConfigId,
+                    DisplayName = displayName,
+                    SignalConfigId = sourceType == "Signal" ? cond.SignalConfigId : null,
                     SourceSwitchSignalId = ConditionSourceSwitch.NormalizeSignalId(sourceType, cond.SourceSwitchSignalId),
                     SourceKeyMap = ConditionSourceSwitch.Serialize(sourceType, cond.SourceSwitchSignalId, cond.SourceKeyRules),
                     Operator = NormalizeOperator(cond.Operator),
                     ValueText = TrimOrNull(cond.ValueText),
                     MinValue = cond.MinValue,
                     MaxValue = cond.MaxValue,
-                    DisplayOrder = cond.DisplayOrder != 0 ? cond.DisplayOrder : order
+                    DisplayOrder = displayOrder
                 });
                 order++;
             }
@@ -683,6 +776,265 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             var lib = await _db.SegmentProcessLibraries.FirstAsync(x => x.Id == libraryId, ct);
             lib.UpdatedAt = DateTime.UtcNow;
             await _db.SaveChangesAsync(ct);
+            _matchCache.InvalidateSegmentLibrary(libraryId);
+        }
+
+        public async Task<List<SegmentConditionColumnDto>> ListConditionColumnsAsync(
+            long libraryId, CancellationToken ct = default)
+        {
+            var exists = await _db.SegmentProcessLibraries.AsNoTracking()
+                .AnyAsync(x => x.Id == libraryId, ct);
+            if (!exists) throw new InvalidOperationException("分段工艺库不存在");
+
+            var rows = await (
+                from c in _db.SegmentProcessRowConditions.AsNoTracking()
+                join r in _db.SegmentProcessRows.AsNoTracking() on c.RowId equals r.Id
+                where r.LibraryId == libraryId
+                select new
+                {
+                    c.RowId,
+                    c.DisplayOrder,
+                    c.SourceType,
+                    c.SourceKey,
+                    c.DisplayName,
+                    c.SignalConfigId,
+                    c.SourceSwitchSignalId,
+                    c.SourceKeyMap,
+                    c.Operator
+                }
+            ).ToListAsync(ct);
+
+            if (rows.Count == 0) return new List<SegmentConditionColumnDto>();
+
+            var bySlot = rows.GroupBy(x => x.DisplayOrder).OrderBy(g => g.Key).ToList();
+            var result = new List<SegmentConditionColumnDto>();
+            foreach (var g in bySlot)
+            {
+                var list = g.ToList();
+                var sourceType = Mode(list.Select(x => NormalizeSourceType(x.SourceType)), "WorkOrderAttribute");
+                var sourceKey = Mode(list.Select(x => (x.SourceKey ?? "").Trim()), "");
+                var savedName = Mode(list.Select(x => (x.DisplayName ?? "").Trim()), "");
+                var op = Mode(list.Select(x => NormalizeOperator(x.Operator)),
+                    sourceType == "SegmentGap" ? "Between" : "Equals");
+                long? signalId = list
+                    .Where(x => x.SignalConfigId is > 0)
+                    .GroupBy(x => x.SignalConfigId!.Value)
+                    .OrderByDescending(x => x.Count())
+                    .Select(x => (long?)x.Key)
+                    .FirstOrDefault();
+                long? switchId = list
+                    .Where(x => x.SourceSwitchSignalId is > 0)
+                    .GroupBy(x => x.SourceSwitchSignalId!.Value)
+                    .OrderByDescending(x => x.Count())
+                    .Select(x => (long?)x.Key)
+                    .FirstOrDefault();
+                var mapJson = list
+                    .Where(x => !string.IsNullOrWhiteSpace(x.SourceKeyMap))
+                    .GroupBy(x => x.SourceKeyMap!)
+                    .OrderByDescending(x => x.Count())
+                    .Select(x => x.Key)
+                    .FirstOrDefault();
+                var fallbackName = sourceType == "SegmentGap"
+                    ? "本段缝隙"
+                    : sourceType == "Signal"
+                        ? (signalId is > 0 ? $"信号#{signalId}" : "信号")
+                        : (string.IsNullOrWhiteSpace(sourceKey) ? $"条件#{g.Key}" : sourceKey);
+                result.Add(new SegmentConditionColumnDto
+                {
+                    SlotIndex = g.Key,
+                    Name = string.IsNullOrWhiteSpace(savedName) ? fallbackName : savedName,
+                    SourceType = sourceType,
+                    SourceKey = sourceKey,
+                    SignalConfigId = sourceType == "Signal" ? signalId : null,
+                    SourceSwitchSignalId = switchId,
+                    SourceKeyRules = ConditionSourceSwitch.Deserialize(mapJson),
+                    Operator = op,
+                    UpdateOperator = false,
+                    CoveringRowCount = list.Select(x => x.RowId).Distinct().Count()
+                });
+            }
+            return result;
+
+            static string Mode(IEnumerable<string> values, string fallback)
+            {
+                var hit = values
+                    .Where(v => !string.IsNullOrWhiteSpace(v))
+                    .GroupBy(v => v, StringComparer.OrdinalIgnoreCase)
+                    .OrderByDescending(x => x.Count())
+                    .Select(x => x.First())
+                    .FirstOrDefault();
+                return string.IsNullOrWhiteSpace(hit) ? fallback : hit!;
+            }
+        }
+
+        public async Task<SegmentConditionColumnsApplyResult> ApplyConditionColumnsAsync(
+            long libraryId, SegmentConditionColumnsApplyRequest req, CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            var writeCt = CancellationToken.None;
+            _db.Database.SetCommandTimeout(TimeSpan.FromMinutes(5));
+
+            var lib = await _db.SegmentProcessLibraries.FirstOrDefaultAsync(x => x.Id == libraryId, writeCt)
+                ?? throw new InvalidOperationException("分段工艺库不存在");
+
+            var columns = (req.Columns ?? new List<SegmentConditionColumnDto>()).ToList();
+            if (columns.Count == 0)
+                throw new InvalidOperationException("请至少保留一个条件列定义");
+
+            var rowIds = await _db.SegmentProcessRows.AsNoTracking()
+                .Where(r => r.LibraryId == libraryId)
+                .Select(r => r.Id)
+                .ToListAsync(writeCt);
+            if (rowIds.Count == 0)
+            {
+                return new SegmentConditionColumnsApplyResult
+                {
+                    Message = "库内无数据行，未做变更",
+                    Columns = await ListConditionColumnsAsync(libraryId, writeCt)
+                };
+            }
+
+            var allConds = await _db.SegmentProcessRowConditions
+                .Where(c => rowIds.Contains(c.RowId))
+                .ToListAsync(writeCt);
+            var byRow = allConds.GroupBy(c => c.RowId)
+                .ToDictionary(g => g.Key, g => g.OrderBy(c => c.DisplayOrder).ThenBy(c => c.Id).ToList());
+
+            // 最终槽位 = 未标记 Removed 的列（含 IsNew），按提交顺序重排 DisplayOrder
+            var finalCols = columns.Where(c => !c.Removed).ToList();
+            if (finalCols.Count == 0)
+                throw new InvalidOperationException("不能删除全部条件列");
+
+            var updatedRows = 0;
+            var updatedConds = 0;
+            var addedConds = 0;
+            var removedConds = 0;
+
+            foreach (var rowId in rowIds)
+            {
+                byRow.TryGetValue(rowId, out var oldList);
+                oldList ??= new List<SegmentProcessRowCondition>();
+                var oldByOrder = oldList
+                    .GroupBy(c => c.DisplayOrder)
+                    .ToDictionary(g => g.Key, g => g.First());
+
+                var keepIds = new HashSet<long>();
+                var displayOrder = 0;
+                var rowChanged = false;
+
+                foreach (var col in finalCols)
+                {
+                    var sourceType = NormalizeSourceType(col.SourceType);
+                    var key = (col.SourceKey ?? "").Trim();
+                    long? signalId = col.SignalConfigId is > 0 ? col.SignalConfigId : null;
+                    if (sourceType == "Signal")
+                    {
+                        if (signalId is not > 0) continue;
+                        key = $"signal:{signalId.Value}";
+                    }
+                    else if (sourceType != "SegmentGap" && string.IsNullOrEmpty(key))
+                    {
+                        // 空键跳过该槽（与单行保存一致）
+                        continue;
+                    }
+
+                    var switchId = ConditionSourceSwitch.NormalizeSignalId(sourceType, col.SourceSwitchSignalId);
+                    var map = ConditionSourceSwitch.Serialize(sourceType, col.SourceSwitchSignalId, col.SourceKeyRules);
+                    var displayName = TrimOrNull(col.Name);
+                    // 自动生成的回退名不必落库，避免把「信号#3」写死后无法区分「用户未命名」
+                    if (displayName != null
+                        && (string.Equals(displayName, key, StringComparison.OrdinalIgnoreCase)
+                            || (sourceType == "SegmentGap" && displayName == "本段缝隙")
+                            || (sourceType == "Signal"
+                                && signalId is > 0
+                                && string.Equals(displayName, $"信号#{signalId.Value}", StringComparison.OrdinalIgnoreCase))))
+                    {
+                        displayName = null;
+                    }
+                    var op = col.UpdateOperator
+                        ? NormalizeOperator(col.Operator)
+                        : null;
+
+                    SegmentProcessRowCondition? entity = null;
+                    if (!col.IsNew && oldByOrder.TryGetValue(col.SlotIndex, out var existing))
+                        entity = existing;
+
+                    if (entity == null)
+                    {
+                        entity = new SegmentProcessRowCondition
+                        {
+                            RowId = rowId,
+                            ValueText = null,
+                            MinValue = sourceType == "SegmentGap" ? 0 : null,
+                            MaxValue = sourceType == "SegmentGap" ? 0 : null
+                        };
+                        _db.SegmentProcessRowConditions.Add(entity);
+                        addedConds++;
+                        rowChanged = true;
+                    }
+                    else
+                    {
+                        keepIds.Add(entity.Id);
+                    }
+
+                    var nextOp = op ?? NormalizeOperator(entity.Operator);
+                    if (string.IsNullOrWhiteSpace(nextOp))
+                        nextOp = sourceType == "SegmentGap" ? "Between" : "Equals";
+
+                    if (!string.Equals(entity.SourceType, sourceType, StringComparison.OrdinalIgnoreCase)
+                        || !string.Equals(entity.SourceKey ?? "", key, StringComparison.Ordinal)
+                        || !string.Equals(entity.DisplayName ?? "", displayName ?? "", StringComparison.Ordinal)
+                        || entity.SignalConfigId != (sourceType == "Signal" ? signalId : null)
+                        || entity.SourceSwitchSignalId != switchId
+                        || !string.Equals(entity.SourceKeyMap ?? "", map ?? "", StringComparison.Ordinal)
+                        || (op != null && !string.Equals(entity.Operator, nextOp, StringComparison.OrdinalIgnoreCase))
+                        || entity.DisplayOrder != displayOrder)
+                    {
+                        entity.SourceType = sourceType;
+                        entity.SourceKey = key;
+                        entity.DisplayName = displayName;
+                        entity.SignalConfigId = sourceType == "Signal" ? signalId : null;
+                        entity.SourceSwitchSignalId = switchId;
+                        entity.SourceKeyMap = map;
+                        entity.Operator = nextOp;
+                        entity.DisplayOrder = displayOrder;
+                        updatedConds++;
+                        rowChanged = true;
+                    }
+                    else
+                    {
+                        entity.DisplayOrder = displayOrder;
+                    }
+
+                    displayOrder++;
+                }
+
+                foreach (var old in oldList)
+                {
+                    if (keepIds.Contains(old.Id)) continue;
+                    _db.SegmentProcessRowConditions.Remove(old);
+                    removedConds++;
+                    rowChanged = true;
+                }
+
+                if (rowChanged) updatedRows++;
+            }
+
+            lib.UpdatedAt = DateTime.UtcNow;
+            await _db.SaveChangesAsync(writeCt);
+            _matchCache.InvalidateSegmentLibrary(libraryId);
+
+            var after = await ListConditionColumnsAsync(libraryId, writeCt);
+            return new SegmentConditionColumnsApplyResult
+            {
+                UpdatedRows = updatedRows,
+                UpdatedConditions = updatedConds,
+                AddedConditions = addedConds,
+                RemovedConditions = removedConds,
+                Columns = after,
+                Message =
+                    $"已更新 {updatedRows} 行：改 {updatedConds} / 增 {addedConds} / 删 {removedConds} 条条件"
+            };
         }
 
         public async Task<ConditionUniquenessResult> CheckConditionUniqueAsync(
@@ -715,8 +1067,9 @@ namespace FanucDataCollector.Services.SegmentProcessNs
 
             var matchCount = all.GroupBy(x => x.RowId).Count(g =>
             {
+                // 与 SegmentSignature 对齐：Operator 必须 Normalize，否则 Between/between 会导致误判唯一性
                 var sig = string.Join("||", g.Select(x =>
-                        $"{x.SourceType}|{x.SourceKey}|{x.SignalConfigId}|{x.Operator}|{x.ValueText}|{x.MinValue}|{x.MaxValue}{ConditionSourceSwitch.SignaturePart(x.SourceSwitchSignalId, x.SourceKeyMap)}")
+                        $"{x.SourceType}|{x.SourceKey}|{x.SignalConfigId}|{NormalizeOperator(x.Operator)}|{x.ValueText}|{x.MinValue}|{x.MaxValue}{ConditionSourceSwitch.SignaturePart(x.SourceSwitchSignalId, x.SourceKeyMap)}")
                     .OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
                 return string.Equals(sig, incoming, StringComparison.OrdinalIgnoreCase);
             });
@@ -743,8 +1096,11 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             {
                 var sourceType = NormalizeSourceType(cond.SourceType);
                 var key = cond.SourceKey?.Trim() ?? "";
-                if (sourceType == "Signal" && string.IsNullOrEmpty(key) && cond.SignalConfigId is > 0)
-                    key = $"signal:{cond.SignalConfigId}";
+                if (sourceType == "Signal")
+                {
+                    if (cond.SignalConfigId is not > 0) continue;
+                    key = $"signal:{cond.SignalConfigId.Value}";
+                }
                 if (sourceType != "SegmentGap" && sourceType != "Signal" && string.IsNullOrEmpty(key))
                     continue;
                 parts.Add($"{sourceType}|{key}|{cond.SignalConfigId}|{NormalizeOperator(cond.Operator)}|{cond.ValueText?.Trim()}|{cond.MinValue}|{cond.MaxValue}{ConditionSourceSwitch.SignaturePart(ConditionSourceSwitch.NormalizeSignalId(sourceType, cond.SourceSwitchSignalId), ConditionSourceSwitch.Serialize(sourceType, cond.SourceSwitchSignalId, cond.SourceKeyRules))}");
@@ -754,8 +1110,92 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             return string.Join("||", parts);
         }
 
+        private static bool TryBuildRowCondition(
+            SegmentProcessConditionDto cond,
+            int order,
+            out SegmentProcessRowCondition entity,
+            out int nextOrder)
+        {
+            entity = null!;
+            nextOrder = order;
+            var sourceType = NormalizeSourceType(cond.SourceType);
+            var key = cond.SourceKey?.Trim() ?? "";
+            if (sourceType == "Signal")
+            {
+                if (cond.SignalConfigId is not > 0) return false;
+                key = $"signal:{cond.SignalConfigId.Value}";
+            }
+            else if (sourceType != "SegmentGap" && string.IsNullOrEmpty(key))
+            {
+                return false;
+            }
+
+            entity = new SegmentProcessRowCondition
+            {
+                SourceType = sourceType,
+                SourceKey = key,
+                DisplayName = TrimOrNull(cond.DisplayName),
+                SignalConfigId = sourceType == "Signal" ? cond.SignalConfigId : null,
+                SourceSwitchSignalId = ConditionSourceSwitch.NormalizeSignalId(sourceType, cond.SourceSwitchSignalId),
+                SourceKeyMap = ConditionSourceSwitch.Serialize(sourceType, cond.SourceSwitchSignalId, cond.SourceKeyRules),
+                Operator = NormalizeOperator(cond.Operator),
+                ValueText = TrimOrNull(cond.ValueText),
+                MinValue = cond.MinValue,
+                MaxValue = cond.MaxValue,
+                DisplayOrder = cond.DisplayOrder != 0 ? cond.DisplayOrder : order
+            };
+            nextOrder = order + 1;
+            return true;
+        }
+
         public async Task<SegmentProcessRowsPageDto> ListRowsAsync(long id, int skip, int take, CancellationToken ct = default)
             => await ListRowsAsync(id, skip, take, includeTotal: true, ct);
+
+        public async Task<SegmentProcessRowDto?> GetRowAsync(long libraryId, long rowId, CancellationToken ct = default)
+        {
+            var row = await _db.SegmentProcessRows.AsNoTracking()
+                .Where(r => r.LibraryId == libraryId && r.Id == rowId)
+                .Select(r => new { r.Id, r.Enable, r.SortOrder, r.Priority, r.Remark })
+                .FirstOrDefaultAsync(ct);
+            if (row == null) return null;
+
+            var rowConds = await _db.SegmentProcessRowConditions.AsNoTracking()
+                .Where(c => c.RowId == rowId)
+                .OrderBy(c => c.DisplayOrder)
+                .ToListAsync(ct);
+            var cellsRaw = await _db.SegmentProcessCells.AsNoTracking()
+                .Where(c => c.RowId == rowId)
+                .Select(c => new { c.ColumnId, c.ValueText })
+                .ToListAsync(ct);
+
+            var cells = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var cell in cellsRaw)
+                cells[cell.ColumnId.ToString()] = cell.ValueText ?? string.Empty;
+
+            return new SegmentProcessRowDto
+            {
+                Id = row.Id,
+                Enable = row.Enable,
+                SortOrder = row.SortOrder,
+                Priority = row.Priority,
+                Remark = row.Remark,
+                Conditions = rowConds.Select(c => new SegmentProcessConditionDto
+                {
+                    SourceType = c.SourceType,
+                    SourceKey = c.SourceKey,
+                    DisplayName = c.DisplayName,
+                    SignalConfigId = c.SignalConfigId,
+                    SourceSwitchSignalId = c.SourceSwitchSignalId,
+                    SourceKeyRules = ConditionSourceSwitch.Deserialize(c.SourceKeyMap),
+                    Operator = c.Operator,
+                    ValueText = c.ValueText,
+                    MinValue = c.MinValue,
+                    MaxValue = c.MaxValue,
+                    DisplayOrder = c.DisplayOrder
+                }).ToList(),
+                Cells = cells
+            };
+        }
 
         public async Task<SegmentProcessRowsPageDto> ListRowsAsync(long id, int skip, int take, bool includeTotal, CancellationToken ct = default)
         {
@@ -831,6 +1271,7 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                             {
                                 SourceType = c.SourceType,
                                 SourceKey = c.SourceKey,
+                                DisplayName = c.DisplayName,
                                 SignalConfigId = c.SignalConfigId,
                                 SourceSwitchSignalId = c.SourceSwitchSignalId,
                                 SourceKeyRules = ConditionSourceSwitch.Deserialize(c.SourceKeyMap),
@@ -941,6 +1382,7 @@ namespace FanucDataCollector.Services.SegmentProcessNs
 
             lib.UpdatedAt = DateTime.UtcNow;
             await _db.SaveChangesAsync(writeCt);
+            _matchCache.InvalidateSegmentLibrary(id);
             return (await GetAsync(id, includeRows: false, writeCt))!;
         }
 
@@ -987,6 +1429,9 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             }
 
             var signalCache = new Dictionary<long, double?>();
+            var textSignalCache = new Dictionary<long, string?>();
+            var slotMeta = BuildSlotMetaFromRows(lib.Rows);
+            await PreloadSwitchSignalsAsync(deviceName, lib.Rows, slotMeta, signalCache, textSignalCache, ct);
             // 筛行预览：含禁用行（与表格手动筛选一致）；正式采集仍只走 Enable
             var rows = lib.Rows.OrderByDescending(r => r.Priority).ThenBy(r => r.SortOrder).ToList();
             var firstBand = DetectFirstBandRowIds(rows.Where(r => r.Enable).ToList());
@@ -1002,7 +1447,8 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                 string? failReason = null;
                 foreach (var cond in row.Conditions.OrderBy(c => c.DisplayOrder))
                 {
-                    var type = NormalizeSourceType(cond.SourceType);
+                    var effective = ApplySlotMeta(cond, slotMeta);
+                    var type = NormalizeSourceType(effective.SourceType);
                     // 属性筛行：只核对工单/产品/自定义属性；间隙与信号留给试跑/采集
                     if (type is "SegmentGap" or "Signal") continue;
                     if (type is not ("ProductAttribute" or "WorkOrderAttribute" or "Custom"))
@@ -1013,12 +1459,14 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                         break;
                     }
 
-                    if (await ConditionMatchesAsync(deviceName, cond, 0, attrs, signalCache, row.Id, firstBand, ct))
+                    if (await ConditionMatchesAsync(
+                            deviceName, effective, 0, attrs, signalCache, textSignalCache, row.Id, firstBand, ct))
                         continue;
 
                     ok = false;
                     failAttr++;
-                    failReason = DescribeAttrConditionFail(cond, attrs);
+                    failReason = await DescribeAttrConditionFailAsync(
+                        deviceName, effective, attrs, signalCache, textSignalCache, ct);
                     break;
                 }
                 if (!ok)
@@ -1054,6 +1502,7 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                     {
                         SourceType = c.SourceType,
                         SourceKey = c.SourceKey,
+                        DisplayName = c.DisplayName,
                         SignalConfigId = c.SignalConfigId,
                         SourceSwitchSignalId = c.SourceSwitchSignalId,
                         SourceKeyRules = ConditionSourceSwitch.Deserialize(c.SourceKeyMap),
@@ -1112,23 +1561,33 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             };
         }
 
-        private static string DescribeAttrConditionFail(
-            SegmentProcessRowCondition cond, Dictionary<string, string> attrs)
+        private async Task<string> DescribeAttrConditionFailAsync(
+            string deviceName,
+            SegmentProcessRowCondition cond,
+            Dictionary<string, string> attrs,
+            Dictionary<long, double?> signalCache,
+            Dictionary<long, string?> textSignalCache,
+            CancellationToken ct)
         {
-            var key = (cond.SourceKey ?? "").Trim();
-            if (string.IsNullOrEmpty(key)) return "属性条件缺少 SourceKey";
+            var fallback = (cond.SourceKey ?? "").Trim();
+            if (string.IsNullOrEmpty(fallback) && string.IsNullOrWhiteSpace(cond.SourceKeyMap))
+                return "属性条件缺少 SourceKey";
             var op = NormalizeOperator(cond.Operator);
             var expect = op == "Between"
                 ? $"{cond.MinValue}~{cond.MaxValue}"
                 : (cond.ValueText ?? "");
-            if (!TryGetAttr(attrs, key, out var actual))
+            var (ok, lookupKey, switchNote) = await ResolveAttrLookupKeyAsync(
+                deviceName, cond, signalCache, textSignalCache, ct);
+            if (!ok || string.IsNullOrEmpty(lookupKey))
+                return $"键「{fallback}」来源无法解析（切换规则未命中且无可用默认键）{switchNote}";
+            if (!TryGetAttr(attrs, lookupKey, out var actual))
             {
                 var have = attrs.Count == 0
                     ? "无"
                     : string.Join(",", attrs.Keys.OrderBy(k => k).Take(15));
-                return $"键「{key}」不在属性中（期望 {op} {expect}；当前有：{have}）";
+                return $"键「{lookupKey}」不在属性中（期望 {op} {expect}；当前有：{have}）{switchNote}";
             }
-            return $"键「{key}」实际=\"{actual}\" 不满足 {op} 期望=\"{expect}\"";
+            return $"键「{lookupKey}」实际=\"{actual}\" 不满足 {op} 期望=\"{expect}\"{switchNote}";
         }
 
         public Task<SegmentProcessCollectResult> CollectAsync(SegmentProcessCollectRequest req, CancellationToken ct = default)
@@ -1198,6 +1657,12 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                 string.Join("; ", attrs.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}={kv.Value}")));
 
             var signalCache = new Dictionary<long, double?>();
+            var textSignalCache = new Dictionary<long, string?>();
+            // 与工艺表「条件列定义优先」对齐：用库内众数槽位元数据补齐行上可能缺失的切换规则
+            var slotMeta = BuildSlotMetaFromRows(lib.Rows);
+            await PreloadSwitchSignalsAsync(deviceName, lib.Rows, slotMeta, signalCache, textSignalCache, ct);
+            // 监控「匹配入参」只展示条件相关键，避免整包工单属性（含仅给查表用的键）造成误解
+            var displayAttrs = FilterAttrsToConditionKeys(attrs, slotMeta, lib.Rows);
             var rows = lib.Rows.Where(r => r.Enable).OrderByDescending(r => r.Priority).ThenBy(r => r.SortOrder).ToList();
             var firstBandRowIds = DetectFirstBandRowIds(rows);
             var matches = new List<SegmentProcessSegmentMatchDto>();
@@ -1211,7 +1676,9 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                     var ok = true;
                     foreach (var cond in row.Conditions.OrderBy(c => c.DisplayOrder))
                     {
-                        if (!await ConditionMatchesAsync(deviceName, cond, gap, attrs, signalCache, row.Id, firstBandRowIds, ct))
+                        var effective = ApplySlotMeta(cond, slotMeta);
+                        if (!await ConditionMatchesAsync(
+                                deviceName, effective, gap, attrs, signalCache, textSignalCache, row.Id, firstBandRowIds, ct))
                         {
                             ok = false;
                             break;
@@ -1233,7 +1700,7 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                         Gap = gap,
                         Matched = false,
                         Message = await ExplainGapMissAsync(
-                            deviceName, gap, rows, attrs, signalCache, firstBandRowIds, ct)
+                            deviceName, gap, rows, attrs, signalCache, textSignalCache, firstBandRowIds, slotMeta, ct)
                     });
                 }
                 else
@@ -1278,7 +1745,8 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                         : $"存在未命中段，已停止：{miss}。原因：{hint}",
                     LibraryId = lib.Id,
                     Gaps = gaps,
-                    Matches = matches
+                    Matches = matches,
+                    ResolvedAttributes = displayAttrs
                 };
             }
 
@@ -1295,7 +1763,8 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                     Message = $"组合写入失败：{ex.Message}",
                     LibraryId = lib.Id,
                     Gaps = gaps,
-                    Matches = matches
+                    Matches = matches,
+                    ResolvedAttributes = displayAttrs
                 };
             }
 
@@ -1331,10 +1800,56 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                 Message = persist ? $"已缓存待下发，共 {gaps.Count} 段" : $"试跑成功，共 {gaps.Count} 段",
                 LibraryId = lib.Id,
                 SessionId = sessionId,
+                ResolvedAttributes = displayAttrs,
                 Gaps = gaps,
                 Matches = matches,
                 ComposedCommands = commands
             };
+        }
+
+        /// <summary>
+        /// 监控展示用：只保留分段条件（含来源切换规则）会用到的属性键，
+        /// 去掉仅作为查表输入、不参与分段条件的工单字段。
+        /// </summary>
+        private static Dictionary<string, string> FilterAttrsToConditionKeys(
+            Dictionary<string, string> attrs,
+            IReadOnlyDictionary<int, SegmentSlotMeta> slotMeta,
+            IEnumerable<SegmentProcessRow>? rows)
+        {
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var meta in slotMeta.Values)
+            {
+                var t = NormalizeSourceType(meta.SourceType);
+                if (t is "ProductAttribute" or "WorkOrderAttribute" or "Custom")
+                {
+                    foreach (var k in EnumerateSwitchAttrKeys(meta.SourceKey, meta.SourceKeyMap))
+                        keys.Add(k);
+                }
+            }
+            foreach (var cond in (rows ?? Enumerable.Empty<SegmentProcessRow>())
+                         .SelectMany(r => r.Conditions ?? new List<SegmentProcessRowCondition>()))
+            {
+                var t = NormalizeSourceType(cond.SourceType);
+                if (t is not ("ProductAttribute" or "WorkOrderAttribute" or "Custom"))
+                    continue;
+                foreach (var k in EnumerateSwitchAttrKeys(cond.SourceKey, cond.SourceKeyMap))
+                    keys.Add(k);
+            }
+
+            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (keys.Count == 0)
+            {
+                // 无条件键可识别时保留原样，避免排查时完全空白
+                foreach (var kv in attrs)
+                    result[kv.Key] = kv.Value;
+                return result;
+            }
+            foreach (var key in keys)
+            {
+                if (TryGetAttr(attrs, key, out var v) && v != null)
+                    result[key] = v;
+            }
+            return result;
         }
 
         public async Task<SegmentProcessDownloadResult> DownloadReadyAsync(SegmentProcessDownloadRequest req, CancellationToken ct = default)
@@ -1342,6 +1857,11 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             var deviceName = req.DeviceName?.Trim() ?? "";
             if (string.IsNullOrEmpty(deviceName))
                 return new SegmentProcessDownloadResult { Success = false, Message = "deviceName 必填" };
+
+            // 指定行 / 跨库取值下发：跳过 Ready 会话 / 工单匹配
+            if (req.RowId is > 0
+                || (req.ValueSourceLibraryId is > 0 && req.ValueSourceRowId is > 0 && req.LibraryId is > 0))
+                return await DownloadForcedRowAsync(req, deviceName, ct);
 
             var session = req.SessionId is > 0
                 ? await _db.SegmentProcessSessions.FirstOrDefaultAsync(s => s.Id == req.SessionId.Value, ct)
@@ -1367,6 +1887,11 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             if (commands.Count == 0)
                 return new SegmentProcessDownloadResult { Success = false, Message = "组合命令为空", SessionId = session.Id };
 
+            var gaps = JsonSerializer.Deserialize<List<double>>(session.GapsJson ?? "[]", JsonOpts) ?? new List<double>();
+            var matches = JsonSerializer.Deserialize<List<SegmentProcessSegmentMatchDto>>(
+                              session.MatchesJson ?? "[]", JsonOpts)
+                          ?? new List<SegmentProcessSegmentMatchDto>();
+
             try
             {
                 var writeResult = await _writeService.WriteBatchAsync(deviceName, new RobotWriteBatchRequest
@@ -1385,6 +1910,10 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                     Success = writeResult.Success,
                     Message = writeResult.Success ? "分段工艺下发成功" : "分段工艺写入失败",
                     SessionId = session.Id,
+                    LibraryId = session.LibraryId,
+                    Gaps = gaps,
+                    Matches = matches,
+                    ComposedCommands = commands,
                     WriteResult = writeResult
                 };
             }
@@ -1394,8 +1923,223 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                 session.ErrorMessage = ex.Message;
                 session.UpdatedAt = DateTime.UtcNow;
                 await _db.SaveChangesAsync(ct);
-                return new SegmentProcessDownloadResult { Success = false, Message = ex.Message, SessionId = session.Id };
+                return new SegmentProcessDownloadResult
+                {
+                    Success = false,
+                    Message = ex.Message,
+                    SessionId = session.Id,
+                    LibraryId = session.LibraryId,
+                    Gaps = gaps,
+                    Matches = matches,
+                    ComposedCommands = commands
+                };
             }
+        }
+
+        /// <summary>
+        /// 手动按行下发：不依赖工单/缝隙会话。
+        /// 写入地址取自 LibraryId 目标库；参数值优先取自 ValueSource* 源行（按 ParamName 映射），否则取目标库 RowId 行。
+        /// </summary>
+        private async Task<SegmentProcessDownloadResult> DownloadForcedRowAsync(
+            SegmentProcessDownloadRequest req,
+            string deviceName,
+            CancellationToken ct)
+        {
+            if (req.LibraryId is not > 0)
+                return new SegmentProcessDownloadResult { Success = false, Message = "按行下发需要 libraryId" };
+
+            var lib = await LoadLibraryAsync(req.LibraryId.Value, asNoTracking: true, includeRows: false, ct);
+            if (lib == null)
+                return new SegmentProcessDownloadResult { Success = false, Message = $"分段库 #{req.LibraryId} 不存在" };
+
+            if (!string.Equals(lib.DeviceName, deviceName, StringComparison.OrdinalIgnoreCase))
+            {
+                return new SegmentProcessDownloadResult
+                {
+                    Success = false,
+                    Message = $"设备「{deviceName}」与库所属设备「{lib.DeviceName}」不一致"
+                };
+            }
+
+            Dictionary<string, string> valueByParamName;
+            long valueRowId;
+            string valueLabel;
+            try
+            {
+                (valueByParamName, valueRowId, valueLabel) = await ResolveForcedRowValuesAsync(req, lib, ct);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return new SegmentProcessDownloadResult { Success = false, Message = ex.Message };
+            }
+
+            var groups = (lib.WriteGroups ?? new List<SegmentProcessWriteGroup>())
+                .OrderBy(g => g.SegmentIndex)
+                .ToList();
+            if (groups.Count == 0)
+                return new SegmentProcessDownloadResult { Success = false, Message = "库尚未配置写入组，无法下发" };
+
+            // 限定段号：仅写入勾选的写入组
+            var wanted = (req.SegmentIndexes ?? new List<int>())
+                .Where(i => i > 0)
+                .Distinct()
+                .ToHashSet();
+            if (wanted.Count > 0)
+            {
+                groups = groups.Where(g => wanted.Contains(g.SegmentIndex)).ToList();
+                if (groups.Count == 0)
+                {
+                    return new SegmentProcessDownloadResult
+                    {
+                        Success = false,
+                        Message = $"指定段号 [{string.Join(",", wanted.OrderBy(x => x))}] 在库「{lib.Name}」中没有对应写入组"
+                    };
+                }
+            }
+
+            List<RobotWriteItemRequest> commands;
+            try
+            {
+                commands = ComposeCommandsFromParamValues(
+                    lib,
+                    groups.Select(g => g.SegmentIndex).ToList(),
+                    valueByParamName);
+            }
+            catch (Exception ex)
+            {
+                return new SegmentProcessDownloadResult { Success = false, Message = ex.Message };
+            }
+
+            if (commands.Count == 0)
+                return new SegmentProcessDownloadResult { Success = false, Message = "组合命令为空（请检查写入列是否启用）" };
+
+            try
+            {
+                var writeResult = await _writeService.WriteBatchAsync(deviceName, new RobotWriteBatchRequest
+                {
+                    Commands = commands,
+                    AllowUnconfiguredAddresses = req.AllowUnconfiguredAddresses,
+                    Operator = req.Operator ?? "segment_process",
+                    Reason = req.Reason ?? $"segment-row:{lib.Id}:src:{valueRowId}"
+                }, ct);
+
+                var segLabel = string.Join(",", groups.Select(g => g.SegmentIndex));
+                return new SegmentProcessDownloadResult
+                {
+                    Success = writeResult.Success,
+                    Message = writeResult.Success
+                        ? $"已按{valueLabel}取值下发到库「{lib.Name}」段 [{segLabel}]（{groups.Count} 个写入组）"
+                        : "分段工艺写入失败",
+                    WriteResult = writeResult
+                };
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "分段工艺按行下发失败 Library={Lib} ValueRow={Row} Device={Device}",
+                    lib.Id, valueRowId, deviceName);
+                return new SegmentProcessDownloadResult { Success = false, Message = ex.Message };
+            }
+        }
+
+        /// <summary>
+        /// 解析强制下发的参数值：优先 ValueSource 源行，否则目标库 RowId。
+        /// </summary>
+        private async Task<(Dictionary<string, string> Values, long RowId, string Label)> ResolveForcedRowValuesAsync(
+            SegmentProcessDownloadRequest req,
+            SegmentProcessLibrary targetLib,
+            CancellationToken ct)
+        {
+            long srcLibId;
+            long srcRowId;
+            if (req.ValueSourceLibraryId is > 0 && req.ValueSourceRowId is > 0)
+            {
+                srcLibId = req.ValueSourceLibraryId.Value;
+                srcRowId = req.ValueSourceRowId.Value;
+            }
+            else if (req.RowId is > 0)
+            {
+                srcLibId = targetLib.Id;
+                srcRowId = req.RowId.Value;
+            }
+            else
+            {
+                throw new InvalidOperationException("按行下发需要 rowId，或 valueSourceLibraryId + valueSourceRowId");
+            }
+
+            SegmentProcessLibrary srcLib;
+            if (srcLibId == targetLib.Id)
+            {
+                srcLib = targetLib;
+            }
+            else
+            {
+                var loaded = await LoadLibraryAsync(srcLibId, asNoTracking: true, includeRows: false, ct);
+                if (loaded == null)
+                    throw new InvalidOperationException($"取值源分段库 #{srcLibId} 不存在");
+                srcLib = loaded;
+            }
+
+            var srcRow = await _db.SegmentProcessRows.AsNoTracking()
+                .Include(r => r.Cells)
+                .FirstOrDefaultAsync(r => r.Id == srcRowId && r.LibraryId == srcLibId, ct);
+            if (srcRow == null)
+                throw new InvalidOperationException($"分段库「{srcLib.Name}」中不存在行 #{srcRowId}");
+
+            var map = BuildParamNameValueMap(srcLib.Columns, srcRow);
+            var label = srcLibId == targetLib.Id
+                ? $"行 #{srcRowId}"
+                : $"源库「{srcLib.Name}」行 #{srcRowId}";
+            return (map, srcRowId, label);
+        }
+
+        private static Dictionary<string, string> BuildParamNameValueMap(
+            IEnumerable<SegmentProcessColumn> columns,
+            SegmentProcessRow row)
+        {
+            var colById = columns.ToDictionary(c => c.Id);
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var cell in row.Cells ?? new List<SegmentProcessCell>())
+            {
+                if (!colById.TryGetValue(cell.ColumnId, out var col)) continue;
+                if (ProcessColumnKinds.IsDisplay(col.ColumnKind)) continue;
+                var name = (col.ParamName ?? "").Trim();
+                if (string.IsNullOrEmpty(name)) continue;
+                map[name] = cell.ValueText ?? "";
+            }
+            return map;
+        }
+
+        /// <summary>
+        /// 用 ParamName→值 映射 + 目标库写入组/列地址组装命令（跨库下发时源行与目标行无需等价）。
+        /// </summary>
+        private List<RobotWriteItemRequest> ComposeCommandsFromParamValues(
+            SegmentProcessLibrary lib,
+            IReadOnlyList<int> segmentIndexes,
+            IReadOnlyDictionary<string, string> valueByParamName)
+        {
+            var columns = lib.Columns
+                .Where(c => c.Enable && !ProcessColumnKinds.IsDisplay(c.ColumnKind))
+                .OrderBy(c => c.SortOrder)
+                .ToList();
+            if (columns.Count == 0)
+                throw new InvalidOperationException("请先配置并启用可写入的参数列（焊接速度/电流等）；仅显示/停用列不会下发");
+            var groups = lib.WriteGroups.ToDictionary(g => g.SegmentIndex);
+            var commands = new List<RobotWriteItemRequest>();
+
+            foreach (var seg in segmentIndexes)
+            {
+                if (!groups.TryGetValue(seg, out var group))
+                    throw new InvalidOperationException($"缺少第 {seg} 组写入起点，请在「写入组」中配置");
+
+                foreach (var col in columns)
+                {
+                    var name = (col.ParamName ?? "").Trim();
+                    if (!valueByParamName.TryGetValue(name, out var valueText))
+                        valueText = "";
+                    commands.Add(BuildWrite(group, col, valueText, $"seg{seg}:{col.ParamName}"));
+                }
+            }
+            return commands;
         }
 
         // ---- match / compose ----
@@ -1436,7 +2180,9 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             List<SegmentProcessRow> rows,
             Dictionary<string, string> attrs,
             Dictionary<long, double?> signalCache,
+            Dictionary<long, string?> textSignalCache,
             HashSet<long> firstBandRowIds,
+            IReadOnlyDictionary<int, SegmentSlotMeta>? slotMeta,
             CancellationToken ct)
         {
             if (rows.Count == 0) return "库中无启用的数据行";
@@ -1444,19 +2190,23 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             var gapOnlyWouldHit = 0;
             var blockedByAttr = 0;
             var blockedBySignal = 0;
-            string? sampleAttrKey = null;
+            string? sampleLookupKey = null;
+            string? sampleSwitchNote = null;
+            string? sampleExpected = null;
 
             foreach (var row in rows)
             {
                 var gapOk = true;
                 var attrFail = false;
                 var signalFail = false;
-                foreach (var cond in row.Conditions.OrderBy(c => c.DisplayOrder))
+                foreach (var raw in row.Conditions.OrderBy(c => c.DisplayOrder))
                 {
+                    var cond = ApplySlotMeta(raw, slotMeta);
                     var type = NormalizeSourceType(cond.SourceType);
                     if (type == "SegmentGap")
                     {
-                        if (!await ConditionMatchesAsync(deviceName, cond, gap, attrs, signalCache, row.Id, firstBandRowIds, ct))
+                        if (!await ConditionMatchesAsync(
+                                deviceName, cond, gap, attrs, signalCache, textSignalCache, row.Id, firstBandRowIds, ct))
                         {
                             gapOk = false;
                             break;
@@ -1464,15 +2214,27 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                         continue;
                     }
 
-                    if (!await ConditionMatchesAsync(deviceName, cond, gap, attrs, signalCache, row.Id, firstBandRowIds, ct))
+                    if (!await ConditionMatchesAsync(
+                            deviceName, cond, gap, attrs, signalCache, textSignalCache, row.Id, firstBandRowIds, ct))
                     {
-                        if (type is "ProductAttribute" or "WorkOrderAttribute" or "Custom")
+                        if (type is "ProductAttribute" or "WorkOrderAttribute" or "Custom" or "Signal")
                         {
-                            attrFail = true;
-                            sampleAttrKey ??= string.IsNullOrWhiteSpace(cond.SourceKey) ? type : cond.SourceKey;
+                            var (ok, lookupKey, switchNote) = await ResolveAttrLookupKeyAsync(
+                                deviceName, cond, signalCache, textSignalCache, ct);
+                            var resolvedIsSignal = ok && lookupKey.StartsWith("信号#", StringComparison.Ordinal);
+                            if (resolvedIsSignal || type == "Signal")
+                                signalFail = true;
+                            else
+                                attrFail = true;
+                            if (sampleLookupKey == null)
+                            {
+                                sampleLookupKey = ok && !string.IsNullOrWhiteSpace(lookupKey)
+                                    ? lookupKey
+                                    : (string.IsNullOrWhiteSpace(cond.SourceKey) ? type : cond.SourceKey);
+                                sampleSwitchNote = switchNote;
+                                sampleExpected = cond.ValueText;
+                            }
                         }
-                        else if (type == "Signal")
-                            signalFail = true;
                         else
                             gapOk = false;
                     }
@@ -1492,27 +2254,20 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             if (blockedByAttr > 0)
             {
                 var detail = "";
-                if (!string.IsNullOrWhiteSpace(sampleAttrKey))
+                if (!string.IsNullOrWhiteSpace(sampleLookupKey))
                 {
-                    if (!TryGetAttr(attrs, sampleAttrKey, out var actualVal))
+                    if (!TryGetAttr(attrs, sampleLookupKey, out var actualVal))
                     {
                         var have = attrs.Count == 0
                             ? "无"
                             : string.Join(",", attrs.Keys.OrderBy(k => k).Take(12));
-                        detail = $"：键「{sampleAttrKey}」在匹配属性中不存在（当前有：{have}）";
+                        detail =
+                            $"：键「{sampleLookupKey}」在匹配属性中不存在（当前有：{have}）{sampleSwitchNote}";
                     }
                     else
                     {
-                        // 找一行期望值做对比
-                        string? expected = null;
-                        foreach (var row in rows)
-                        {
-                            var c = row.Conditions.FirstOrDefault(x =>
-                                string.Equals(x.SourceKey, sampleAttrKey, StringComparison.OrdinalIgnoreCase)
-                                && NormalizeSourceType(x.SourceType) is "ProductAttribute" or "WorkOrderAttribute" or "Custom");
-                            if (c != null) { expected = c.ValueText; break; }
-                        }
-                        detail = $"：键「{sampleAttrKey}」实际={actualVal ?? ""}，行期望≈{expected ?? "?"}";
+                        detail =
+                            $"：键「{sampleLookupKey}」实际={actualVal ?? ""}，行期望≈{sampleExpected ?? "?"}{sampleSwitchNote}";
                     }
                 }
                 return attrs.Count == 0
@@ -1556,53 +2311,434 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             double segmentGap,
             Dictionary<string, string> attrs,
             Dictionary<long, double?> signalCache,
+            Dictionary<long, string?> textSignalCache,
             long rowId,
             HashSet<long> firstBandRowIds,
             CancellationToken ct)
         {
             var type = NormalizeSourceType(cond.SourceType);
-            var op = NormalizeOperator(cond.Operator);
 
-            // 属性类条件：Equals 按文本比较（支持中文工单属性）；其它运算符走数值
-            if (type is "ProductAttribute" or "WorkOrderAttribute" or "Custom")
+            // 分段相对工艺表多出来的：本段缝隙
+            if (type == "SegmentGap")
             {
-                var lookupKey = cond.SourceKey ?? "";
-                if (cond.SourceSwitchSignalId is > 0 && !string.IsNullOrWhiteSpace(cond.SourceKeyMap))
-                {
-                    var sid = cond.SourceSwitchSignalId.Value;
-                    if (!signalCache.TryGetValue(sid, out var cachedNum))
-                    {
-                        cachedNum = await ReadSignalNumericAsync(deviceName, sid, ct);
-                        signalCache[sid] = cachedNum;
-                    }
-                    var textSignals = new Dictionary<long, string>();
-                    if (cachedNum.HasValue)
-                        textSignals[sid] = ConditionSourceSwitch.FormatNumber(cachedNum.Value);
-                    if (!ConditionSourceSwitch.TryResolveKey(cond.SourceKey, sid, cond.SourceKeyMap, textSignals, out lookupKey))
-                        return false;
-                }
-                else if (string.IsNullOrWhiteSpace(lookupKey))
-                {
-                    return false;
-                }
+            var op = NormalizeOperator(cond.Operator);
+                if (op == "Equals" && MatchPlaceholder.IsIgnored(cond.ValueText)
+                    && !cond.MinValue.HasValue && !cond.MaxValue.HasValue)
+                    return true;
+                return EvaluateCondition(cond, segmentGap, rowId, firstBandRowIds);
+            }
 
-                if (!TryGetAttr(attrs, lookupKey, out var text)) return false;
-                text ??= string.Empty;
+            // 其余条件与工艺参数表 EvaluateRowMismatches 同一套逻辑
+            return await MatchLikeProcessSheetAsync(
+                deviceName, cond, attrs, signalCache, textSignalCache, rowId, firstBandRowIds, ct);
+        }
 
-                // Equals；或 Between 但未填 min/max、仅有 ValueText 时按等于处理（兼容脏数据）
+        /// <summary>
+        /// 对齐工艺表：TryResolveSource → 读属性/信号 → 占位跳过 → 文本/数值比较。
+        /// </summary>
+        private async Task<bool> MatchLikeProcessSheetAsync(
+            string deviceName,
+            SegmentProcessRowCondition cond,
+            Dictionary<string, string> attrs,
+            Dictionary<long, double?> signalCache,
+            Dictionary<long, string?> textSignalCache,
+            long rowId,
+            HashSet<long> firstBandRowIds,
+            CancellationToken ct)
+        {
+            var textSignals = await CollectTextSignalsForConditionAsync(
+                deviceName, cond, signalCache, textSignalCache, ct);
+
+            var fallbackType = NormalizeSourceType(cond.SourceType);
+            var fallbackKey = (cond.SourceKey ?? "").Trim();
+            var fallbackSignalId = cond.SignalConfigId;
+            var switchId = cond.SourceSwitchSignalId;
+            var sourceKeyMap = cond.SourceKeyMap;
+
+            if (!ConditionSourceSwitch.TryResolveSource(
+                    fallbackType,
+                    fallbackKey,
+                    fallbackSignalId,
+                    switchId,
+                    sourceKeyMap,
+                    textSignals,
+                    out var resolvedType,
+                    out var attributeKey,
+                    out var signalConfigId))
+                return false;
+
+            var isSignal = string.Equals(resolvedType, "Signal", StringComparison.OrdinalIgnoreCase);
+            // 与工艺表一致：切到信号但未绑定 id → 本条件跳过（视为通过）
+            if (isSignal && signalConfigId is not > 0)
+                return true;
+
+            var op = NormalizeOperator(cond.Operator);
+            if (op == "Equals"
+                || (op == "Between" && !cond.MinValue.HasValue && !cond.MaxValue.HasValue))
+            {
+                if (MatchPlaceholder.IsIgnored(cond.ValueText))
+                    return true;
+            }
+
+            string actual;
+            if (isSignal)
+            {
+                if (!textSignals.TryGetValue(signalConfigId!.Value, out actual!))
+                {
+                    actual = await GetSignalTextCachedAsync(
+                        deviceName, signalConfigId.Value, signalCache, textSignalCache, ct) ?? "";
+                }
+                actual ??= "";
+            }
+            else
+            {
+                if (!TryGetAttr(attrs, attributeKey, out actual!) || actual == null)
+                    actual = "";
+            }
+
+            if (MatchPlaceholder.IsEmptyOrNull(actual))
+            {
+                if (MatchPlaceholder.IsIgnored(cond.ValueText))
+                    return true;
                 if (op == "Equals"
                     || (op == "Between" && !cond.MinValue.HasValue && !cond.MaxValue.HasValue
                         && !string.IsNullOrWhiteSpace(cond.ValueText)))
-                    return AttrEquals(text, cond.ValueText);
-
-                if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var n)
-                    && !double.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out n))
                     return false;
+                return false;
+            }
+
+            if (op == "Equals"
+                || (op == "Between" && !cond.MinValue.HasValue && !cond.MaxValue.HasValue
+                    && !string.IsNullOrWhiteSpace(cond.ValueText)))
+            {
+                // 与工艺表一致：工单属性 Ordinal，其它忽略大小写；并保留数值等价（3/3.0）
+                var cmp = string.Equals(resolvedType, "WorkOrderAttribute", StringComparison.OrdinalIgnoreCase)
+                    ? StringComparison.Ordinal
+                    : StringComparison.OrdinalIgnoreCase;
+                if (string.Equals(actual, cond.ValueText ?? "", cmp))
+                    return true;
+                return AttrEquals(actual, cond.ValueText);
+            }
+
+            if (!double.TryParse(actual, NumberStyles.Float, CultureInfo.InvariantCulture, out var n)
+                && !double.TryParse(actual, NumberStyles.Float, CultureInfo.CurrentCulture, out n))
+                return false;
                 return EvaluateCondition(cond, n, rowId, firstBandRowIds);
             }
 
-            var actual = await ResolveConditionValueAsync(deviceName, cond, segmentGap, attrs, signalCache, ct);
-            return actual != null && EvaluateCondition(cond, actual.Value, rowId, firstBandRowIds);
+        /// <summary>失败诊断：与工艺表相同的来源解析，报告最终属性键或信号。</summary>
+        private async Task<(bool Ok, string LookupKey, string SwitchNote)> ResolveAttrLookupKeyAsync(
+            string deviceName,
+            SegmentProcessRowCondition cond,
+            Dictionary<long, double?> signalCache,
+            Dictionary<long, string?> textSignalCache,
+            CancellationToken ct)
+        {
+            var fallback = (cond.SourceKey ?? "").Trim();
+            var textSignals = await CollectTextSignalsForConditionAsync(
+                deviceName, cond, signalCache, textSignalCache, ct);
+            var driveNote = FormatDriveSignalNote(cond.SourceSwitchSignalId, textSignals);
+
+            if (!ConditionSourceSwitch.TryResolveSource(
+                    NormalizeSourceType(cond.SourceType),
+                    fallback,
+                    cond.SignalConfigId,
+                    cond.SourceSwitchSignalId,
+                    cond.SourceKeyMap,
+                    textSignals,
+                    out var resolvedType,
+                    out var attributeKey,
+                    out var signalConfigId))
+            {
+                return (false, fallback, $"（来源无法解析{driveNote}）");
+            }
+
+            if (string.Equals(resolvedType, "Signal", StringComparison.OrdinalIgnoreCase))
+            {
+                var sid = signalConfigId is > 0 ? signalConfigId.Value.ToString() : "?";
+                return (true, $"信号#{sid}", $"（来源切换→信号#{sid}{driveNote}）");
+            }
+
+            attributeKey = (attributeKey ?? "").Trim();
+            if (attributeKey.Length == 0)
+                return (false, fallback, $"（来源切换无属性键{driveNote}）");
+
+            var note = !string.Equals(attributeKey, fallback, StringComparison.OrdinalIgnoreCase)
+                ? $"（默认键「{fallback}」经来源切换→「{attributeKey}」{driveNote}）"
+                : (string.IsNullOrEmpty(driveNote) ? "" : $"（来源切换回退默认键「{attributeKey}」{driveNote}）");
+            return (true, attributeKey, note);
+        }
+
+        private async Task<Dictionary<long, string>> CollectTextSignalsForConditionAsync(
+            string deviceName,
+            SegmentProcessRowCondition cond,
+            Dictionary<long, double?> signalCache,
+            Dictionary<long, string?> textSignalCache,
+            CancellationToken ct)
+        {
+            var ids = new HashSet<long>();
+            if (cond.SourceSwitchSignalId is > 0)
+                ids.Add(cond.SourceSwitchSignalId.Value);
+            if (cond.SignalConfigId is > 0)
+                ids.Add(cond.SignalConfigId.Value);
+            ConditionSourceSwitch.CollectRuleSignalIds(cond.SourceKeyMap, ids);
+
+            var textSignals = new Dictionary<long, string>();
+            foreach (var sid in ids)
+            {
+                var text = await GetSignalTextCachedAsync(
+                    deviceName, sid, signalCache, textSignalCache, ct);
+                if (text != null)
+                    textSignals[sid] = text;
+            }
+            return textSignals;
+        }
+
+        private static string FormatDriveSignalNote(
+            long? switchSignalId, IReadOnlyDictionary<long, string> textSignals)
+        {
+            if (switchSignalId is not > 0) return "";
+            if (textSignals.TryGetValue(switchSignalId.Value, out var v))
+                return $"，驱动信号#{switchSignalId}={v}";
+            return $"，驱动信号#{switchSignalId}=未读到";
+        }
+
+        private static IEnumerable<string> EnumerateSwitchAttrKeys(
+            string? fallbackSourceKey, string? sourceKeyMap)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var list = new List<string>();
+            void Add(string? k)
+            {
+                var t = (k ?? "").Trim();
+                if (t.Length == 0 || t.StartsWith("signal:", StringComparison.OrdinalIgnoreCase))
+                    return;
+                if (seen.Add(t)) list.Add(t);
+            }
+
+            Add(fallbackSourceKey);
+            foreach (var rule in ConditionSourceSwitch.Deserialize(sourceKeyMap))
+            {
+                var st = (rule.SourceType ?? "").Trim();
+                var key = (rule.Key ?? "").Trim();
+                if (string.Equals(st, "Signal", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(st, "Sheet", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (key.Length == 0 || key.StartsWith("signal:", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                }
+                Add(key);
+            }
+            return list;
+        }
+
+        private async Task<string?> GetSignalTextCachedAsync(
+            string deviceName,
+            long signalId,
+            Dictionary<long, double?> signalCache,
+            Dictionary<long, string?> textSignalCache,
+            CancellationToken ct)
+        {
+            if (textSignalCache.TryGetValue(signalId, out var cached))
+                return cached;
+
+            string? text = null;
+            try
+            {
+                text = await ReadSignalTextAsync(deviceName, signalId, ct);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "读来源切换驱动信号失败 Device={Device} SignalId={Id}", deviceName, signalId);
+                // 回退数值读（与旧逻辑兼容）
+                try
+                {
+                    if (!signalCache.TryGetValue(signalId, out var num))
+                    {
+                        num = await ReadSignalNumericAsync(deviceName, signalId, ct);
+                        signalCache[signalId] = num;
+                    }
+                    if (num.HasValue)
+                        text = ConditionSourceSwitch.FormatNumber(num.Value);
+                }
+                catch (Exception ex2)
+                {
+                    _logger.LogDebug(ex2, "数值回退读信号仍失败 Device={Device} SignalId={Id}", deviceName, signalId);
+                }
+            }
+
+            textSignalCache[signalId] = text;
+            if (text != null
+                && !signalCache.ContainsKey(signalId)
+                && (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var n)
+                    || double.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out n)))
+            {
+                signalCache[signalId] = n;
+            }
+            return text;
+        }
+
+        /// <summary>库级条件槽众数元数据（对齐工艺表 ConditionColumn 优先）</summary>
+        private sealed class SegmentSlotMeta
+        {
+            public string SourceType { get; init; } = "WorkOrderAttribute";
+            public string SourceKey { get; init; } = "";
+            public long? SignalConfigId { get; init; }
+            public long? SourceSwitchSignalId { get; init; }
+            public string? SourceKeyMap { get; init; }
+        }
+
+        private static Dictionary<int, SegmentSlotMeta> BuildSlotMetaFromRows(
+            IEnumerable<SegmentProcessRow>? rows)
+        {
+            var result = new Dictionary<int, SegmentSlotMeta>();
+            var conds = (rows ?? Enumerable.Empty<SegmentProcessRow>())
+                .SelectMany(r => r.Conditions ?? new List<SegmentProcessRowCondition>())
+                .ToList();
+            if (conds.Count == 0) return result;
+
+            foreach (var g in conds.GroupBy(c => c.DisplayOrder).OrderBy(x => x.Key))
+            {
+                var list = g.ToList();
+                var sourceType = ModeString(list.Select(x => NormalizeSourceType(x.SourceType)), "WorkOrderAttribute");
+                var sourceKey = ModeString(list.Select(x => (x.SourceKey ?? "").Trim()), "");
+                long? signalId = list
+                    .Where(x => x.SignalConfigId is > 0)
+                    .GroupBy(x => x.SignalConfigId!.Value)
+                    .OrderByDescending(x => x.Count())
+                    .Select(x => (long?)x.Key)
+                    .FirstOrDefault();
+                long? switchId = list
+                    .Where(x => x.SourceSwitchSignalId is > 0)
+                    .GroupBy(x => x.SourceSwitchSignalId!.Value)
+                    .OrderByDescending(x => x.Count())
+                    .Select(x => (long?)x.Key)
+                    .FirstOrDefault();
+                var mapJson = list
+                    .Where(x => !string.IsNullOrWhiteSpace(x.SourceKeyMap))
+                    .GroupBy(x => x.SourceKeyMap!)
+                    .OrderByDescending(x => x.Count())
+                    .Select(x => x.Key)
+                    .FirstOrDefault();
+
+                // 若众数键无切换图，但同槽其它行有完整切换配置，优先采用「有切换」的那份
+                if (string.IsNullOrWhiteSpace(mapJson) || switchId is not > 0)
+                {
+                    var withSwitch = list
+                        .Where(x => !string.IsNullOrWhiteSpace(x.SourceKeyMap) && x.SourceSwitchSignalId is > 0)
+                        .GroupBy(x => (Map: x.SourceKeyMap!, Sw: x.SourceSwitchSignalId!.Value, Key: (x.SourceKey ?? "").Trim()))
+                        .OrderByDescending(x => x.Count())
+                        .FirstOrDefault();
+                    if (withSwitch != null)
+                    {
+                        mapJson = withSwitch.Key.Map;
+                        switchId = withSwitch.Key.Sw;
+                        if (!string.IsNullOrWhiteSpace(withSwitch.Key.Key))
+                            sourceKey = withSwitch.Key.Key;
+                    }
+                }
+
+                result[g.Key] = new SegmentSlotMeta
+                {
+                    SourceType = sourceType,
+                    SourceKey = sourceKey,
+                    SignalConfigId = sourceType == "Signal" ? signalId : null,
+                    SourceSwitchSignalId = switchId,
+                    SourceKeyMap = mapJson
+                };
+            }
+            return result;
+
+            static string ModeString(IEnumerable<string> values, string fallback)
+            {
+                var hit = values
+                    .Where(v => !string.IsNullOrWhiteSpace(v))
+                    .GroupBy(v => v, StringComparer.OrdinalIgnoreCase)
+                    .OrderByDescending(x => x.Count())
+                    .Select(x => x.First())
+                    .FirstOrDefault();
+                return string.IsNullOrWhiteSpace(hit) ? fallback : hit!;
+            }
+        }
+
+        /// <summary>条件列元数据优先覆盖行上可能缺失/过期的来源与切换（保留行期望值）</summary>
+        private static SegmentProcessRowCondition ApplySlotMeta(
+            SegmentProcessRowCondition cond,
+            IReadOnlyDictionary<int, SegmentSlotMeta>? slotMeta)
+        {
+            if (slotMeta == null || !slotMeta.TryGetValue(cond.DisplayOrder, out var meta))
+                return cond;
+
+            var sourceType = !string.IsNullOrWhiteSpace(meta.SourceType) ? meta.SourceType : cond.SourceType;
+            var sourceKey = !string.IsNullOrWhiteSpace(meta.SourceKey) ? meta.SourceKey : cond.SourceKey;
+            var signalId = meta.SignalConfigId is > 0 ? meta.SignalConfigId : cond.SignalConfigId;
+            var switchId = meta.SourceSwitchSignalId is > 0 ? meta.SourceSwitchSignalId : cond.SourceSwitchSignalId;
+            var map = !string.IsNullOrWhiteSpace(meta.SourceKeyMap) ? meta.SourceKeyMap : cond.SourceKeyMap;
+
+            if (string.Equals(cond.SourceType, sourceType, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(cond.SourceKey ?? "", sourceKey ?? "", StringComparison.Ordinal)
+                && cond.SignalConfigId == signalId
+                && cond.SourceSwitchSignalId == switchId
+                && string.Equals(cond.SourceKeyMap ?? "", map ?? "", StringComparison.Ordinal))
+                return cond;
+
+            return new SegmentProcessRowCondition
+            {
+                Id = cond.Id,
+                RowId = cond.RowId,
+                SourceType = sourceType,
+                SourceKey = sourceKey ?? "",
+                SignalConfigId = signalId,
+                SourceSwitchSignalId = switchId,
+                SourceKeyMap = map,
+                Operator = cond.Operator,
+                ValueText = cond.ValueText,
+                MinValue = cond.MinValue,
+                MaxValue = cond.MaxValue,
+                DisplayOrder = cond.DisplayOrder
+            };
+        }
+
+        private async Task PreloadSwitchSignalsAsync(
+            string deviceName,
+            IEnumerable<SegmentProcessRow>? rows,
+            IReadOnlyDictionary<int, SegmentSlotMeta> slotMeta,
+            Dictionary<long, double?> signalCache,
+            Dictionary<long, string?> textSignalCache,
+            CancellationToken ct)
+        {
+            var ids = new HashSet<long>();
+            foreach (var meta in slotMeta.Values)
+            {
+                if (meta.SourceSwitchSignalId is > 0) ids.Add(meta.SourceSwitchSignalId.Value);
+                ConditionSourceSwitch.CollectRuleSignalIds(meta.SourceKeyMap, ids);
+            }
+            foreach (var cond in (rows ?? Enumerable.Empty<SegmentProcessRow>())
+                         .SelectMany(r => r.Conditions ?? new List<SegmentProcessRowCondition>()))
+            {
+                if (cond.SourceSwitchSignalId is > 0) ids.Add(cond.SourceSwitchSignalId.Value);
+                ConditionSourceSwitch.CollectRuleSignalIds(cond.SourceKeyMap, ids);
+                if (cond.SignalConfigId is > 0
+                    && string.Equals(NormalizeSourceType(cond.SourceType), "Signal", StringComparison.OrdinalIgnoreCase))
+                    ids.Add(cond.SignalConfigId.Value);
+            }
+
+            foreach (var sid in ids)
+            {
+                await GetSignalTextCachedAsync(deviceName, sid, signalCache, textSignalCache, ct);
+            }
+
+            if (ids.Count > 0)
+            {
+                _logger.LogInformation(
+                    "【分段匹配】预读切换/条件信号 Device={Device} Count={Count} Values={Values}",
+                    deviceName,
+                    ids.Count,
+                    string.Join("; ", ids.OrderBy(x => x).Select(id =>
+                        textSignalCache.TryGetValue(id, out var v) && v != null
+                            ? $"#{id}={v}"
+                            : $"#{id}=?")));
+            }
         }
 
         private static bool AttrEquals(string? actual, string? expected)
@@ -1642,15 +2778,21 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             double segmentGap,
             Dictionary<string, string> attrs,
             Dictionary<long, double?> signalCache,
+            Dictionary<long, string?> textSignalCache,
             CancellationToken ct)
         {
             var type = NormalizeSourceType(cond.SourceType);
             if (type == "SegmentGap") return segmentGap;
             if (type is "ProductAttribute" or "WorkOrderAttribute" or "Custom")
             {
-                if (string.IsNullOrWhiteSpace(cond.SourceKey)) return null;
-                if (!TryGetAttr(attrs, cond.SourceKey, out var text) || text == null) return null;
-                return double.TryParse(text, out var n) ? n : null;
+                var (ok, lookupKey, _) = await ResolveAttrLookupKeyAsync(
+                    deviceName, cond, signalCache, textSignalCache, ct);
+                if (!ok || string.IsNullOrWhiteSpace(lookupKey)) return null;
+                if (!TryGetAttr(attrs, lookupKey, out var text) || text == null) return null;
+                return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var n)
+                    || double.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out n)
+                    ? n
+                    : null;
             }
             if (type == "Signal")
             {
@@ -1899,6 +3041,41 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             throw new InvalidOperationException($"设备类型 {type} 暂不支持读取");
         }
 
+        /// <summary>与工艺表一致：来源切换驱动信号按文本读取。</summary>
+        private async Task<string?> ReadSignalTextAsync(string deviceName, long signalConfigId, CancellationToken ct)
+        {
+            var device = await _db.DeviceConfigs.AsNoTracking().FirstOrDefaultAsync(d => d.DeviceName == deviceName, ct);
+            if (device == null) return null;
+            var type = (device.DeviceType ?? "FANUC").Trim().ToUpperInvariant();
+            if (type is "" or "FANUC")
+            {
+                var signal = await _db.SignalFanucConfigs.AsNoTracking().FirstOrDefaultAsync(s => s.Id == signalConfigId, ct);
+                if (signal == null) return null;
+                var comm = _fanucManager.Get(deviceName);
+                if (comm == null || !comm.IsConnected) throw new InvalidOperationException($"设备 {deviceName} 未连接");
+                return (signal.AddressType ?? "").ToUpperInvariant() switch
+                {
+                    "R" => (await comm.ReadRAsync(signal.Address)).ToString(CultureInfo.InvariantCulture),
+                    "GI" => (await comm.ReadGIAsync(signal.Address)).ToString(CultureInfo.InvariantCulture),
+                    "GO" => (await comm.ReadGOAsync(signal.Address)).ToString(CultureInfo.InvariantCulture),
+                    "DI" => (await comm.ReadDIAsync(signal.Address)) ? "1" : "0",
+                    "DO" => (await comm.ReadDOAsync(signal.Address)) ? "1" : "0",
+                    _ => throw new InvalidOperationException($"不支持地址类型 {signal.AddressType}")
+                };
+            }
+            if (type is "SIEMENS_S7" or "SIEMENS" or "S7")
+            {
+                var signal = await _db.SignalSiemensConfigs.AsNoTracking().FirstOrDefaultAsync(s => s.Id == signalConfigId, ct);
+                if (signal == null) return null;
+                var comm = _siemensManager.Get(deviceName);
+                if (comm == null || !comm.IsConnected) throw new InvalidOperationException($"设备 {deviceName} 未连接");
+                var value = await comm.ReadSignalAsync(signal);
+                if (value is bool b) return b ? "1" : "0";
+                return Convert.ToString(value, CultureInfo.InvariantCulture);
+            }
+            throw new InvalidOperationException($"设备类型 {type} 暂不支持读取");
+        }
+
         private async Task<SegmentProcessLibrary?> ResolveLibraryAsync(string deviceName, long? libraryId, CancellationToken ct)
         {
             if (libraryId is > 0) return await LoadLibraryAsync(libraryId.Value, true, ct);
@@ -1931,6 +3108,9 @@ namespace FanucDataCollector.Services.SegmentProcessNs
 
         private async Task<SegmentProcessLibrary?> LoadLibraryAsync(long id, bool asNoTracking, bool includeRows, CancellationToken ct)
         {
+            if (includeRows && _matchCache.TryGetSegmentLibrary(id, out var cached) && cached != null)
+                return MaterializeSegmentLibrary(cached);
+
             // 大库全量 Include 易笛卡尔积超时；拆分查询 + 拉长命令超时
             _db.Database.SetCommandTimeout(TimeSpan.FromMinutes(5));
             IQueryable<SegmentProcessLibrary> q = _db.SegmentProcessLibraries
@@ -1944,7 +3124,156 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                     .Include(x => x.Rows).ThenInclude(r => r.Cells).ThenInclude(c => c.Column);
             }
             if (asNoTracking) q = q.AsNoTracking();
-            return await q.FirstOrDefaultAsync(x => x.Id == id, ct);
+            var lib = await q.FirstOrDefaultAsync(x => x.Id == id, ct);
+            if (includeRows && lib != null)
+                _matchCache.SetSegmentLibrary(id, ToSegmentSnapshot(lib));
+            return lib;
+        }
+
+        private static SegmentLibraryMatchSnapshot ToSegmentSnapshot(SegmentProcessLibrary lib)
+        {
+            return new SegmentLibraryMatchSnapshot
+            {
+                Id = lib.Id,
+                DeviceName = lib.DeviceName,
+                Name = lib.Name,
+                Enable = lib.Enable,
+                Priority = lib.Priority,
+                BuiltAtUtc = DateTime.UtcNow,
+                GapSignalsJson = lib.GapSignalsJson,
+                SegmentCountMode = lib.SegmentCountMode,
+                SegmentCountSignalConfigId = lib.SegmentCountSignalConfigId,
+                MaxSegments = lib.MaxSegments,
+                SessionTtlSeconds = lib.SessionTtlSeconds,
+                Columns = (lib.Columns ?? new List<SegmentProcessColumn>()).Select(c => new SegmentColumnSnap
+                {
+                    Id = c.Id,
+                    ParamName = c.ParamName,
+                    ColumnKind = c.ColumnKind,
+                    AddressType = c.AddressType,
+                    AddressOffset = c.AddressOffset,
+                    DbNumber = c.DbNumber,
+                    StartByteOffset = c.StartByteOffset,
+                    Bit = c.Bit,
+                    DataType = c.DataType,
+                    Enable = c.Enable,
+                    SortOrder = c.SortOrder
+                }).ToList(),
+                WriteGroups = (lib.WriteGroups ?? new List<SegmentProcessWriteGroup>()).Select(g => new SegmentWriteGroupSnap
+                {
+                    Id = g.Id,
+                    SegmentIndex = g.SegmentIndex,
+                    AddressType = g.AddressType,
+                    BaseAddress = g.BaseAddress,
+                    DbNumber = g.DbNumber,
+                    StartByte = g.StartByte,
+                    Bit = g.Bit,
+                    DataType = g.DataType,
+                    AddressRaw = g.AddressRaw,
+                    SignalConfigId = g.SignalConfigId
+                }).ToList(),
+                Rows = (lib.Rows ?? new List<SegmentProcessRow>()).Select(r => new SegmentRowSnap
+                {
+                    Id = r.Id,
+                    Enable = r.Enable,
+                    SortOrder = r.SortOrder,
+                    Priority = r.Priority,
+                    Conditions = (r.Conditions ?? new List<SegmentProcessRowCondition>()).Select(c => new SegmentCondSnap
+                    {
+                        SourceType = c.SourceType,
+                        SourceKey = c.SourceKey,
+                        Operator = c.Operator,
+                        ValueText = c.ValueText,
+                        MinValue = c.MinValue,
+                        MaxValue = c.MaxValue,
+                        SignalConfigId = c.SignalConfigId,
+                        SourceSwitchSignalId = c.SourceSwitchSignalId,
+                        SourceKeyMap = c.SourceKeyMap,
+                        DisplayOrder = c.DisplayOrder
+                    }).ToList(),
+                    CellsByColumnId = (r.Cells ?? new List<SegmentProcessCell>())
+                        .ToDictionary(c => c.ColumnId, c => c.ValueText ?? "")
+                }).ToList()
+            };
+        }
+
+        private static SegmentProcessLibrary MaterializeSegmentLibrary(SegmentLibraryMatchSnapshot snap)
+        {
+            var cols = snap.Columns.Select(c => new SegmentProcessColumn
+            {
+                Id = c.Id,
+                LibraryId = snap.Id,
+                ParamName = c.ParamName,
+                ColumnKind = c.ColumnKind,
+                AddressType = c.AddressType,
+                AddressOffset = c.AddressOffset,
+                DbNumber = c.DbNumber,
+                StartByteOffset = c.StartByteOffset,
+                Bit = c.Bit,
+                DataType = c.DataType,
+                Enable = c.Enable,
+                SortOrder = c.SortOrder
+            }).ToList();
+            var colById = cols.ToDictionary(c => c.Id);
+            return new SegmentProcessLibrary
+            {
+                Id = snap.Id,
+                DeviceName = snap.DeviceName,
+                Name = snap.Name,
+                Enable = snap.Enable,
+                Priority = snap.Priority,
+                GapSignalsJson = snap.GapSignalsJson,
+                SegmentCountMode = snap.SegmentCountMode ?? "",
+                SegmentCountSignalConfigId = snap.SegmentCountSignalConfigId,
+                MaxSegments = snap.MaxSegments,
+                SessionTtlSeconds = snap.SessionTtlSeconds,
+                Columns = cols,
+                WriteGroups = snap.WriteGroups.Select(g => new SegmentProcessWriteGroup
+                {
+                    Id = g.Id,
+                    LibraryId = snap.Id,
+                    SegmentIndex = g.SegmentIndex,
+                    AddressType = g.AddressType,
+                    BaseAddress = g.BaseAddress,
+                    DbNumber = g.DbNumber,
+                    StartByte = g.StartByte,
+                    Bit = g.Bit,
+                    DataType = g.DataType,
+                    AddressRaw = g.AddressRaw,
+                    SignalConfigId = g.SignalConfigId
+                }).ToList(),
+                Rows = snap.Rows.Select(r =>
+                {
+                    var row = new SegmentProcessRow
+                    {
+                        Id = r.Id,
+                        LibraryId = snap.Id,
+                        Enable = r.Enable,
+                        SortOrder = r.SortOrder,
+                        Priority = r.Priority,
+                        Conditions = r.Conditions.Select(c => new SegmentProcessRowCondition
+                        {
+                            SourceType = c.SourceType,
+                            SourceKey = c.SourceKey,
+                            Operator = c.Operator,
+                            ValueText = c.ValueText,
+                            MinValue = c.MinValue,
+                            MaxValue = c.MaxValue,
+                            SignalConfigId = c.SignalConfigId,
+                            SourceSwitchSignalId = c.SourceSwitchSignalId,
+                            SourceKeyMap = c.SourceKeyMap,
+                            DisplayOrder = c.DisplayOrder
+                        }).ToList(),
+                        Cells = r.CellsByColumnId.Select(kv => new SegmentProcessCell
+                        {
+                            ColumnId = kv.Key,
+                            ValueText = kv.Value,
+                            Column = colById.TryGetValue(kv.Key, out var col) ? col : null!
+                        }).ToList()
+                    };
+                    return row;
+                }).ToList()
+            };
         }
 
         private static SegmentProcessLibraryDetailDto ToDetail(SegmentProcessLibrary lib)
@@ -2003,6 +3332,7 @@ namespace FanucDataCollector.Services.SegmentProcessNs
                     {
                         SourceType = c.SourceType,
                         SourceKey = c.SourceKey,
+                        DisplayName = c.DisplayName,
                         SignalConfigId = c.SignalConfigId,
                         SourceSwitchSignalId = c.SourceSwitchSignalId,
                         SourceKeyRules = ConditionSourceSwitch.Deserialize(c.SourceKeyMap),
@@ -2048,8 +3378,10 @@ namespace FanucDataCollector.Services.SegmentProcessNs
             if (raw.Equals("WorkOrderAttribute", StringComparison.OrdinalIgnoreCase)) return "WorkOrderAttribute";
             if (raw.Equals("Signal", StringComparison.OrdinalIgnoreCase)) return "Signal";
             if (raw.Equals("Custom", StringComparison.OrdinalIgnoreCase)) return "Custom";
+            if (raw.Equals("LookupOutput", StringComparison.OrdinalIgnoreCase)) return "LookupOutput";
             if (raw.Equals("SegmentGap", StringComparison.OrdinalIgnoreCase)) return "SegmentGap";
-            return "SegmentGap";
+            // 未知类型勿 silently 当成缝隙，避免 Lookup/属性条件被当数值区间比
+            return "Custom";
         }
         private static string NormalizeOperator(string? op)
         {

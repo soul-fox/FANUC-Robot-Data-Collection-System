@@ -57,6 +57,7 @@ namespace FanucDataCollector.Services.WorkOrder
                 ProductTypeId = req.ProductTypeId,
                 AttributeSource = NormalizeAttributeSource(req.AttributeSource),
                 MappingsJson = JsonSerializer.Serialize(req.Mappings ?? new List<ImportFieldMapping>(), JsonOptions),
+                ClearUnstartedOnReceive = req.ClearUnstartedOnReceive,
                 CreatedAt = DateTime.UtcNow,
                 UpdatedAt = DateTime.UtcNow
             };
@@ -80,6 +81,7 @@ namespace FanucDataCollector.Services.WorkOrder
             entity.ProductTypeId = req.ProductTypeId;
             entity.AttributeSource = NormalizeAttributeSource(req.AttributeSource);
             entity.MappingsJson = JsonSerializer.Serialize(req.Mappings ?? new List<ImportFieldMapping>(), JsonOptions);
+            entity.ClearUnstartedOnReceive = req.ClearUnstartedOnReceive;
             entity.UpdatedAt = DateTime.UtcNow;
             await db.SaveChangesAsync(ct);
             return entity;

@@ -30,7 +30,9 @@ namespace FanucDataCollector.Services.Events.Actions.Handlers
             if (string.IsNullOrEmpty(message))
                 message = $"规则触发报警 Rule#{context.Rule.Id}";
 
-            var severity = string.IsNullOrWhiteSpace(action.Severity) ? "Warning" : action.Severity.Trim();
+            // 与报警阈值 / 子前端列表统一：Critical|High|Medium|Low（旧 Warning → Medium）
+            var severity = FanucDataCollector.Services.Monitoring.AlarmService.NormalizeSeverity(action.Severity)
+                           ?? "Medium";
 
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();

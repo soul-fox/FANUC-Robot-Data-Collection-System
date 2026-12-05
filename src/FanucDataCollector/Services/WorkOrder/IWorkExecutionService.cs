@@ -10,6 +10,8 @@ namespace FanucDataCollector.Services.WorkOrder
         Task<Data.Entities.WorkOrder> PauseAsync(long workOrderId, string? @operator, CancellationToken ct = default);
         /// <summary>取消开工：Active/Paused → Released（未报工时）</summary>
         Task<Data.Entities.WorkOrder> CancelStartAsync(long workOrderId, string? @operator, CancellationToken ct = default);
+        /// <summary>取消报工：Active/Paused/Completed → Released（清零完成量，回到未开工）</summary>
+        Task<Data.Entities.WorkOrder> CancelReportAsync(long workOrderId, string? @operator, string? remark = null, CancellationToken ct = default);
         Task<List<WorkOrderReport>> ListReportsAsync(long workOrderId, CancellationToken ct = default);
     }
 

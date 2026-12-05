@@ -63,8 +63,9 @@ namespace FanucDataCollector.Services.WorkOrder
             await db.WorkOrders.AddAsync(entity, ct);
             await db.SaveChangesAsync(ct);
 
-            if (attributes != null && attributes.Count > 0)
-                await SetAttributesInternalAsync(db, entity.Id, type, attributes, ct);
+            // 即使入站属性为空也走一遍，以便条件公式在可计算时落库
+            await SetAttributesInternalAsync(
+                db, entity.Id, type, attributes ?? new Dictionary<string, string>(), ct);
 
             _logger.LogInformation("【工单创建】Id={Id}, OrderNo={OrderNo}, Type={Type}",
                 entity.Id, entity.OrderNo, type.Name);
@@ -79,6 +80,9 @@ namespace FanucDataCollector.Services.WorkOrder
                 _logger.LogWarning(planEx, "【工单创建】计划重算失败 Id={Id}", entity.Id);
             }
 
+            // 断开导航，避免调用方序列化时 Type↔AttributeDefinitions 循环引用
+            entity.WorkOrderType = null!;
+            entity.AttributeValues = new List<WorkOrderAttributeValue>();
             return entity;
         }
 
@@ -164,29 +168,54 @@ namespace FanucDataCollector.Services.WorkOrder
             Dictionary<string, string> attributes,
             CancellationToken ct)
         {
-            var defs = type.AttributeDefinitions?.ToList()
-                ?? await db.WorkOrderAttributeDefinitions
-                    .Where(d => d.WorkOrderTypeId == type.Id)
-                    .ToListAsync(ct);
+            // 始终从库加载属性定义（含 compute_rule_json），避免导航集合为空时漏算
+            var defs = await db.WorkOrderAttributeDefinitions
+                .Where(d => d.WorkOrderTypeId == type.Id)
+                .OrderBy(d => d.DisplayOrder).ThenBy(d => d.Id)
+                .ToListAsync(ct);
 
             // 适配键区分大小写（与工单类型页约定一致）
             var defMap = defs.ToDictionary(d => d.AttributeKey, d => d, StringComparer.Ordinal);
             var existing = await db.WorkOrderAttributeValues
+                .Include(v => v.AttributeDefinition)
                 .Where(v => v.WorkOrderId == workOrderId)
                 .ToListAsync(ct);
             var existingByDef = existing.ToDictionary(v => v.AttributeDefinitionId);
 
-            foreach (var (key, value) in attributes)
+            var existingByKey = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var v in existing)
+            {
+                var k = v.AttributeDefinition?.AttributeKey;
+                if (!string.IsNullOrEmpty(k))
+                    existingByKey[k] = v.AttributeValue ?? "";
+            }
+
+            // 条件公式：合并已有+入站后求值；不满足条件的计算属性不写入（保持原值）
+            if (defs.Count == 0)
+            {
+                _logger.LogWarning(
+                    "【工单属性】工单类型无属性定义 TypeId={TypeId} Type={Name}，无法计算",
+                    type.Id, type.Name);
+            }
+            else if (defs.Any(d => !string.IsNullOrWhiteSpace(d.ComputeRuleJson)))
+            {
+                _logger.LogDebug(
+                    "【工单属性】准备条件计算 TypeId={TypeId} Defs={DefCount} Rules={RuleCount} Inbound={InboundCount}",
+                    type.Id,
+                    defs.Count,
+                    defs.Count(d => !string.IsNullOrWhiteSpace(d.ComputeRuleJson)),
+                    attributes.Count);
+            }
+
+            var toWrite = WorkOrderAttributeCompute.Apply(defs, existingByKey, attributes, _logger);
+
+            foreach (var (key, value) in toWrite)
             {
                 if (!defMap.TryGetValue(key, out var def))
                 {
-                    // 精确键未命中时，允许唯一的忽略大小写命中（如映射写了「端1t」、类型键是「端1T」）
-                    var loose = defs
-                        .Where(d => string.Equals(d.AttributeKey, key, StringComparison.OrdinalIgnoreCase))
-                        .ToList();
-                    if (loose.Count == 1)
+                    var canon = WorkOrderAttributeCompute.ResolveCanonicalKey(key, defs);
+                    if (canon != null && defMap.TryGetValue(canon, out def))
                     {
-                        def = loose[0];
                         _logger.LogWarning(
                             "【工单属性】属性键大小写不一致，已按类型键写入 MappedKey={MappedKey} TypeKey={TypeKey}",
                             key, def.AttributeKey);

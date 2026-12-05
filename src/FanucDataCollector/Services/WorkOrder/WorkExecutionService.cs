@@ -33,11 +33,15 @@ namespace FanucDataCollector.Services.WorkOrder
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
 
-            var wo = await db.WorkOrders.FirstOrDefaultAsync(w => w.Id == workOrderId, ct)
+            var wo = await db.WorkOrders
+                    .Include(w => w.Station)
+                    .FirstOrDefaultAsync(w => w.Id == workOrderId, ct)
                 ?? throw new KeyNotFoundException("工单不存在");
 
             if (wo.Status is not (WorkOrderStatus.Released or WorkOrderStatus.Paused))
                 throw new InvalidOperationException($"当前状态 {wo.Status} 不允许开工（仅 Released/Paused）");
+
+            await EnsureStartConcurrencyAllowedAsync(db, wo, ct);
 
             var downloadAttempted = false;
             var downloadSkipped = false;
@@ -216,12 +220,12 @@ namespace FanucDataCollector.Services.WorkOrder
                 throw new InvalidOperationException($"当前状态 {wo.Status} 不允许取消开工（仅 Active/Paused）");
 
             if (wo.CompletedQty > 0)
-                throw new InvalidOperationException("已有报工数量，不能取消开工（请使用报工完工或变更状态为已取消）");
+                throw new InvalidOperationException("已有报工数量，不能取消开工（请使用「取消报工」回退到未开工）");
 
             var hasReport = await db.WorkOrderReports.AsNoTracking()
                 .AnyAsync(r => r.WorkOrderId == wo.Id, ct);
             if (hasReport)
-                throw new InvalidOperationException("已有报工记录，不能取消开工");
+                throw new InvalidOperationException("已有报工记录，不能取消开工（请使用「取消报工」回退到未开工）");
 
             wo.Status = WorkOrderStatus.Released;
             wo.ActualStartAt = null;
@@ -234,6 +238,55 @@ namespace FanucDataCollector.Services.WorkOrder
             return wo;
         }
 
+        public async Task<Data.Entities.WorkOrder> CancelReportAsync(
+            long workOrderId,
+            string? @operator,
+            string? remark = null,
+            CancellationToken ct = default)
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
+            var wo = await db.WorkOrders.FirstOrDefaultAsync(w => w.Id == workOrderId, ct)
+                ?? throw new KeyNotFoundException("工单不存在");
+
+            if (wo.Status is not (WorkOrderStatus.Active or WorkOrderStatus.Paused or WorkOrderStatus.Completed))
+                throw new InvalidOperationException(
+                    $"当前状态 {wo.Status} 不允许取消报工（仅 Active/Paused/Completed）");
+
+            var prevStatus = wo.Status;
+            var prevQty = wo.CompletedQty;
+            var reports = await db.WorkOrderReports.Where(r => r.WorkOrderId == wo.Id).ToListAsync(ct);
+            var removedReports = reports.Count;
+            if (reports.Count > 0)
+                db.WorkOrderReports.RemoveRange(reports);
+
+            // 留一条审计痕迹：数量为 0 的「取消报工」记录（可选备注）
+            db.WorkOrderReports.Add(new WorkOrderReport
+            {
+                WorkOrderId = wo.Id,
+                ReportQty = 0,
+                CompletedQtyAfter = 0,
+                IsComplete = false,
+                Operator = @operator,
+                Remark = string.IsNullOrWhiteSpace(remark)
+                    ? $"取消报工：{prevStatus} → Released，原完成量 {prevQty}，清除报工记录 {removedReports} 条"
+                    : remark.Trim(),
+                CreatedAt = DateTime.UtcNow
+            });
+
+            wo.CompletedQty = 0;
+            wo.Status = WorkOrderStatus.Released;
+            wo.ActualStartAt = null;
+            wo.ActualEndAt = null;
+            wo.UpdatedAt = DateTime.UtcNow;
+            await db.SaveChangesAsync(ct);
+
+            _logger.LogInformation(
+                "【工单取消报工】Id={Id} OrderNo={OrderNo} From={From} PrevQty={Qty} ClearedReports={N} Operator={Operator}",
+                wo.Id, wo.OrderNo, prevStatus, prevQty, removedReports, @operator);
+            return wo;
+        }
+
         public async Task<List<WorkOrderReport>> ListReportsAsync(long workOrderId, CancellationToken ct = default)
         {
             using var scope = _scopeFactory.CreateScope();
@@ -242,6 +295,80 @@ namespace FanucDataCollector.Services.WorkOrder
                 .Where(r => r.WorkOrderId == workOrderId)
                 .OrderByDescending(r => r.Id)
                 .ToListAsync(ct);
+        }
+
+        /// <summary>
+        /// SinglePerLineDevice：同一产线 + 同一设备（工位关联设备）仅允许一条 Active。
+        /// 不同产线或不同设备可同时开工；无产线/设备信息时不做限制。
+        /// </summary>
+        private static async Task EnsureStartConcurrencyAllowedAsync(
+            DeviceCollectionDbContext db,
+            Data.Entities.WorkOrder wo,
+            CancellationToken ct)
+        {
+            var mode = await ResolveStartConcurrencyModeAsync(db, ct);
+            if (!string.Equals(mode, "SinglePerLineDevice", StringComparison.OrdinalIgnoreCase))
+                return;
+
+            if (wo.ProductionLineId is not > 0)
+                return;
+
+            var deviceId = wo.Station?.DeviceConfigId;
+            if (deviceId is not > 0 && wo.StationId is > 0)
+            {
+                deviceId = await db.Stations.AsNoTracking()
+                    .Where(s => s.Id == wo.StationId)
+                    .Select(s => s.DeviceConfigId)
+                    .FirstOrDefaultAsync(ct);
+            }
+
+            if (deviceId is not > 0)
+            {
+                // 无关联设备时退化为同产线同工位
+                if (wo.StationId is not > 0) return;
+                var sameStation = await db.WorkOrders.AsNoTracking()
+                    .Where(w =>
+                        w.Id != wo.Id
+                        && w.Status == WorkOrderStatus.Active
+                        && w.ProductionLineId == wo.ProductionLineId
+                        && w.StationId == wo.StationId)
+                    .Select(w => new { w.OrderNo })
+                    .FirstOrDefaultAsync(ct);
+                if (sameStation != null)
+                {
+                    throw new InvalidOperationException(
+                        $"同产线同工位已有开工工单「{sameStation.OrderNo}」，请先报工或取消开工后再试");
+                }
+                return;
+            }
+
+            var conflict = await (
+                from w in db.WorkOrders.AsNoTracking()
+                join s in db.Stations.AsNoTracking() on w.StationId equals s.Id
+                where w.Id != wo.Id
+                      && w.Status == WorkOrderStatus.Active
+                      && w.ProductionLineId == wo.ProductionLineId
+                      && s.DeviceConfigId == deviceId
+                select w.OrderNo
+            ).FirstOrDefaultAsync(ct);
+
+            if (!string.IsNullOrEmpty(conflict))
+            {
+                throw new InvalidOperationException(
+                    $"同产线同设备已有开工工单「{conflict}」，请先报工或取消开工后再试");
+            }
+        }
+
+        private static async Task<string> ResolveStartConcurrencyModeAsync(
+            DeviceCollectionDbContext db,
+            CancellationToken ct)
+        {
+            var setting = await db.WorkOrderRuntimeSettings.AsNoTracking()
+                .FirstOrDefaultAsync(s => s.Id == 1, ct);
+            var mode = setting?.StartConcurrencyMode?.Trim();
+            if (string.IsNullOrWhiteSpace(mode))
+                return "SinglePerLineDevice";
+            return mode;
         }
     }
 }

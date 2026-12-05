@@ -49,15 +49,17 @@ namespace FanucDataCollector.Services.Upstream
 
             try
             {
-                var existing = await FindExistingAsync(db, source, req.ExternalId, orderNo, ct);
+                var existing = await FindExistingAsync(
+                    db, source, req.ExternalId, orderNo, req.StationId, ct);
                 string action;
                 Data.Entities.WorkOrder wo;
 
                 if (existing == null)
                 {
                     wo = await CreateNewAsync(db, req, source, orderNo, ct);
-                    if (req.Attributes != null && req.Attributes.Count > 0)
-                        await workOrders.SetAttributesAsync(wo.Id, req.Attributes, ct);
+                    // 始终走属性写入（可空），以触发工单类型上的条件公式计算
+                    await workOrders.SetAttributesAsync(
+                        wo.Id, req.Attributes ?? new Dictionary<string, string>(), ct);
                     await SaveProductAttributesAsync(db, wo.Id, req.ProductAttributes, ct);
                     action = "Created";
                 }
@@ -75,8 +77,9 @@ namespace FanucDataCollector.Services.Upstream
                     }
 
                     wo = await UpdateExistingAsync(db, existing, req, source, ct);
-                    if (req.Attributes != null && req.Attributes.Count > 0)
-                        await workOrders.SetAttributesAsync(wo.Id, req.Attributes, ct);
+                    // 始终走属性写入（可空），以触发工单类型上的条件公式计算
+                    await workOrders.SetAttributesAsync(
+                        wo.Id, req.Attributes ?? new Dictionary<string, string>(), ct);
                     await SaveProductAttributesAsync(db, wo.Id, req.ProductAttributes, ct);
                     action = "Updated";
                 }
@@ -148,8 +151,25 @@ namespace FanucDataCollector.Services.Upstream
             {
                 _logger.LogError(ex, "【上游收单】失败 OrderNo={OrderNo}", orderNo);
                 return await WriteLogAsync(db, req, source, orderNo, null, "Failed", false,
-                    ex.Message, null, requestJson, ct);
+                    FormatSaveError(ex), null, requestJson, ct);
             }
+        }
+
+        /// <summary>EF 外层文案无信息，展开 InnerException / DbUpdate 明细便于导入排错。</summary>
+        internal static string FormatSaveError(Exception ex)
+        {
+            if (ex is DbUpdateException dbEx)
+            {
+                var inner = dbEx.InnerException?.Message ?? dbEx.Message;
+                return $"保存失败: {inner}";
+            }
+
+            var deepest = ex;
+            while (deepest.InnerException != null)
+                deepest = deepest.InnerException;
+            if (!ReferenceEquals(deepest, ex) && !string.IsNullOrWhiteSpace(deepest.Message))
+                return $"{ex.Message} → {deepest.Message}";
+            return ex.Message;
         }
 
         public async Task<WorkOrderReceiveBatchResult> ReceiveBatchAsync(
@@ -218,8 +238,27 @@ namespace FanucDataCollector.Services.Upstream
             string source,
             string? externalId,
             string orderNo,
+            long? stationId,
             CancellationToken ct)
         {
+            // DeviceSignal：ExternalId 常存业务单号，同产线多设备会撞；优先按全局唯一的 OrderNo 命中
+            if (string.Equals(source, "DeviceSignal", StringComparison.OrdinalIgnoreCase))
+            {
+                var byOrder = await db.WorkOrders.FirstOrDefaultAsync(w => w.OrderNo == orderNo, ct);
+                if (byOrder != null) return byOrder;
+
+                if (stationId is > 0 && !string.IsNullOrWhiteSpace(externalId))
+                {
+                    return await db.WorkOrders.FirstOrDefaultAsync(
+                        w => w.SourceSystem == source
+                             && w.ExternalId == externalId.Trim()
+                             && w.StationId == stationId.Value,
+                        ct);
+                }
+
+                return null;
+            }
+
             if (!string.IsNullOrWhiteSpace(externalId))
             {
                 var byExt = await db.WorkOrders.FirstOrDefaultAsync(

@@ -1,6 +1,7 @@
 using FanucDataCollector.Controllers.Models;
 using FanucDataCollector.Data;
 using FanucDataCollector.Data.Entities;
+using FanucDataCollector.Helpers;
 using FanucDataCollector.Options;
 using FanucDataCollector.Services.WorkOrder;
 using Microsoft.AspNetCore.Mvc;
@@ -163,6 +164,102 @@ namespace FanucDataCollector.Controllers
             return Ok(ApiResponse.Ok("工位已删除"));
         }
 
+        // ---------- 工单运行时设置（开工并发等） ----------
+
+        [HttpGet("/api/config/work-order-runtime-settings")]
+        public async Task<IActionResult> GetRuntimeSettings(CancellationToken ct)
+        {
+            if (RejectIfDisabled() is { } r) return r;
+            var entity = await EnsureRuntimeSettingsAsync(ct);
+            return Ok(ApiResponse<object>.Ok(new
+            {
+                entity.Id,
+                startConcurrencyMode = entity.StartConcurrencyMode,
+                UpdatedAt = DateTimeUtc.AssumeUtc(entity.UpdatedAt)
+            }));
+        }
+
+        [HttpPut("/api/config/work-order-runtime-settings")]
+        public async Task<IActionResult> UpdateRuntimeSettings(
+            [FromBody] UpsertWorkOrderRuntimeSettingsRequest req,
+            CancellationToken ct)
+        {
+            if (RejectIfDisabled() is { } r) return r;
+            var mode = (req.StartConcurrencyMode ?? "").Trim();
+            if (!IsValidStartConcurrencyMode(mode))
+            {
+                return BadRequest(ApiResponse.Fail(
+                    "startConcurrencyMode 仅支持 Multi 或 SinglePerLineDevice",
+                    ErrorCodes.InvalidParameter));
+            }
+
+            var entity = await EnsureRuntimeSettingsAsync(ct);
+            entity.StartConcurrencyMode = mode;
+            entity.UpdatedAt = DateTime.UtcNow;
+            await _db.SaveChangesAsync(ct);
+            return Ok(ApiResponse<object>.Ok(new
+            {
+                entity.Id,
+                startConcurrencyMode = entity.StartConcurrencyMode,
+                UpdatedAt = DateTimeUtc.AssumeUtc(entity.UpdatedAt)
+            }, "工单运行时设置已更新"));
+        }
+
+        private async Task<WorkOrderRuntimeSetting> EnsureRuntimeSettingsAsync(CancellationToken ct)
+        {
+            var entity = await _db.WorkOrderRuntimeSettings.FirstOrDefaultAsync(s => s.Id == 1, ct);
+            if (entity != null) return entity;
+            entity = new WorkOrderRuntimeSetting
+            {
+                Id = 1,
+                StartConcurrencyMode = "SinglePerLineDevice",
+                UpdatedAt = DateTime.UtcNow
+            };
+            _db.WorkOrderRuntimeSettings.Add(entity);
+            await _db.SaveChangesAsync(ct);
+            return entity;
+        }
+
+        /// <summary>
+        /// 规范化计算规则 JSON。空串→null（清空）；非法 JSON→false。
+        /// </summary>
+        private static bool TryNormalizeComputeRuleJson(string? raw, out string? normalized, out string? error)
+        {
+            normalized = null;
+            error = null;
+            if (raw == null)
+            {
+                // 创建时未传 = 不设；更新时由调用方判断 null 表示不改
+                return true;
+            }
+            var text = raw.Trim();
+            if (text.Length == 0 || text == "null")
+            {
+                normalized = null;
+                return true;
+            }
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(text);
+                if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
+                {
+                    error = "计算规则须为 JSON 对象";
+                    return false;
+                }
+                normalized = text;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = "计算规则 JSON 无法解析：" + ex.Message;
+                return false;
+            }
+        }
+
+        private static bool IsValidStartConcurrencyMode(string mode) =>
+            string.Equals(mode, "Multi", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(mode, "SinglePerLineDevice", StringComparison.OrdinalIgnoreCase);
+
         // ---------- 工单类型 / 属性 ----------
 
         [HttpGet("/api/config/work-order-types")]
@@ -170,6 +267,8 @@ namespace FanucDataCollector.Controllers
         {
             if (RejectIfDisabled() is { } r) return r;
             var list = await _db.WorkOrderTypes.AsNoTracking().OrderBy(t => t.Id).ToListAsync(ct);
+            foreach (var t in list)
+                t.CreatedAt = DateTimeUtc.AssumeUtc(t.CreatedAt);
             return Ok(ApiResponse<object>.Ok(list));
         }
 
@@ -184,6 +283,7 @@ namespace FanucDataCollector.Controllers
                 Name = req.Name.Trim(),
                 Description = req.Description,
                 ProductionLineId = req.ProductionLineId,
+                Enable = req.Enable ?? true,
                 CreatedAt = DateTime.UtcNow
             };
             _db.WorkOrderTypes.Add(entity);
@@ -200,6 +300,7 @@ namespace FanucDataCollector.Controllers
             if (!string.IsNullOrWhiteSpace(req.Name)) entity.Name = req.Name.Trim();
             if (req.Description != null) entity.Description = req.Description;
             entity.ProductionLineId = req.ProductionLineId;
+            if (req.Enable.HasValue) entity.Enable = req.Enable.Value;
             await _db.SaveChangesAsync(ct);
             return Ok(ApiResponse<object>.Ok(entity, "工单类型已更新"));
         }
@@ -225,6 +326,8 @@ namespace FanucDataCollector.Controllers
                 .Where(a => a.WorkOrderTypeId == typeId)
                 .OrderBy(a => a.DisplayOrder).ThenBy(a => a.Id)
                 .ToListAsync(ct);
+            foreach (var a in list)
+                a.CreatedAt = DateTimeUtc.AssumeUtc(a.CreatedAt);
             return Ok(ApiResponse<object>.Ok(list));
         }
 
@@ -244,6 +347,9 @@ namespace FanucDataCollector.Controllers
             if (dup)
                 return BadRequest(ApiResponse.Fail("同类型下适配键已存在（区分大小写）", ErrorCodes.InvalidParameter));
 
+            if (!TryNormalizeComputeRuleJson(req.ComputeRuleJson, out var computeJson, out var computeErr))
+                return BadRequest(ApiResponse.Fail(computeErr ?? "计算规则 JSON 格式无效", ErrorCodes.InvalidParameter));
+
             var entity = new WorkOrderAttributeDefinition
             {
                 WorkOrderTypeId = typeId,
@@ -252,6 +358,7 @@ namespace FanucDataCollector.Controllers
                 DataType = string.IsNullOrWhiteSpace(req.DataType) ? "string" : req.DataType!,
                 IsRequired = req.IsRequired ?? false,
                 DisplayOrder = req.DisplayOrder ?? 0,
+                ComputeRuleJson = computeJson,
                 CreatedAt = DateTime.UtcNow
             };
             _db.WorkOrderAttributeDefinitions.Add(entity);
@@ -280,6 +387,12 @@ namespace FanucDataCollector.Controllers
             if (!string.IsNullOrWhiteSpace(req.DataType)) entity.DataType = req.DataType!;
             if (req.IsRequired.HasValue) entity.IsRequired = req.IsRequired.Value;
             if (req.DisplayOrder.HasValue) entity.DisplayOrder = req.DisplayOrder.Value;
+            if (req.ComputeRuleJson != null)
+            {
+                if (!TryNormalizeComputeRuleJson(req.ComputeRuleJson, out var computeJson, out var computeErr))
+                    return BadRequest(ApiResponse.Fail(computeErr ?? "计算规则 JSON 格式无效", ErrorCodes.InvalidParameter));
+                entity.ComputeRuleJson = computeJson;
+            }
             await _db.SaveChangesAsync(ct);
             return Ok(ApiResponse<object>.Ok(entity, "属性已更新"));
         }
@@ -301,13 +414,15 @@ namespace FanucDataCollector.Controllers
 
         [HttpGet]
         public async Task<IActionResult> Search(
-            [FromQuery] string? orderNo,
-            [FromQuery] long? typeId,
-            [FromQuery] string? status,
-            [FromQuery] long? lineId,
-            [FromQuery] long? stationId,
-            [FromQuery] long? deviceId,
-            [FromQuery] bool? queueEligible,
+            [FromQuery] string? orderNo = null,
+            [FromQuery] string? externalId = null,
+            [FromQuery] long? typeId = null,
+            [FromQuery] string? status = null,
+            [FromQuery] long? lineId = null,
+            [FromQuery] long? stationId = null,
+            [FromQuery] long? deviceId = null,
+            [FromQuery] bool? queueEligible = null,
+            [FromQuery] bool exactOrderNo = false,
             [FromQuery] bool usePlanOrder = true,
             [FromQuery] int limit = 100,
             [FromQuery] int offset = 0,
@@ -320,9 +435,23 @@ namespace FanucDataCollector.Controllers
 
             var q = _db.WorkOrders.AsNoTracking().AsQueryable();
             if (!string.IsNullOrWhiteSpace(orderNo))
-                q = q.Where(w => w.OrderNo.Contains(orderNo));
+            {
+                var ono = orderNo.Trim();
+                q = exactOrderNo
+                    ? q.Where(w => w.OrderNo == ono)
+                    : q.Where(w => w.OrderNo.Contains(ono));
+            }
+            if (!string.IsNullOrWhiteSpace(externalId))
+            {
+                var eid = externalId.Trim();
+                q = q.Where(w => w.ExternalId == eid);
+            }
             if (typeId.HasValue) q = q.Where(w => w.WorkOrderTypeId == typeId.Value);
-            if (!string.IsNullOrWhiteSpace(status)) q = q.Where(w => w.Status == status);
+            if (!string.IsNullOrWhiteSpace(status))
+                q = q.Where(w => w.Status == status);
+            else
+                // 主列表默认不展示已取消；查看已取消请显式传 status=Cancelled
+                q = q.Where(w => w.Status != WorkOrderStatus.Cancelled);
             if (lineId.HasValue) q = q.Where(w => w.ProductionLineId == lineId.Value);
             if (stationId.HasValue) q = q.Where(w => w.StationId == stationId.Value);
             if (deviceId.HasValue)
@@ -343,7 +472,12 @@ namespace FanucDataCollector.Controllers
                     .ThenBy(w => w.Id)
                 : q.OrderByDescending(w => w.Id);
             var list = await ordered.Skip(offset).Take(limit).ToListAsync(ct);
-            return Ok(ApiResponse<object>.Ok(new { total, items = list }));
+            // 系统时间字段按 UTC 输出（带 Z）；计划开始/结束保持用户墙钟
+            return Ok(ApiResponse<object>.Ok(new
+            {
+                total,
+                items = list.Select(MapWorkOrderListItem).ToList()
+            }));
         }
 
         [HttpGet("by-id/{id:long}")]
@@ -373,10 +507,10 @@ namespace FanucDataCollector.Controllers
                 wo.PlanProfileId,
                 wo.PlannedStart,
                 wo.PlannedEnd,
-                wo.ActualStartAt,
-                wo.ActualEndAt,
-                wo.CreatedAt,
-                wo.UpdatedAt,
+                ActualStartAt = DateTimeUtc.AssumeUtc(wo.ActualStartAt),
+                ActualEndAt = DateTimeUtc.AssumeUtc(wo.ActualEndAt),
+                CreatedAt = DateTimeUtc.AssumeUtc(wo.CreatedAt),
+                UpdatedAt = DateTimeUtc.AssumeUtc(wo.UpdatedAt),
                 attributes = attrs
             }));
         }
@@ -387,6 +521,13 @@ namespace FanucDataCollector.Controllers
             if (RejectIfDisabled() is { } r) return r;
             try
             {
+                var type = await _db.WorkOrderTypes.AsNoTracking()
+                    .FirstOrDefaultAsync(t => t.Id == req.WorkOrderTypeId, ct);
+                if (type == null)
+                    return BadRequest(ApiResponse.Fail("工单类型不存在", ErrorCodes.WorkOrderTypeNotFound));
+                if (!type.Enable)
+                    return BadRequest(ApiResponse.Fail("工单类型已禁用，无法创建工单", ErrorCodes.InvalidParameter));
+
                 var wo = await _service.CreateAsync(
                     req.WorkOrderTypeId,
                     req.OrderNo,
@@ -398,7 +539,8 @@ namespace FanucDataCollector.Controllers
                     req.PlannedEnd,
                     req.Attributes,
                     ct);
-                return Ok(ApiResponse<object>.Ok(wo, "工单已创建"));
+                // 勿直接序列化实体：EF 导航（Type↔AttributeDefinitions）会触发 JSON 循环引用 → 500
+                return Ok(ApiResponse<object>.Ok(MapWorkOrder(wo), "工单已创建"));
             }
             catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
             {
@@ -435,7 +577,7 @@ namespace FanucDataCollector.Controllers
             try { await _plan.RecalculateForWorkOrderAsync(id, ct); }
             catch (Exception ex) { _logger.LogWarning(ex, "更新工单后计划重算失败 Id={Id}", id); }
 
-            return Ok(ApiResponse<object>.Ok(wo, "工单已更新"));
+            return Ok(ApiResponse<object>.Ok(MapWorkOrder(wo), "工单已更新"));
         }
 
         [HttpPut("{id:long}/status")]
@@ -500,7 +642,7 @@ namespace FanucDataCollector.Controllers
                 return Ok(ApiResponse<object>.Ok(new
                 {
                     workOrder = MapWorkOrder(result.WorkOrder),
-                    report = result.Report,
+                    report = MapWorkOrderReport(result.Report),
                     result.Message
                 }, result.Message));
             }
@@ -554,6 +696,26 @@ namespace FanucDataCollector.Controllers
             }
         }
 
+        /// <summary>取消报工（Active/Paused/Completed → Released，清零完成量，回到未开工）</summary>
+        [HttpPost("{id:long}/cancel-report")]
+        public async Task<IActionResult> CancelReport(long id, [FromBody] CancelReportWorkOrderRequest? req, CancellationToken ct)
+        {
+            if (RejectIfDisabled() is { } r) return r;
+            try
+            {
+                var wo = await _execution.CancelReportAsync(id, req?.Operator, req?.Remark, ct);
+                return Ok(ApiResponse<object>.Ok(MapWorkOrder(wo), "已取消报工，工单回到未开工（已发布）"));
+            }
+            catch (KeyNotFoundException)
+            {
+                return NotFound(ApiResponse.Fail("工单不存在", ErrorCodes.WorkOrderNotFound));
+            }
+            catch (InvalidOperationException ex)
+            {
+                return BadRequest(ApiResponse.Fail(ex.Message, ErrorCodes.InvalidParameter));
+            }
+        }
+
         [HttpGet("{id:long}/reports")]
         public async Task<IActionResult> ListReports(long id, CancellationToken ct)
         {
@@ -561,7 +723,7 @@ namespace FanucDataCollector.Controllers
             if (!await _db.WorkOrders.AnyAsync(w => w.Id == id, ct))
                 return NotFound(ApiResponse.Fail("工单不存在", ErrorCodes.WorkOrderNotFound));
             var list = await _execution.ListReportsAsync(id, ct);
-            return Ok(ApiResponse<object>.Ok(list));
+            return Ok(ApiResponse<object>.Ok(list.Select(MapWorkOrderReport).ToList()));
         }
 
         [HttpDelete("{id:long}")]
@@ -603,24 +765,55 @@ namespace FanucDataCollector.Controllers
             wo.Id,
             wo.WorkOrderTypeId,
             wo.OrderNo,
+            wo.SourceSystem,
+            wo.ExternalId,
             wo.Status,
             wo.PlannedQty,
             wo.CompletedQty,
             wo.ProductTypeId,
             wo.ProductionLineId,
             wo.StationId,
+            wo.QueueEligible,
+            wo.QueueFilterReason,
+            wo.SortOrder,
+            wo.PlanProfileId,
             wo.PlannedStart,
             wo.PlannedEnd,
-            wo.ActualStartAt,
-            wo.ActualEndAt,
-            wo.CreatedAt,
-            wo.UpdatedAt
+            ActualStartAt = DateTimeUtc.AssumeUtc(wo.ActualStartAt),
+            ActualEndAt = DateTimeUtc.AssumeUtc(wo.ActualEndAt),
+            CreatedAt = DateTimeUtc.AssumeUtc(wo.CreatedAt),
+            UpdatedAt = DateTimeUtc.AssumeUtc(wo.UpdatedAt)
         };
+
+        private static object MapWorkOrderListItem(Data.Entities.WorkOrder wo) => MapWorkOrder(wo);
+
+        private static object? MapWorkOrderReport(WorkOrderReport? report)
+        {
+            if (report == null) return null;
+            return new
+            {
+                report.Id,
+                report.WorkOrderId,
+                qty = report.ReportQty,
+                reportQty = report.ReportQty,
+                report.CompletedQtyAfter,
+                report.IsComplete,
+                report.Operator,
+                report.Remark,
+                CreatedAt = DateTimeUtc.AssumeUtc(report.CreatedAt)
+            };
+        }
     }
 
     public class PauseWorkOrderRequest
     {
         public string? Operator { get; set; }
+    }
+
+    public class CancelReportWorkOrderRequest
+    {
+        public string? Operator { get; set; }
+        public string? Remark { get; set; }
     }
 
     public class BatchIdsRequest
@@ -650,6 +843,13 @@ namespace FanucDataCollector.Controllers
         public string? Name { get; set; }
         public string? Description { get; set; }
         public long? ProductionLineId { get; set; }
+        public bool? Enable { get; set; }
+    }
+
+    public class UpsertWorkOrderRuntimeSettingsRequest
+    {
+        /// <summary>Multi | SinglePerLineDevice</summary>
+        public string? StartConcurrencyMode { get; set; }
     }
 
     public class UpsertWorkOrderAttrRequest
@@ -659,6 +859,8 @@ namespace FanucDataCollector.Controllers
         public string? DataType { get; set; }
         public bool? IsRequired { get; set; }
         public int? DisplayOrder { get; set; }
+        /// <summary>条件公式 JSON 字符串；传 "" 清空；null 表示更新时不改</summary>
+        public string? ComputeRuleJson { get; set; }
     }
 
     public class CreateWorkOrderRequest

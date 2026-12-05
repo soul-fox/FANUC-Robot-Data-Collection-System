@@ -25,6 +25,12 @@ namespace FanucDataCollector.Data.Configurations
             entity.Property(e => e.Port).HasColumnName("port");
             entity.Property(e => e.Rack).HasColumnName("rack");
             entity.Property(e => e.Slot).HasColumnName("slot");
+            entity.Property(e => e.HeartbeatEnable).HasColumnName("heartbeat_enable").HasDefaultValue(false);
+            entity.Property(e => e.HeartbeatIntervalMs).HasColumnName("heartbeat_interval_ms").HasDefaultValue(1000);
+            entity.Property(e => e.HeartbeatSignalConfigId).HasColumnName("heartbeat_signal_config_id");
+            entity.Property(e => e.HeartbeatMode).HasColumnName("heartbeat_mode").HasMaxLength(16).HasDefaultValue("toggle");
+            entity.Property(e => e.HeartbeatValue).HasColumnName("heartbeat_value").HasMaxLength(64);
+            entity.Property(e => e.HeartbeatValueAlt).HasColumnName("heartbeat_value_alt").HasMaxLength(64);
         }
     }
 }

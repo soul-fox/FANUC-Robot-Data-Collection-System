@@ -76,7 +76,14 @@ namespace FanucDataCollector.Services.Events.Actions.Handlers
                 .FirstOrDefaultAsync(w => w.Id == workOrderId.Value, ct)
                 ?? throw Fail(action, $"WriteWorkOrderInfo：工单#{workOrderId} 不存在");
 
-            var attrs = await workOrders.GetAttributesAsync(workOrderId.Value, ct);
+            // 必须区分大小写：客户 JSON 常同时有「端1T」与「端1t」，OrdinalIgnoreCase 会在构造字典时直接抛重复键。
+            // 精确键优先；ResolveAttributeValue 里对 Match/Vars 仍保留忽略大小写回退。
+            var attrs = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var kv in await workOrders.GetAttributesAsync(workOrderId.Value, ct))
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key)) continue;
+                attrs[kv.Key] = kv.Value ?? "";
+            }
 
             var commands = new List<RobotWriteItemRequest>();
             foreach (var m in mappings)
@@ -85,10 +92,16 @@ namespace FanucDataCollector.Services.Events.Actions.Handlers
                 var key = m.SourceKey.Trim();
                 string? raw = sourceType == "Field"
                     ? ResolveField(wo, key)
-                    : (attrs.TryGetValue(key, out var av) ? av : null);
+                    : ResolveAttributeValue(attrs, context, key);
 
+                // 工单属性空/null：下位写 0（布尔也按 0），避免整条动作因个别空字段中断
                 if (string.IsNullOrWhiteSpace(raw))
-                    throw Fail(action, $"WriteWorkOrderInfo：源值缺失 {sourceType}:{key}");
+                {
+                    raw = "0";
+                    _logger.LogInformation(
+                        "【规则动作】WriteWorkOrderInfo 源值空，按 0 下发 {Source}:{Key} Wo={Wo} RuleId={RuleId}",
+                        sourceType, key, workOrderId, context.Rule.Id);
+                }
 
                 RobotWriteItemRequest item;
 
@@ -169,6 +182,30 @@ namespace FanucDataCollector.Services.Events.Actions.Handlers
             if (string.Equals(s, "Field", StringComparison.OrdinalIgnoreCase))
                 return "Field";
             return "Attribute";
+        }
+
+        /// <summary>
+        /// 属性取值顺序：工单/产品属性 → MatchAttributes → Vars（便于动作流中 LookupEnrich 补全后再写设备）。
+        /// </summary>
+        private static string? ResolveAttributeValue(
+            Dictionary<string, string> woAttrs,
+            TriggerActionContext context,
+            string key)
+        {
+            if (woAttrs.TryGetValue(key, out var av) && !string.IsNullOrWhiteSpace(av))
+                return av;
+
+            if (context.MatchAttributes.TryGetValue(key, out var m) && !string.IsNullOrWhiteSpace(m))
+                return m;
+            var matchHit = context.MatchAttributes.FirstOrDefault(kv =>
+                string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase));
+            if (!string.IsNullOrEmpty(matchHit.Key) && !string.IsNullOrWhiteSpace(matchHit.Value))
+                return matchHit.Value;
+
+            if (context.Vars.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v))
+                return v;
+
+            return null;
         }
 
         private static string? ResolveField(Data.Entities.WorkOrder wo, string key) =>

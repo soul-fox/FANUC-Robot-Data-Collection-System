@@ -71,6 +71,9 @@ namespace FanucDataCollector.Services.Events
         /// </summary>
         public string? Actions { get; set; }
 
+        /// <summary>绑定动作流；非空时优先走动作库执行器</summary>
+        public long? ActionFlowId { get; set; }
+
         // =================== 报警配置类（用于Json反序列化） ================================
         /// <summary>
         /// 报警配置详情（设备无关：优先用信号配置 ID，地址字段仅作 FANUC 兼容回退）
@@ -158,6 +161,12 @@ namespace FanucDataCollector.Services.Events
             /// 报警描述
             /// </summary>
             public string? Description { get; set; }
+
+            /// <summary>
+            /// 手动报警等级：Critical / High / Medium / Low。
+            /// 空则按偏离比例自动定级（与子前端报警列表等级过滤对齐）。
+            /// </summary>
+            public string? Severity { get; set; }
         }
     }
 }

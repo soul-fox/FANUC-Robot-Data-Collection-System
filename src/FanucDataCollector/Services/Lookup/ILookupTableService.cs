@@ -1,15 +1,18 @@
-using FanucDataCollector.Data.Entities;
-
 namespace FanucDataCollector.Services.Lookup
 {
     public interface ILookupTableService
     {
         Task<List<LookupTableSummaryDto>> ListAsync(bool? enable = null, CancellationToken ct = default);
-        Task<LookupTableDetailDto?> GetAsync(long id, CancellationToken ct = default);
+        Task<LookupTableDetailDto?> GetAsync(long id, bool includeRows = false, CancellationToken ct = default);
+        Task<LookupTableRowsPageDto> ListRowsAsync(long id, int skip, int take, bool includeTotal = true, CancellationToken ct = default);
         Task<LookupTableDetailDto> CreateAsync(LookupTableCreateRequest req, CancellationToken ct = default);
         Task<LookupTableDetailDto> UpdateMetaAsync(long id, LookupTableMetaRequest req, CancellationToken ct = default);
         Task DeleteAsync(long id, CancellationToken ct = default);
+        /// <summary>仅删除全部数据行（单元格一并清），保留列定义</summary>
+        Task<int> ClearAllRowsAsync(long id, CancellationToken ct = default);
         Task<LookupTableDetailDto> SaveGridAsync(long id, LookupTableGridRequest req, CancellationToken ct = default);
+        Task<LookupTableDetailDto> SaveColumnsAsync(long id, LookupTableGridRequest req, CancellationToken ct = default);
+        Task<LookupTableDetailDto> AppendGridAsync(long id, LookupTableGridRequest req, CancellationToken ct = default);
         /// <summary>唯一命中才成功；0 或多条返回 HitCount 对应结果，Outputs 为空。</summary>
         Task<LookupMatchResult> MatchUniqueAsync(long tableId, IReadOnlyDictionary<string, string> attributes, CancellationToken ct = default);
     }
@@ -34,6 +37,15 @@ namespace FanucDataCollector.Services.Lookup
         public bool Enable { get; set; }
         public string? Description { get; set; }
         public List<LookupColumnDto> Columns { get; set; } = new();
+        public List<LookupRowDto> Rows { get; set; } = new();
+    }
+
+    public class LookupTableRowsPageDto
+    {
+        public long TableId { get; set; }
+        public int Total { get; set; }
+        public int Skip { get; set; }
+        public int Take { get; set; }
         public List<LookupRowDto> Rows { get; set; } = new();
     }
 

@@ -37,22 +37,42 @@ namespace FanucDataCollector.Services.BigScreenNs
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            await CloseOrphansAsync(stoppingToken);
+            // 启动段与循环内均吞异常，避免 StopHost 因开机 DB 抖动整站退出
+            try
+            {
+                await CloseOrphansAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "大屏产量启动关闭孤儿开窗失败，继续运行");
+            }
+
             _ = Task.Run(() => ReloadLoopAsync(stoppingToken), stoppingToken);
             _ = Task.Run(() => FlushLoopAsync(stoppingToken), stoppingToken);
             _ = Task.Run(() => TickLoopAsync(stoppingToken), stoppingToken);
 
-            await foreach (var ev in _reader.ReadAllAsync(stoppingToken))
+            try
             {
-                try
+                await foreach (var ev in _reader.ReadAllAsync(stoppingToken))
                 {
-                    if (ev is SignalChangedEvent sig)
-                        await OnSignalAsync(sig);
+                    try
+                    {
+                        if (ev is SignalChangedEvent sig)
+                            await OnSignalAsync(sig);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "大屏产量处理信号失败");
+                    }
                 }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "大屏产量处理信号失败");
-                }
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                // shutdown
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "大屏产量主循环异常退出（已捕获，不触发 StopHost）");
             }
         }
 

@@ -60,8 +60,15 @@ namespace FanucDataCollector.Data.Entities
         public string ValueSource { get; set; } = "Sheet";
         /// <summary>ValueSource=Lookup 时：配置用中间表 Id</summary>
         public long? LookupTableId { get; set; }
-        /// <summary>ValueSource=Lookup 时：MatchAttributes 键（通常=中间表输出列 columnKey）</summary>
+        /// <summary>
+        /// ValueSource=Lookup：MatchAttributes 键（通常=中间表输出列 columnKey）；
+        /// ValueSource=Condition：本工艺表条件列 name（按表隔离，勿跨表）。
+        /// </summary>
         public string? LookupColumnKey { get; set; }
+        /// <summary>值来源随该信号当前值切换；空则固定用 ValueSource</summary>
+        public long? ValueSwitchSignalId { get; set; }
+        /// <summary>JSON [{when,key,sourceType?}]，信号值 → Sheet|Lookup|属性</summary>
+        public string? ValueSwitchMap { get; set; }
         /// <summary>false=备用列停用：保留定义与单元格，但不参与下发/仅显示输出</summary>
         public bool Enable { get; set; } = true;
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;

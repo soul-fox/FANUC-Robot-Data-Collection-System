@@ -24,7 +24,7 @@ namespace FanucDataCollector.Controllers.Models
         /// <summary>S7 Bool 位号 0-7</summary>
         public int? Bit { get; set; }
 
-        /// <summary>S7: Bool / Int / DInt / Real / String / WString</summary>
+        /// <summary>S7: Bool / Byte / Int / UInt / DInt / UDInt / Real / LReal / String / WString</summary>
         public string? DataType { get; set; }
 
         /// <summary>S7 完整地址，如 DB1.DBX0.0（优先于拼装字段）</summary>

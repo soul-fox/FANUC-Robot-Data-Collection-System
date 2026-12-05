@@ -136,6 +136,7 @@ namespace FanucDataCollector.Controllers
                 p.ProductTypeId,
                 p.AttributeSource,
                 mappings,
+                p.ClearUnstartedOnReceive,
                 p.CreatedAt,
                 p.UpdatedAt
             };

@@ -70,5 +70,9 @@ namespace FanucDataCollector.Data
         /// <summary>联动动作 JSON 数组（DownloadRecipe / StartWorkOrder 等）</summary>
         [Column("actions")]
         public string? Actions { get; set; }
+
+        /// <summary>绑定动作流 ID；非空时优先执行动作库画布（兼容旧 actions）</summary>
+        [Column("action_flow_id")]
+        public long? ActionFlowId { get; set; }
     }
 }

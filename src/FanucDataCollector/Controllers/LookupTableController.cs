@@ -31,10 +31,22 @@ namespace FanucDataCollector.Controllers
         }
 
         [HttpGet("{id:long}")]
-        public async Task<IActionResult> Get(long id, CancellationToken ct)
+        public async Task<IActionResult> Get(long id, [FromQuery] bool includeRows = false, CancellationToken ct = default)
         {
-            var data = await _service.GetAsync(id, ct);
+            var data = await _service.GetAsync(id, includeRows, ct);
             if (data == null) return NotFound(new { success = false, message = "中间表不存在" });
+            return Ok(new { success = true, data });
+        }
+
+        [HttpGet("{id:long}/rows")]
+        public async Task<IActionResult> ListRows(
+            long id,
+            [FromQuery] int skip = 0,
+            [FromQuery] int take = 30,
+            [FromQuery] bool includeTotal = true,
+            CancellationToken ct = default)
+        {
+            var data = await _service.ListRowsAsync(id, skip, take, includeTotal, ct);
             return Ok(new { success = true, data });
         }
 
@@ -80,6 +92,27 @@ namespace FanucDataCollector.Controllers
             }
         }
 
+        /// <summary>删除全部数据行（保留列定义）</summary>
+        [HttpDelete("{id:long}/rows")]
+        public async Task<IActionResult> ClearAllRows(long id, CancellationToken ct)
+        {
+            try
+            {
+                var deleted = await _service.ClearAllRowsAsync(id, ct);
+                return Ok(new
+                {
+                    success = true,
+                    data = new { deleted },
+                    message = deleted == 0 ? "无数据行" : $"已删除 {deleted} 行"
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "清空中间表行失败 Id={Id}", id);
+                return BadRequest(new { success = false, message = ex.Message });
+            }
+        }
+
         [HttpPut("{id:long}/grid")]
         public async Task<IActionResult> SaveGrid(long id, [FromBody] LookupTableGridRequest req, CancellationToken ct)
         {
@@ -95,6 +128,34 @@ namespace FanucDataCollector.Controllers
             }
         }
 
+        [HttpPut("{id:long}/columns")]
+        public async Task<IActionResult> SaveColumns(long id, [FromBody] LookupTableGridRequest req, CancellationToken ct)
+        {
+            try
+            {
+                var data = await _service.SaveColumnsAsync(id, req, ct);
+                return Ok(new { success = true, data, message = "列定义已保存" });
+            }
+            catch (Exception ex)
+            {
+                return BadRequest(new { success = false, message = ex.Message });
+            }
+        }
+
+        [HttpPost("{id:long}/grid/append")]
+        public async Task<IActionResult> AppendGrid(long id, [FromBody] LookupTableGridRequest req, CancellationToken ct)
+        {
+            try
+            {
+                var data = await _service.AppendGridAsync(id, req, ct);
+                return Ok(new { success = true, data, message = "已追加行" });
+            }
+            catch (Exception ex)
+            {
+                return BadRequest(new { success = false, message = ex.Message });
+            }
+        }
+
         /// <summary>试跑：用给定属性做唯一匹配（不写上下文）</summary>
         [HttpPost("{id:long}/match")]
         public async Task<IActionResult> Match(long id, [FromBody] Dictionary<string, string>? attributes, CancellationToken ct)
@@ -103,9 +164,6 @@ namespace FanucDataCollector.Controllers
             return Ok(new { success = data.Success, data, message = data.Message });
         }
 
-        /// <summary>
-        /// 按当前数据重置中间表相关表 AUTO_INCREMENT（空表从 1 起；有数据则为 MAX(id)+1）。
-        /// </summary>
         [HttpPost("reset-auto-increment")]
         public async Task<IActionResult> ResetAutoIncrement(CancellationToken ct)
         {

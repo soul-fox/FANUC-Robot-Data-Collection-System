@@ -8,9 +8,16 @@ namespace FanucDataCollector.Services
 {
     /// <summary>
     /// 设备采集运行时编排：支持按设备热启用 / 热禁用，无需重启服务。
+    /// 采集 Task 异常退出后自动 Delay 重建；超过上限放弃并告警；巡检可补差集。
     /// </summary>
     public sealed class DeviceCollectionOrchestrator
     {
+        /// <summary>异常退出后等待再拉起。</summary>
+        private static readonly TimeSpan RestartDelay = TimeSpan.FromSeconds(5);
+
+        /// <summary>连续异常拉起超过该次数则放弃，需人工重新启用。</summary>
+        private const int MaxRestartAttempts = 10;
+
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly DeviceCollectorFactory _factory;
         private readonly FanucRobotManager _robotManager;
@@ -19,6 +26,14 @@ namespace FanucDataCollector.Services
         private readonly ILogger<DeviceCollectionOrchestrator> _logger;
 
         private readonly ConcurrentDictionary<string, DeviceRuntime> _runtimes =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>连续异常重建次数（成功稳定跑或人工启停后清零）。</summary>
+        private readonly ConcurrentDictionary<string, int> _restartAttempts =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>已放弃自动拉起的设备（超 MaxRestartAttempts）。</summary>
+        private readonly ConcurrentDictionary<string, byte> _abandoned =
             new(StringComparer.OrdinalIgnoreCase);
 
         private CancellationToken _appStopping = CancellationToken.None;
@@ -51,6 +66,9 @@ namespace FanucDataCollector.Services
         public bool IsRunning(string deviceName)
             => _runtimes.ContainsKey(deviceName);
 
+        public bool IsAbandoned(string deviceName)
+            => !string.IsNullOrWhiteSpace(deviceName) && _abandoned.ContainsKey(deviceName);
+
         /// <summary>启动所有数据库中已启用的设备。</summary>
         public async Task StartAllEnabledAsync(CancellationToken ct = default)
         {
@@ -70,6 +88,50 @@ namespace FanucDataCollector.Services
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "启动设备失败: {Device}", device.DeviceName);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 巡检：配置中已启用但不在跑、且未放弃的设备 → 补启。
+        /// </summary>
+        public async Task ReconcileEnabledDevicesAsync(CancellationToken ct = default)
+        {
+            if (_appStopping.IsCancellationRequested)
+                return;
+
+            using var scope = _scopeFactory.CreateScope();
+            var configService = scope.ServiceProvider.GetRequiredService<IDeviceConfigurationService>();
+            var enabled = await configService.GetAllEnabledDevicesAsync().ConfigureAwait(false);
+
+            foreach (var device in enabled)
+            {
+                ct.ThrowIfCancellationRequested();
+                var name = device.DeviceName;
+                if (string.IsNullOrWhiteSpace(name))
+                    continue;
+
+                if (IsRunning(name))
+                    continue;
+
+                if (IsAbandoned(name))
+                {
+                    _logger.LogWarning(
+                        "【采集巡检】设备 {Device} 已放弃自动拉起（连续异常超限），跳过；请在配置页重新启用",
+                        name);
+                    continue;
+                }
+
+                _logger.LogWarning(
+                    "【采集巡检】已启用设备未在采集，补启 → {Device} ({Type})",
+                    name, device.DeviceType);
+                try
+                {
+                    await StartDeviceAsync(name, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "【采集巡检】补启失败 → {Device}", name);
                 }
             }
         }
@@ -101,7 +163,9 @@ namespace FanucDataCollector.Services
 
             if (enable)
             {
-                // 已在跑：先停再启，确保 IP/周期等配置生效
+                // 人工重新启用：清放弃标记与重试计数
+                ClearRestartState(deviceName);
+
                 if (_runtimes.ContainsKey(deviceName))
                 {
                     _logger.LogInformation("设备 {Device} 配置变更，重启采集", deviceName);
@@ -112,6 +176,7 @@ namespace FanucDataCollector.Services
             }
             else
             {
+                ClearRestartState(deviceName);
                 await StopDeviceAsync(deviceName).ConfigureAwait(false);
             }
         }
@@ -121,6 +186,14 @@ namespace FanucDataCollector.Services
             if (_appStopping.IsCancellationRequested)
             {
                 _logger.LogWarning("应用正在停止，忽略启动设备 {Device}", deviceName);
+                return;
+            }
+
+            if (IsAbandoned(deviceName))
+            {
+                _logger.LogWarning(
+                    "设备 {Device} 已因连续异常放弃自动拉起；请在配置页关闭再启用以重置",
+                    deviceName);
                 return;
             }
 
@@ -142,7 +215,6 @@ namespace FanucDataCollector.Services
 
             if (device == null)
             {
-                // 可能未启用：再查是否存在但 Enable=false
                 _logger.LogWarning("设备 {Device} 未启用或不存在，无法启动采集", deviceName);
                 return;
             }
@@ -186,25 +258,49 @@ namespace FanucDataCollector.Services
                 return;
             }
 
+            var startedName = configToUse.DeviceName;
             runtime.Task = Task.Run(async () =>
             {
+                var unexpectedExit = false;
                 try
                 {
                     await collector.StartAsync(configToUse, linked.Token).ConfigureAwait(false);
+                    // StartAsync 正常返回且非取消：视为异常退出（采集环不应自行结束）
+                    if (!runtime.StopRequested && !_appStopping.IsCancellationRequested)
+                    {
+                        unexpectedExit = true;
+                        _logger.LogError(
+                            "设备 {Device} 采集循环意外返回（非取消），将尝试自动重建",
+                            startedName);
+                    }
                 }
                 catch (OperationCanceledException)
                 {
-                    _logger.LogInformation("设备 {Device} 采集已停止", configToUse.DeviceName);
+                    if (runtime.StopRequested || _appStopping.IsCancellationRequested)
+                    {
+                        _logger.LogInformation("设备 {Device} 采集已停止", startedName);
+                    }
+                    else
+                    {
+                        unexpectedExit = true;
+                        _logger.LogError(
+                            "设备 {Device} 采集任务被取消但非主动停止，将尝试自动重建",
+                            startedName);
+                    }
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "设备 {Device} 采集任务异常", configToUse.DeviceName);
-                    _healthMetrics.RecordException(configToUse.DeviceName, ex);
+                    unexpectedExit = true;
+                    _logger.LogError(ex, "设备 {Device} 采集任务异常", startedName);
+                    _healthMetrics.RecordException(startedName, ex);
                 }
                 finally
                 {
-                    _runtimes.TryRemove(configToUse.DeviceName, out _);
-                    linked.Dispose();
+                    _runtimes.TryRemove(startedName, out _);
+                    try { linked.Dispose(); } catch { /* ignore */ }
+
+                    if (unexpectedExit && !runtime.StopRequested && !_appStopping.IsCancellationRequested)
+                        ScheduleAutoRestart(startedName);
                 }
             }, CancellationToken.None);
 
@@ -216,7 +312,6 @@ namespace FanucDataCollector.Services
         {
             if (!_runtimes.TryRemove(deviceName, out var runtime))
             {
-                // 即使未在跑，也确保断开连接（禁用设备时）
                 _robotManager.Disconnect(deviceName);
                 _siemensManager.Disconnect(deviceName);
                 _healthMetrics.RecordConnectionStateChange(deviceName, false);
@@ -224,6 +319,7 @@ namespace FanucDataCollector.Services
                 return;
             }
 
+            runtime.StopRequested = true;
             _logger.LogInformation("正在停止设备采集 → {Device}", deviceName);
             try
             {
@@ -252,11 +348,68 @@ namespace FanucDataCollector.Services
             _logger.LogInformation("设备采集已停止并断开 → {Device}", deviceName);
         }
 
+        private void ScheduleAutoRestart(string deviceName)
+        {
+            if (_appStopping.IsCancellationRequested || IsAbandoned(deviceName))
+                return;
+
+            var attempt = _restartAttempts.AddOrUpdate(deviceName, 1, (_, n) => n + 1);
+            if (attempt > MaxRestartAttempts)
+            {
+                _abandoned[deviceName] = 1;
+                _logger.LogError(
+                    "【采集守护】设备 {Device} 连续异常退出 {Attempts} 次，已放弃自动拉起；UI 将显示未采集，请检查后在配置页重新启用",
+                    deviceName, attempt);
+                _healthMetrics.RecordException(
+                    deviceName,
+                    new InvalidOperationException(
+                        $"采集任务连续异常退出 {attempt} 次，已放弃自动拉起"));
+                return;
+            }
+
+            _logger.LogWarning(
+                "【采集守护】设备 {Device} 将在 {Delay}s 后重建采集（第 {Attempt}/{Max} 次）",
+                deviceName, RestartDelay.TotalSeconds, attempt, MaxRestartAttempts);
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(RestartDelay, _appStopping).ConfigureAwait(false);
+                    if (_appStopping.IsCancellationRequested)
+                        return;
+                    if (IsRunning(deviceName) || IsAbandoned(deviceName))
+                        return;
+
+                    _logger.LogWarning("【采集守护】正在重建采集任务 → {Device} Attempt={Attempt}",
+                        deviceName, attempt);
+                    await StartDeviceAsync(deviceName).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (_appStopping.IsCancellationRequested)
+                {
+                    // shutdown
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "【采集守护】重建采集失败 → {Device}", deviceName);
+                }
+            }, CancellationToken.None);
+        }
+
+        private void ClearRestartState(string deviceName)
+        {
+            _restartAttempts.TryRemove(deviceName, out _);
+            _abandoned.TryRemove(deviceName, out _);
+        }
+
         private sealed class DeviceRuntime
         {
             public string DeviceName { get; }
             public CancellationTokenSource Cts { get; }
             public Task Task { get; set; } = Task.CompletedTask;
+
+            /// <summary>主动 Stop/禁用时置位，避免误触发自动重建。</summary>
+            public volatile bool StopRequested;
 
             public DeviceRuntime(string deviceName, CancellationTokenSource cts)
             {

@@ -33,7 +33,7 @@ namespace FanucDataCollector.Controllers
         }
 
         [HttpGet("config/segment-process-libraries/{id:long}")]
-        public async Task<IActionResult> Get(long id, [FromQuery] bool includeRows = true, CancellationToken ct = default)
+        public async Task<IActionResult> Get(long id, [FromQuery] bool includeRows = false, CancellationToken ct = default)
         {
             var data = await _service.GetAsync(id, includeRows, ct);
             if (data == null)
@@ -52,6 +52,23 @@ namespace FanucDataCollector.Controllers
             try
             {
                 var data = await _service.ListRowsAsync(id, skip, take, includeTotal, ct);
+                return Ok(new { success = true, data });
+            }
+            catch (Exception ex)
+            {
+                return BadRequest(new { success = false, message = ex.Message });
+            }
+        }
+
+        /// <summary>按行 Id 取单行（子前端另存为回填）</summary>
+        [HttpGet("config/segment-process-libraries/{id:long}/rows/{rowId:long}")]
+        public async Task<IActionResult> GetRow(long id, long rowId, CancellationToken ct = default)
+        {
+            try
+            {
+                var data = await _service.GetRowAsync(id, rowId, ct);
+                if (data == null)
+                    return NotFound(new { success = false, message = "分段工艺行不存在" });
                 return Ok(new { success = true, data });
             }
             catch (Exception ex)
@@ -181,6 +198,38 @@ namespace FanucDataCollector.Controllers
             }
         }
 
+        /// <summary>库级条件列汇总（按槽位）</summary>
+        [HttpGet("config/segment-process-libraries/{id:long}/condition-columns")]
+        public async Task<IActionResult> ListConditionColumns(long id, CancellationToken ct)
+        {
+            try
+            {
+                var data = await _service.ListConditionColumnsAsync(id, ct);
+                return Ok(new { success = true, data, message = $"共 {data.Count} 个条件列槽位" });
+            }
+            catch (Exception ex)
+            {
+                return BadRequest(new { success = false, message = ex.Message });
+            }
+        }
+
+        /// <summary>库级批量应用条件列元数据（保留各行期望值）</summary>
+        [HttpPut("config/segment-process-libraries/{id:long}/condition-columns")]
+        public async Task<IActionResult> ApplyConditionColumns(
+            long id, [FromBody] SegmentConditionColumnsApplyRequest req, CancellationToken ct)
+        {
+            try
+            {
+                var data = await _service.ApplyConditionColumnsAsync(id, req, ct);
+                return Ok(new { success = true, data, message = data.Message });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "应用分段库条件列失败 Id={Id}", id);
+                return BadRequest(new { success = false, message = ex.Message });
+            }
+        }
+
         /// <summary>删除全部数据行（保留列与写入组）</summary>
         [HttpDelete("config/segment-process-libraries/{id:long}/rows")]
         public async Task<IActionResult> ClearAllRows(long id, CancellationToken ct)
@@ -193,6 +242,48 @@ namespace FanucDataCollector.Controllers
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "清空分段工艺库行失败 Id={Id}", id);
+                return BadRequest(new { success = false, message = ex.Message });
+            }
+        }
+
+        /// <summary>按行 Id 批量删除（分页模式下删行立即落库）</summary>
+        [HttpPost("config/segment-process-libraries/{id:long}/rows/batch-delete")]
+        public async Task<IActionResult> DeleteRows(long id, [FromBody] BatchIdsRequest req, CancellationToken ct)
+        {
+            try
+            {
+                var deleted = await _service.DeleteRowsAsync(id, req?.Ids ?? new List<long>(), ct);
+                return Ok(new
+                {
+                    success = true,
+                    data = new { deleted },
+                    message = deleted == 0 ? "未删除任何行" : $"已删除 {deleted} 行"
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "批量删除分段工艺库行失败 Id={Id}", id);
+                return BadRequest(new { success = false, message = ex.Message });
+            }
+        }
+
+        /// <summary>删除单行</summary>
+        [HttpDelete("config/segment-process-libraries/{id:long}/rows/{rowId:long}")]
+        public async Task<IActionResult> DeleteRow(long id, long rowId, CancellationToken ct)
+        {
+            try
+            {
+                var deleted = await _service.DeleteRowsAsync(id, new[] { rowId }, ct);
+                return Ok(new
+                {
+                    success = true,
+                    data = new { deleted },
+                    message = deleted == 0 ? "行不存在或已删除" : "已删除"
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "删除分段工艺库行失败 Id={Id} RowId={RowId}", id, rowId);
                 return BadRequest(new { success = false, message = ex.Message });
             }
         }

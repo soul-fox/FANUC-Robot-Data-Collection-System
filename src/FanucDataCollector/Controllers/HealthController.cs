@@ -1,4 +1,6 @@
-﻿using FanucDataCollector.Services.Monitoring;
+﻿using FanucDataCollector.Services.Events;
+using FanucDataCollector.Services.Monitoring;
+using FanucDataCollector.Services.TimeSeries;
 using Microsoft.AspNetCore.Mvc;
 
 namespace FanucDataCollector.Controllers
@@ -12,18 +14,27 @@ namespace FanucDataCollector.Controllers
     public class HealthController : ControllerBase
     {
         private readonly HealthMetricsService _healthMetrics;
+        private readonly QueuedTimeSeriesWriter _timeSeriesWriter;
+        private readonly InfluxWriteSpool _influxSpool;
+        private readonly EventTriggerEngine _triggerEngine;
         private readonly ILogger<HealthController> _logger;
 
         public HealthController(
             HealthMetricsService healthMetrics,
+            QueuedTimeSeriesWriter timeSeriesWriter,
+            InfluxWriteSpool influxSpool,
+            EventTriggerEngine triggerEngine,
             ILogger<HealthController> logger)
         {
             _healthMetrics = healthMetrics;
+            _timeSeriesWriter = timeSeriesWriter;
+            _influxSpool = influxSpool;
+            _triggerEngine = triggerEngine;
             _logger = logger;
         }
 
         /// <summary>
-        /// 获取系统健康指标
+        /// 获取系统健康指标（含 Influx writer / 触发引擎状态，便于判断是否丢数）
         /// </summary>
         [HttpGet("system")]
         public IActionResult GetSystemHealth()
@@ -32,10 +43,43 @@ namespace FanucDataCollector.Controllers
             {
                 var systemMetrics = _healthMetrics.GetCurrentSystemMetrics();
 
+                // 保留原有 system 字段扁平结构，前端 Health 页仍可读 cpuUsagePercent 等；
+                // 追加 writer / triggerEngine 供现场判断「刚才有没有丢数」。
                 return Ok(new
                 {
                     success = true,
-                    data = systemMetrics,
+                    data = new
+                    {
+                        workingSetMemoryMB = systemMetrics.WorkingSetMemoryMB,
+                        privateMemoryMB = systemMetrics.PrivateMemoryMB,
+                        cpuUsagePercent = systemMetrics.CpuUsagePercent,
+                        threadCount = systemMetrics.ThreadCount,
+                        handleCount = systemMetrics.HandleCount,
+                        uptime = systemMetrics.Uptime,
+                        startTime = systemMetrics.StartTime,
+                        gen0Collections = systemMetrics.Gen0Collections,
+                        gen1Collections = systemMetrics.Gen1Collections,
+                        gen2Collections = systemMetrics.Gen2Collections,
+                        totalMemoryMB = systemMetrics.TotalMemoryMB,
+                        writer = new
+                        {
+                            pendingBatches = _timeSeriesWriter.PendingBatches,
+                            pendingPoints = _timeSeriesWriter.PendingPoints,
+                            queueCapacity = _timeSeriesWriter.QueueCapacity,
+                            maxPendingPoints = _timeSeriesWriter.MaxPendingPoints,
+                            spoolFiles = _influxSpool.PendingFileCount,
+                            spoolEnabled = _influxSpool.Enabled,
+                            dropped = _timeSeriesWriter.DroppedBatches,
+                            spooled = _timeSeriesWriter.SpooledBatches,
+                            downsampled = _timeSeriesWriter.DownsampledBatches,
+                            circuitOpen = _timeSeriesWriter.IsCircuitOpen
+                        },
+                        triggerEngine = new
+                        {
+                            status = _triggerEngine.Status.ToString(),
+                            lastError = _triggerEngine.LastError
+                        }
+                    },
                     message = "系统健康指标获取成功"
                 });
             }

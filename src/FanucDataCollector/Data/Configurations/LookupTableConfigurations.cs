@@ -48,6 +48,8 @@ namespace FanucDataCollector.Data.Configurations
             e.Property(x => x.Enable).HasColumnName("enable");
             e.Property(x => x.SortOrder).HasColumnName("sort_order");
             e.Property(x => x.Remark).HasColumnName("remark").HasMaxLength(200);
+            e.HasIndex(x => new { x.TableId, x.SortOrder });
+            e.HasIndex(x => new { x.TableId, x.Enable });
             e.HasMany(x => x.Cells).WithOne(c => c.Row!).HasForeignKey(c => c.RowId).OnDelete(DeleteBehavior.Cascade);
         }
     }
@@ -62,6 +64,7 @@ namespace FanucDataCollector.Data.Configurations
             e.Property(x => x.ColumnId).HasColumnName("column_id");
             e.Property(x => x.ValueText).HasColumnName("value_text").HasMaxLength(500);
             e.HasIndex(x => new { x.RowId, x.ColumnId }).IsUnique();
+            e.HasIndex(x => x.ColumnId);
             e.HasOne(x => x.Column).WithMany().HasForeignKey(x => x.ColumnId).OnDelete(DeleteBehavior.Cascade);
         }
     }

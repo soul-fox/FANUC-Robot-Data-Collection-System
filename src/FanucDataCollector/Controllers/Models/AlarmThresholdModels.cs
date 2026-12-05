@@ -38,6 +38,8 @@ namespace FanucDataCollector.Controllers.Models
         public string? ThresholdOffsetMode { get; set; }
         public double? ThresholdOffset { get; set; }
         public string? Description { get; set; }
+        /// <summary>Critical / High / Medium / Low；空=自动定级</summary>
+        public string? Severity { get; set; }
     }
 
     public class AlarmThresholdSaveResult

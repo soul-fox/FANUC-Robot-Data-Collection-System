@@ -99,7 +99,7 @@ namespace FanucDataCollector.Services.Monitoring
                 using var scope = _scopeFactory.CreateScope();
                 var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
 
-                var severity = DetermineSeverity(currentValue, latchedThreshold, alarmConfig.Condition);
+                var severity = ResolveSeverity(alarmConfig.Severity, currentValue, latchedThreshold, alarmConfig.Condition);
                 var alarmText = BuildAlarmDisplayText(signalName, currentValue, latchedThreshold, alarmConfig);
                 var isBool = EventTriggerEngine.IsBoolAlarmCondition(alarmConfig.Condition);
                 var alarmType = isBool
@@ -650,7 +650,37 @@ from(bucket: ""{bucket}"")
             return new DateTime(ticks, DateTimeKind.Utc);
         }
 
-        private string DetermineSeverity(double currentValue, double threshold, string condition)
+        /// <summary>
+        /// 优先使用阈值配置的手动等级；未配置或非法时回退自动定级。
+        /// 等级词汇与子前端报警列表一致：Critical / High / Medium / Low。
+        /// </summary>
+        private static string ResolveSeverity(
+            string? configured,
+            double currentValue,
+            double threshold,
+            string condition)
+        {
+            var normalized = NormalizeSeverity(configured);
+            if (!string.IsNullOrEmpty(normalized))
+                return normalized;
+            return DetermineSeverity(currentValue, threshold, condition);
+        }
+
+        /// <summary>归一化配置/动作中的等级；无法识别则返回 null。</summary>
+        public static string? NormalizeSeverity(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            return raw.Trim() switch
+            {
+                "Critical" or "critical" or "紧急" or "严重" => "Critical",
+                "High" or "high" or "高" => "High",
+                "Medium" or "medium" or "Warning" or "warning" or "中" or "警告" => "Medium",
+                "Low" or "low" or "低" => "Low",
+                _ => null
+            };
+        }
+
+        private static string DetermineSeverity(double currentValue, double threshold, string condition)
         {
             if (EventTriggerEngine.IsBoolAlarmCondition(condition))
                 return "High";
@@ -686,7 +716,7 @@ from(bucket: ""{bucket}"")
                 var threshold = GetDouble(root, "LatchedThreshold");
                 var condition = GetString(root, "Condition") ?? string.Empty;
                 var isDynamic = GetBool(root, "IsDynamic");
-                var severity = GetString(root, "Severity")
+                var severity = NormalizeSeverity(GetString(root, "Severity"))
                                ?? DetermineSeverity(value, threshold ?? value, condition);
                 var isConfirmed = GetBool(root, "IsConfirmed")
                                   || snapshot.EndTimestamp.HasValue;

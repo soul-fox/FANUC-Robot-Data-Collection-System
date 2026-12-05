@@ -37,6 +37,8 @@ namespace FanucDataCollector.Services.WorkOrder
         /// <summary>WorkOrder | Product | Mixed</summary>
         public string AttributeSource { get; set; } = "WorkOrder";
         public List<ImportFieldMapping> Mappings { get; set; } = new();
+        /// <summary>整批收单成功后作废同范围未开工 Released 工单</summary>
+        public bool ClearUnstartedOnReceive { get; set; }
     }
 
     public class ImportFieldMapping

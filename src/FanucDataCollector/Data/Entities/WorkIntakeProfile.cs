@@ -14,6 +14,11 @@ namespace FanucDataCollector.Data.Entities
         public bool Enable { get; set; } = true;
         public long? ImportMappingId { get; set; }
         public long? SignalConfigId { get; set; }
+        /// <summary>
+        /// DeviceSignal：工单字段/属性 ↔ 信号映射 JSON（见 WorkIntakeSignalMappingConfig）。
+        /// 有映射时从信号收单，无需 ImportMappingId。
+        /// </summary>
+        public string? SignalMappingJson { get; set; }
         public long? ProductMatchProfileId { get; set; }
         /// <summary>
         /// 工艺匹配方案：绑定 Template 配方 ID（取值方案组）。
@@ -22,6 +27,11 @@ namespace FanucDataCollector.Data.Entities
         public long? RecipeMatchProfileId { get; set; }
         public string? PullConfigJson { get; set; }
         public bool DownloadOnMatch { get; set; } = true;
+        /// <summary>
+        /// 整批收单全部成功后，将入口绑定范围（产线/工位）内未开工 Released 工单作废为 Cancelled；
+        /// 本批新进/更新的工单除外。与导入映射上的同名字段相互独立。
+        /// </summary>
+        public bool ClearUnstartedOnReceive { get; set; }
         /// <summary>Product（默认）| WorkOrder（禁止建产品，用工单追溯）</summary>
         public string TraceMode { get; set; } = "Product";
         public string? Description { get; set; }

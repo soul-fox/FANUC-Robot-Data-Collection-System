@@ -1,16 +1,20 @@
 using FanucDataCollector.Data;
+using FanucDataCollector.Hubs;
+using FanucDataCollector.Services.Events.Attributes;
 using FanucDataCollector.Services.Lookup;
 using FanucDataCollector.Services.WorkOrder;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
 
 namespace FanucDataCollector.Services.Events.Actions.Handlers
 {
     /// <summary>
-    /// 中间表补全：按配置从来源（工单 / 产品 / 当前匹配上下文）组装筛选字典，
-    /// 唯一命中后把输出列写入当次 MatchAttributes（不回写工单/产品）。
-    /// 是否执行由规则编排决定；建议放在开工/合成条件之后、DownloadProcessSheet / CollectSegmentGaps 之前。
-    /// Extension：lookupTableId、attributeSource=WorkOrder|Product|Context
+    /// 中间表补全（通用 Enrich）：
+    /// - inputMappings：明确工单/上下文/信号哪一键 → 中间表条件列
+    /// - 兼容旧配置：attributeSource + filterKeys
+    /// - outputBindings（推荐）：列 → 用途（工艺筛选/分段筛选/子前端/下位设备信号）+ 命名暂存
+    /// - 兼容：outputMappings / outputRoutes / targetSheetId / targetLibraryId
     /// </summary>
     public class LookupEnrichActionHandler : ITriggerActionHandler
     {
@@ -38,99 +42,211 @@ namespace FanucDataCollector.Services.Events.Actions.Handlers
                 return;
             }
 
-            var source = ResolveAttributeSource(action);
+            using var scope = _scopeFactory.CreateScope();
+            var sp = scope.ServiceProvider;
+
             Dictionary<string, string> input;
+            List<string> inputNotes;
             try
             {
-                input = await BuildInputAsync(context, action, source, ct);
+                (input, inputNotes) = await BuildInputAsync(context, action, sp, ct);
             }
             catch (InvalidOperationException ex)
             {
-                _logger.LogWarning(ex, "【规则动作】LookupEnrich 组装来源失败 RuleId={RuleId} Source={Source}",
-                    context.Rule.Id, source);
+                _logger.LogWarning(ex, "【规则动作】LookupEnrich 组装筛选失败 RuleId={RuleId}", context.Rule.Id);
                 if (IsInterlock(action)) throw;
                 return;
             }
 
             if (input.Count == 0)
             {
-                var msg = source switch
-                {
-                    "WorkOrder" => "LookupEnrich：工单属性为空，无法查中间表",
-                    "Product" => "LookupEnrich：产品属性为空，无法查中间表",
-                    _ => "LookupEnrich：匹配上下文为空，无法查中间表"
-                };
-                _logger.LogWarning("【规则动作】{Msg} RuleId={RuleId}", msg, context.Rule.Id);
-                if (IsInterlock(action)) throw new InvalidOperationException(msg);
+                // 条件为空/null：正常跳过查表，不算失败（后续写信号等动作继续）
+                _logger.LogInformation(
+                    "【规则动作】LookupEnrich 查表条件为空，跳过查表 RuleId={RuleId} Notes={Notes}",
+                    context.Rule.Id,
+                    inputNotes.Count > 0 ? string.Join("；", inputNotes) : "无有效条件");
                 return;
             }
 
-            using var scope = _scopeFactory.CreateScope();
-            var lookup = scope.ServiceProvider.GetRequiredService<ILookupTableService>();
+            if (inputNotes.Count > 0)
+            {
+                _logger.LogDebug(
+                    "【规则动作】LookupEnrich 部分条件已跳过 RuleId={RuleId} Kept={Kept} Notes={Notes}",
+                    context.Rule.Id, input.Count, string.Join("；", inputNotes));
+            }
+
+            var lookup = sp.GetRequiredService<ILookupTableService>();
             var result = await lookup.MatchUniqueAsync(tableId.Value, input, ct);
 
             if (!result.Success)
             {
                 _logger.LogWarning(
-                    "【规则动作】LookupEnrich 未补全 RuleId={RuleId} Table={Table} Source={Source} Msg={Msg} Hits={Hits}",
-                    context.Rule.Id, tableId, source, result.Message, result.HitCount);
+                    "【规则动作】LookupEnrich 未补全 RuleId={RuleId} Table={Table} Msg={Msg} Hits={Hits} Input={Input}",
+                    context.Rule.Id, tableId, result.Message, result.HitCount,
+                    string.Join(";", input.Select(kv => $"{kv.Key}={kv.Value}")));
                 if (IsInterlock(action))
                     throw new InvalidOperationException(result.Message);
                 return;
             }
 
-            foreach (var kv in result.Outputs)
+            var outputs = result.Outputs ?? new Dictionary<string, string>();
+            // 专属 lookup 袋，便于后续 Compose 引用
+            foreach (var kv in outputs)
+                context.PutBagValue(ActionBagNames.Lookup(tableId.Value), kv.Key, kv.Value);
+
+            var bindings = AttributeMappingEngine.ReadOutputBindings(action);
+            var bindingCount = 0;
+            if (bindings.Count > 0)
             {
-                if (string.IsNullOrWhiteSpace(kv.Key)) continue;
-                context.MatchAttributes[kv.Key] = kv.Value ?? "";
+                bindingCount = await AttributeMappingEngine.ApplyOutputBindingsAsync(
+                    context, outputs, bindings, sp, ct, action.DeviceName);
+                await TryPushSubFrontendPendingAsync(context, sp, ct);
+            }
+            else
+            {
+                var outputMappings = AttributeMappingEngine.ReadMappings(action, "outputMappings");
+                if (outputMappings.Count > 0)
+                {
+                    AttributeMappingEngine.ApplyOutputMappings(context, outputs, outputMappings);
+                }
+                else
+                {
+                    foreach (var kv in outputs)
+                        context.PutBagValue(ActionBagNames.Match, kv.Key, kv.Value);
+                }
+
+                var routes = AttributeMappingEngine.ReadRoutes(action);
+                var targetSheetId = action.TargetSheetId ?? ResolveExtLong(action, "targetSheetId")
+                    ?? (action.SheetId is > 0 ? action.SheetId : null);
+                var targetLibraryId = action.TargetLibraryId ?? ResolveExtLong(action, "targetLibraryId");
+                if (targetSheetId is > 0
+                    && !routes.Any(r => string.Equals(r.Target, "Sheet", StringComparison.OrdinalIgnoreCase)
+                                        && r.SheetId == targetSheetId))
+                {
+                    routes.Add(new AttributeOutputRoute { Target = "Sheet", SheetId = targetSheetId });
+                }
+                if (targetLibraryId is > 0
+                    && !routes.Any(r => string.Equals(r.Target, "Library", StringComparison.OrdinalIgnoreCase)
+                                        && r.LibraryId == targetLibraryId))
+                {
+                    routes.Add(new AttributeOutputRoute { Target = "Library", LibraryId = targetLibraryId });
+                }
+
+                if (routes.Count > 0)
+                    await AttributeMappingEngine.ApplyOutputRoutesAsync(context, outputs, routes, sp, ct);
+            }
+
+            // 写入设备级暂存，供其它动作流/规则串按名引用
+            if (context.StagedFilters.Count > 0)
+            {
+                var store = sp.GetService(typeof(IStagedFilterStore)) as IStagedFilterStore;
+                if (store != null)
+                {
+                    var device = context.DeviceName ?? "";
+                    foreach (var s in context.StagedFilters)
+                        store.Upsert(device, s);
+                }
             }
 
             context.Vars["lookupTableId"] = tableId.Value.ToString();
             context.Vars["lookupRowId"] = result.RowId?.ToString() ?? "";
-            context.Vars["lookupOutputCount"] = result.Outputs.Count.ToString();
-            context.Vars["lookupAttributeSource"] = source;
+            context.Vars["lookupOutputCount"] = outputs.Count.ToString();
+            context.Vars["lookupBindingCount"] = bindingCount.ToString();
             context.Vars["matchAttributeCount"] = context.MatchAttributes.Count.ToString();
+            context.Vars["stagedFilterCount"] = context.StagedFilters.Count.ToString();
 
             _logger.LogInformation(
-                "【规则动作】LookupEnrich 完成 RuleId={RuleId} Table={Table} Source={Source} Row={Row} Outputs={N} MatchAttrs={M}",
-                context.Rule.Id, tableId, source, result.RowId, result.Outputs.Count, context.MatchAttributes.Count);
+                "【规则动作】LookupEnrich 完成 RuleId={RuleId} Table={Table} Row={Row} Outputs={N} Bindings={B} Staged={S}",
+                context.Rule.Id, tableId, result.RowId, outputs.Count, bindingCount, context.StagedFilters.Count);
         }
 
-        /// <summary>
-        /// WorkOrder：工单属性打底，已有 MatchAttributes（多为信号）同键覆盖。
-        /// Product：产品属性打底，已有 MatchAttributes 同键覆盖。
-        /// Context：仅用当前 MatchAttributes；若空则回退工单（兼容旧规则）。
-        /// </summary>
-        private async Task<Dictionary<string, string>> BuildInputAsync(
+        private async Task TryPushSubFrontendPendingAsync(
+            TriggerActionContext context, IServiceProvider sp, CancellationToken ct)
+        {
+            if (!context.Vars.TryGetValue("lookupSubFrontendPending", out var json)
+                || string.IsNullOrWhiteSpace(json))
+                return;
+            context.Vars.Remove("lookupSubFrontendPending");
+            try
+            {
+                var map = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
+                if (map == null || map.Count == 0) return;
+                var hub = sp.GetService(typeof(IHubContext<DataCollectionHub, IDataCollectionClient>))
+                    as IHubContext<DataCollectionHub, IDataCollectionClient>;
+                if (hub == null) return;
+                var items = map.Select(kv => new { key = kv.Key, value = kv.Value, target = "both" }).ToList();
+                await hub.Clients.All.ReceiveRuleEvent(new RuleEventDto
+                {
+                    Topic = "subFrontend.context",
+                    RuleId = context.Rule.Id,
+                    DeviceName = context.DeviceName,
+                    SignalName = context.SignalName,
+                    Payload = new
+                    {
+                        values = items,
+                        workOrderId = context.WorkOrderId,
+                        productId = context.ProductId,
+                        source = "lookup_enrich"
+                    },
+                    Timestamp = DateTime.UtcNow
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "【规则动作】LookupEnrich 推送子前端失败");
+            }
+        }
+
+        private async Task<(Dictionary<string, string> Input, List<string> Notes)> BuildInputAsync(
             TriggerActionContext context,
             TriggerRuleAction action,
-            string source,
+            IServiceProvider sp,
             CancellationToken ct)
         {
+            var notes = new List<string>();
+            var preferredDevice = ActionTemplateResolver.ResolveDeviceName(
+                context, action, action.DeviceName, action.DeviceScope);
+
+            var inputMappings = AttributeMappingEngine.ReadMappings(action, "inputMappings");
+            if (inputMappings.Count > 0)
+            {
+                var resolved = await AttributeMappingEngine.ResolveInputDictAsync(
+                    context, inputMappings, sp, ct, notes, preferredDevice);
+                return (resolved, notes);
+            }
+
+            notes.Add("未配置 inputMappings，走旧版 attributeSource+filterKeys");
+
+            // —— 兼容旧路径：attributeSource + filterKeys ——
+            var source = ResolveAttributeSource(action);
             var input = new Dictionary<string, string>(StringComparer.Ordinal);
+            var db = sp.GetRequiredService<DeviceCollectionDbContext>();
 
             if (source == "WorkOrder")
             {
                 var woId = ActionTemplateResolver.ResolveWorkOrderId(context, action);
                 if (woId is not > 0)
-                    throw new InvalidOperationException("LookupEnrich：来源=工单，但未解析到工单 Id");
+                    woId = await ActiveWorkOrderResolver.TryResolveAsync(db, preferredDevice, ct);
+                if (woId is not > 0)
+                {
+                    notes.Add("无已开工 Active 工单，跳过工单属性");
+                    return (input, notes);
+                }
                 context.WorkOrderId = woId;
-                using var scope = _scopeFactory.CreateScope();
-                var workOrders = scope.ServiceProvider.GetRequiredService<IWorkOrderManagementService>();
+                context.Vars["workOrderId"] = woId.Value.ToString();
+                var workOrders = sp.GetRequiredService<IWorkOrderManagementService>();
                 foreach (var kv in await workOrders.GetAttributesAsync(woId.Value, ct))
                     Put(input, kv.Key, kv.Value);
-                // 信号等已写入上下文的键覆盖工单（与 ComposeMatchAttributes 一致）
                 foreach (var kv in context.MatchAttributes)
                     Put(input, kv.Key, kv.Value, overwrite: true);
-                return input;
             }
-
-            if (source == "Product")
+            else if (source == "Product")
             {
                 if (context.ProductId is not > 0)
-                    throw new InvalidOperationException("LookupEnrich：来源=产品，但上下文无 ProductId（请先 ResolveWorkIntake 等）");
-                using var scope = _scopeFactory.CreateScope();
-                var db = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
+                {
+                    notes.Add("上下文无 ProductId，跳过产品属性");
+                    return (input, notes);
+                }
                 var product = await db.Products.AsNoTracking()
                     .Include(p => p.AttributeValues).ThenInclude(v => v.AttributeDefinition)
                     .FirstOrDefaultAsync(p => p.Id == context.ProductId.Value, ct);
@@ -144,24 +260,78 @@ namespace FanucDataCollector.Services.Events.Actions.Handlers
                 }
                 foreach (var kv in context.MatchAttributes)
                     Put(input, kv.Key, kv.Value, overwrite: true);
-                return input;
             }
-
-            // Context：当前匹配字典；空则兼容旧行为回退工单
-            foreach (var kv in context.MatchAttributes)
-                Put(input, kv.Key, kv.Value);
-            if (input.Count > 0) return input;
-
-            var fallbackWo = ActionTemplateResolver.ResolveWorkOrderId(context, action);
-            if (fallbackWo is > 0)
+            else
             {
-                context.WorkOrderId = fallbackWo;
-                using var scope = _scopeFactory.CreateScope();
-                var workOrders = scope.ServiceProvider.GetRequiredService<IWorkOrderManagementService>();
-                foreach (var kv in await workOrders.GetAttributesAsync(fallbackWo.Value, ct))
+                foreach (var kv in context.MatchAttributes)
                     Put(input, kv.Key, kv.Value);
+                if (input.Count == 0)
+                {
+                    var fallbackWo = ActionTemplateResolver.ResolveWorkOrderId(context, action);
+                    if (fallbackWo is not > 0)
+                        fallbackWo = await ActiveWorkOrderResolver.TryResolveAsync(db, preferredDevice, ct);
+                    if (fallbackWo is > 0)
+                    {
+                        context.WorkOrderId = fallbackWo;
+                        context.Vars["workOrderId"] = fallbackWo.Value.ToString();
+                        var workOrders = sp.GetRequiredService<IWorkOrderManagementService>();
+                        foreach (var kv in await workOrders.GetAttributesAsync(fallbackWo.Value, ct))
+                            Put(input, kv.Key, kv.Value);
+                    }
+                }
             }
-            return input;
+
+            var filterKeys = ResolveFilterKeys(action);
+            if (filterKeys.Count == 0)
+            {
+                // 去掉空白值，避免空串参与匹配
+                var cleaned = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var kv in input)
+                {
+                    if (string.IsNullOrWhiteSpace(kv.Value))
+                    {
+                        notes.Add($"跳过（值为空）：{source}.{kv.Key}");
+                        continue;
+                    }
+                    cleaned[kv.Key] = kv.Value.Trim();
+                }
+                return (cleaned, notes);
+            }
+
+            var filtered = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var key in filterKeys)
+            {
+                string? v = null;
+                string? hitKey = null;
+                if (input.TryGetValue(key, out var exact))
+                {
+                    v = exact;
+                    hitKey = key;
+                }
+                else
+                {
+                    var hit = input.FirstOrDefault(kv =>
+                        string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase));
+                    if (!string.IsNullOrEmpty(hit.Key))
+                    {
+                        v = hit.Value;
+                        hitKey = hit.Key;
+                    }
+                }
+
+                if (hitKey == null)
+                {
+                    notes.Add($"跳过（取不到）：{source}.{key}");
+                    continue;
+                }
+                if (string.IsNullOrWhiteSpace(v))
+                {
+                    notes.Add($"跳过（值为空）：{source}.{hitKey}");
+                    continue;
+                }
+                filtered[hitKey] = v.Trim();
+            }
+            return (filtered, notes);
         }
 
         private static void Put(Dictionary<string, string> dict, string? key, string? value, bool overwrite = false)
@@ -172,34 +342,67 @@ namespace FanucDataCollector.Services.Events.Actions.Handlers
             dict[k] = value?.Trim() ?? "";
         }
 
+        private static List<string> ResolveFilterKeys(TriggerRuleAction action)
+        {
+            if (action.FilterKeys != null && action.FilterKeys.Count > 0)
+                return action.FilterKeys.Where(k => !string.IsNullOrWhiteSpace(k))
+                    .Select(k => k.Trim()).Distinct(StringComparer.Ordinal).ToList();
+
+            var list = new List<string>();
+            if (action.ExtensionData == null
+                || !action.ExtensionData.TryGetValue("filterKeys", out var el))
+                return list;
+
+            if (el.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in el.EnumerateArray())
+                {
+                    var s = item.ValueKind == JsonValueKind.String ? item.GetString() : item.ToString();
+                    if (!string.IsNullOrWhiteSpace(s)) list.Add(s.Trim());
+                }
+            }
+            else if (el.ValueKind == JsonValueKind.String)
+            {
+                foreach (var part in (el.GetString() ?? "").Split(new[] { ',', ';', '\n' },
+                             StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var s = part.Trim();
+                    if (s.Length > 0) list.Add(s);
+                }
+            }
+            return list.Distinct(StringComparer.Ordinal).ToList();
+        }
+
         private static string ResolveAttributeSource(TriggerRuleAction action)
         {
-            if (action.ExtensionData != null
+            var raw = (action.AttributeSource ?? "").Trim();
+            if (string.IsNullOrEmpty(raw)
+                && action.ExtensionData != null
                 && action.ExtensionData.TryGetValue("attributeSource", out var el)
                 && el.ValueKind == JsonValueKind.String)
-            {
-                var raw = (el.GetString() ?? "").Trim();
-                if (string.Equals(raw, "WorkOrder", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(raw, "WO", StringComparison.OrdinalIgnoreCase))
-                    return "WorkOrder";
-                if (string.Equals(raw, "Product", StringComparison.OrdinalIgnoreCase))
-                    return "Product";
-                if (string.Equals(raw, "Context", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(raw, "MatchAttributes", StringComparison.OrdinalIgnoreCase))
-                    return "Context";
-            }
+                raw = (el.GetString() ?? "").Trim();
+
+            if (string.Equals(raw, "WorkOrder", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(raw, "WO", StringComparison.OrdinalIgnoreCase))
+                return "WorkOrder";
+            if (string.Equals(raw, "Product", StringComparison.OrdinalIgnoreCase))
+                return "Product";
             return "Context";
         }
 
         private static long? ResolveTableId(TriggerRuleAction action)
         {
-            if (action.ExtensionData == null) return null;
-            if (action.ExtensionData.TryGetValue("lookupTableId", out var el))
-            {
-                if (el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out var id)) return id;
-                if (el.ValueKind == JsonValueKind.String
-                    && long.TryParse(el.GetString(), out var id2)) return id2;
-            }
+            if (action.LookupTableId is > 0) return action.LookupTableId;
+            return ResolveExtLong(action, "lookupTableId");
+        }
+
+        private static long? ResolveExtLong(TriggerRuleAction action, string key)
+        {
+            if (action.ExtensionData == null
+                || !action.ExtensionData.TryGetValue(key, out var el))
+                return null;
+            if (el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out var id)) return id;
+            if (el.ValueKind == JsonValueKind.String && long.TryParse(el.GetString(), out var id2)) return id2;
             return null;
         }
 

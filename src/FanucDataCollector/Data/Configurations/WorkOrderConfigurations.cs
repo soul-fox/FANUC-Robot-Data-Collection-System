@@ -52,6 +52,7 @@ namespace FanucDataCollector.Data.Configurations
             entity.Property(e => e.Name).HasColumnName("name").IsRequired().HasMaxLength(100);
             entity.Property(e => e.Description).HasColumnName("description").HasMaxLength(500);
             entity.Property(e => e.ProductionLineId).HasColumnName("production_line_id");
+            entity.Property(e => e.Enable).HasColumnName("enable").HasDefaultValue(true);
             entity.Property(e => e.CreatedAt).HasColumnName("created_at").HasDefaultValueSql("CURRENT_TIMESTAMP");
             entity.HasMany(e => e.AttributeDefinitions)
                 .WithOne(d => d.WorkOrderType)
@@ -82,6 +83,7 @@ namespace FanucDataCollector.Data.Configurations
             entity.Property(e => e.DataType).HasColumnName("data_type").HasMaxLength(50).HasDefaultValue("string");
             entity.Property(e => e.IsRequired).HasColumnName("is_required").HasDefaultValue(false);
             entity.Property(e => e.DisplayOrder).HasColumnName("display_order").HasDefaultValue(0);
+            entity.Property(e => e.ComputeRuleJson).HasColumnName("compute_rule_json");
             entity.Property(e => e.CreatedAt).HasColumnName("created_at").HasDefaultValueSql("CURRENT_TIMESTAMP");
             entity.HasIndex(e => e.WorkOrderTypeId).HasDatabaseName("idx_wo_attr_type");
             entity.HasIndex(e => new { e.WorkOrderTypeId, e.AttributeKey }).IsUnique().HasDatabaseName("uk_wo_type_attr_key");

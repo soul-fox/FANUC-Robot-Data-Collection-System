@@ -13,9 +13,15 @@ namespace FanucDataCollector.Services.Events.Actions
             TriggerActionContext context,
             ProcessSheetDownloadResult result,
             string deviceName,
-            CancellationToken ct = default)
+            IReadOnlyDictionary<string, string>? matchAttributes = null,
+            CancellationToken ct = default,
+            long? requestedSheetId = null)
         {
-            if (result?.Match == null || !result.Match.Matched) return;
+            if (result == null) return;
+            // 未命中也要推：子前端绑定表控件靠 sheetId 分桶显示「未匹配」底色
+            var sheetId = result.Match?.SheetId
+                ?? requestedSheetId
+                ?? result.Match?.NearestSheetId;
             var evt = new RuleEventDto
             {
                 Topic = "processSheet.match",
@@ -25,11 +31,13 @@ namespace FanucDataCollector.Services.Events.Actions
                 Payload = new
                 {
                     success = result.Success,
-                    message = result.Message,
+                    message = result.Message ?? result.Match?.Message,
                     deviceName,
                     workOrderId = context.WorkOrderId,
                     productId = context.ProductId,
+                    sheetId,
                     match = result.Match,
+                    attributes = matchAttributes,
                     mode = "auto"
                 },
                 Timestamp = DateTime.UtcNow
@@ -42,9 +50,11 @@ namespace FanucDataCollector.Services.Events.Actions
             TriggerActionContext context,
             SegmentProcessCollectResult result,
             string deviceName,
+            IReadOnlyDictionary<string, string>? matchAttributes = null,
             CancellationToken ct = default)
         {
-            if (result == null || !result.Success) return;
+            if (result == null) return;
+            var attrs = matchAttributes ?? result.ResolvedAttributes;
             var evt = new RuleEventDto
             {
                 Topic = "segmentProcess.match",
@@ -62,6 +72,10 @@ namespace FanucDataCollector.Services.Events.Actions
                     sessionId = result.SessionId,
                     gaps = result.Gaps,
                     matches = result.Matches,
+                    // 命中后组合写入清单（地址 + 值），供监控页展示
+                    composedCommands = result.ComposedCommands,
+                    attributes = attrs,
+                    resolvedAttributes = result.ResolvedAttributes,
                     mode = "auto"
                 },
                 Timestamp = DateTime.UtcNow

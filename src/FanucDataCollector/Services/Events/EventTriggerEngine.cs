@@ -1,4 +1,5 @@
 ﻿using FanucDataCollector.Data;
+using FanucDataCollector.Services.Events.ActionFlows;
 using FanucDataCollector.Services.Fanuc;
 using FanucDataCollector.Services.Monitoring;
 using FanucDataCollector.Services.Product;
@@ -18,6 +19,14 @@ using static FanucDataCollector.Services.Events.TriggerRule;
 
 namespace FanucDataCollector.Services.Events
 {
+    public enum TriggerEngineStatus
+    {
+        Stopped = 0,
+        Starting = 1,
+        Running = 2,
+        Failed = 3
+    }
+
     public class EventTriggerEngine
     {
         private readonly ChannelReader<object> _reader;
@@ -26,11 +35,24 @@ namespace FanucDataCollector.Services.Events
         private readonly LogContextService _logContext;  // 新增
         private readonly HealthMetricsService _healthMetrics;
         private readonly ITriggerRuleActionExecutor _actionExecutor;
+        private readonly IActionFlowExecutor _actionFlowExecutor;
 
         //注入共享存储
         private readonly IActiveSessionStore _activeSessionStore;
 
         private CancellationTokenSource? _cts;
+        private Task? _listenTask;
+        private Task? _timeoutTask;
+
+        /// <summary>按设备分片：同设备串行、跨设备并行，避免一台设备的慢动作拖死其它设备。</summary>
+        private readonly ConcurrentDictionary<string, DeviceEventShard> _deviceShards
+            = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>引擎生命周期状态（启动失败 / 监听环异常会标 Failed）</summary>
+        public TriggerEngineStatus Status { get; private set; } = TriggerEngineStatus.Stopped;
+
+        /// <summary>最近一次失败原因（Status=Failed 时有值）</summary>
+        public string? LastError { get; private set; }
 
         // 缓存触发规则（Key = DeviceName_SignalName → 同信号可挂多条不同 Purpose/动作规则）
         private readonly ConcurrentDictionary<string, List<TriggerRule>> _triggerRules = new(StringComparer.OrdinalIgnoreCase);
@@ -95,6 +117,7 @@ namespace FanucDataCollector.Services.Events
             IActiveSessionStore activeSessionStore,  // 新增
             FanucRobotManager robotManager,
             ITriggerRuleActionExecutor actionExecutor,
+            IActionFlowExecutor actionFlowExecutor,
             InfluxDB.Client.InfluxDBClient? inflxClient = null,
             InfluxDBOptions? influxOptions = null)
         {
@@ -107,6 +130,7 @@ namespace FanucDataCollector.Services.Events
             _activeSessionStore = activeSessionStore;
             _robotManager = robotManager;
             _actionExecutor = actionExecutor;
+            _actionFlowExecutor = actionFlowExecutor;
 
             // 从接口获取 InMemoryEventPublisher 的 Reader
             if (publisher is InMemoryEventPublisher inMemoryPublisher)
@@ -120,43 +144,185 @@ namespace FanucDataCollector.Services.Events
         }
 
         /// <summary>
-        /// 启动事件监听（在 Program.cs 中调用）
+        /// 启动事件监听（在 Program.cs 中 await；启动阶段失败会抛出供 fail-fast）
         /// </summary>
         public async Task StartAsync(CancellationToken stoppingToken)
         {
-            _cts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            Status = TriggerEngineStatus.Starting;
+            LastError = null;
 
-            // 启动时从数据库加载触发规则
-            await LoadTriggerRulesFromDatabaseAsync();
-
-            // 服务启动时恢复之前未结束的会话
-            await RecoverRunningSessionsAsync();
-
-            // 启动事件监听任务
-            _ = Task.Run(async () =>
+            try
             {
-                _logger.LogInformation(LogEvents.ServiceStarted,
-                    "EventTriggerEngine 已启动，开始监听信号变化事件...");
+                _cts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
 
-                await foreach (var @event in _reader.ReadAllAsync(_cts.Token))
+                // 启动时从数据库加载触发规则
+                await LoadTriggerRulesFromDatabaseAsync().ConfigureAwait(false);
+
+                // 服务启动时恢复之前未结束的会话
+                await RecoverRunningSessionsAsync().ConfigureAwait(false);
+
+                // 启动事件分发环：按设备写入分片队列，各设备独立 worker 串行处理
+                _listenTask = Task.Run(async () =>
+                {
+                    _logger.LogInformation(LogEvents.ServiceStarted,
+                        "EventTriggerEngine 已启动，按设备分片监听信号变化事件...");
+
+                    await foreach (var @event in _reader.ReadAllAsync(_cts.Token))
+                    {
+                        try
+                        {
+                            if (@event is SignalChangedEvent signalEvent)
+                                DispatchToDeviceShard(signalEvent);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogError(LogEvents.CriticalException, ex,
+                                "分发信号变化事件到设备分片时发生异常");
+                        }
+                    }
+                }, _cts.Token);
+                ObserveBackgroundTask(_listenTask, "事件分发环");
+
+                // 启动定时任务，清理过期会话
+                _timeoutTask = Task.Run(
+                    async () => await CheckTimeoutSessionsAsync(_cts.Token).ConfigureAwait(false),
+                    _cts.Token);
+                ObserveBackgroundTask(_timeoutTask, "会话超时检查");
+
+                Status = TriggerEngineStatus.Running;
+                _logger.LogInformation("EventTriggerEngine 启动完成，Status=Running");
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                Status = TriggerEngineStatus.Stopped;
+                LastError = null;
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Status = TriggerEngineStatus.Failed;
+                LastError = ex.Message;
+                _logger.LogError(ex, "EventTriggerEngine 启动失败，Status=Failed");
+                try { _cts?.Cancel(); } catch { /* ignore */ }
+                throw;
+            }
+        }
+
+        /// <summary>后台环异常退出时记日志并标记 Failed（取消停止除外）</summary>
+        private void ObserveBackgroundTask(Task task, string name)
+        {
+            _ = task.ContinueWith(
+                t =>
+                {
+                    var ex = t.Exception?.GetBaseException();
+                    if (ex is OperationCanceledException)
+                        return;
+
+                    Status = TriggerEngineStatus.Failed;
+                    LastError = ex?.Message ?? $"{name} 异常结束";
+                    _logger.LogError(
+                        ex,
+                        "EventTriggerEngine 后台任务失败：{Name}，Status=Failed，Msg={Msg}",
+                        name,
+                        LastError);
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted,
+                TaskScheduler.Default);
+        }
+
+        /// <summary>将事件投递到对应设备分片（同设备 FIFO 串行）。</summary>
+        private void DispatchToDeviceShard(SignalChangedEvent signalEvent)
+        {
+            var deviceKey = string.IsNullOrWhiteSpace(signalEvent.DeviceName)
+                ? "_unknown"
+                : signalEvent.DeviceName.Trim();
+
+            var shard = _deviceShards.GetOrAdd(deviceKey, static key =>
+            {
+                var channel = Channel.CreateUnbounded<SignalChangedEvent>(new UnboundedChannelOptions
+                {
+                    SingleReader = true,
+                    SingleWriter = false,
+                    AllowSynchronousContinuations = false
+                });
+                return new DeviceEventShard(key, channel);
+            });
+
+            // 首次创建分片时拉起专属 worker（同设备永远单消费者）
+            if (shard.EnsureWorkerStarted(worker =>
+                {
+                    var token = _cts?.Token ?? CancellationToken.None;
+                    var task = Task.Run(() => RunDeviceShardAsync(shard, token), CancellationToken.None);
+                    ObserveBackgroundTask(task, $"设备分片:{shard.DeviceKey}");
+                    return task;
+                }))
+            {
+                _logger.LogInformation("已创建设备事件分片 Device={Device}", deviceKey);
+            }
+
+            if (!shard.Writer.TryWrite(signalEvent))
+            {
+                _logger.LogWarning(
+                    "设备分片写入失败（已完成？）Device={Device} Signal={Signal}",
+                    deviceKey, signalEvent.SignalName);
+            }
+        }
+
+        private async Task RunDeviceShardAsync(DeviceEventShard shard, CancellationToken stoppingToken)
+        {
+            try
+            {
+                await foreach (var signalEvent in shard.Reader.ReadAllAsync(stoppingToken).ConfigureAwait(false))
                 {
                     try
                     {
-                        if (@event is SignalChangedEvent signalEvent)
-                        {
-                            await ProcessSignalChangedEventAsync(signalEvent);
-                        }
+                        await ProcessSignalChangedEventAsync(signalEvent).ConfigureAwait(false);
                     }
                     catch (Exception ex)
                     {
                         _logger.LogError(LogEvents.CriticalException, ex,
-                            "处理信号变化事件时发生异常");
+                            "处理信号变化事件异常 Device={Device} Signal={Signal}",
+                            signalEvent.DeviceName, signalEvent.SignalName);
                     }
                 }
-            }, _cts.Token);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                // shutdown
+            }
+        }
 
-            // 启动定时任务，清理过期会话
-            _ = Task.Run(async () => await CheckTimeoutSessionsAsync(_cts.Token), _cts.Token);
+        private sealed class DeviceEventShard
+        {
+            private readonly object _workerGate = new();
+            private Task? _worker;
+
+            public DeviceEventShard(string deviceKey, Channel<SignalChangedEvent> channel)
+            {
+                DeviceKey = deviceKey;
+                Channel = channel;
+            }
+
+            public string DeviceKey { get; }
+            public Channel<SignalChangedEvent> Channel { get; }
+            public ChannelWriter<SignalChangedEvent> Writer => Channel.Writer;
+            public ChannelReader<SignalChangedEvent> Reader => Channel.Reader;
+            public Task? Worker => _worker;
+
+            /// <summary>若尚未启动 worker 则启动，返回是否为本次新启动。</summary>
+            public bool EnsureWorkerStarted(Func<DeviceEventShard, Task> start)
+            {
+                if (_worker != null) return false;
+                lock (_workerGate)
+                {
+                    if (_worker != null) return false;
+                    _worker = start(this);
+                    return true;
+                }
+            }
+
+            public void Complete() => Channel.Writer.TryComplete();
         }
 
         /// <summary>
@@ -226,12 +392,17 @@ namespace FanucDataCollector.Services.Events
                 using var scope = _scopeFactory.CreateScope();
                 var dbContext = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
 
-                // ✅ 优化：一次查 FANUC + 西门子信号，避免 N+1；AsNoTracking 减轻配置热加载开销
+                // ✅ 一次查 FANUC + 西门子；必须按 DeviceType 分表，避免跨表 SignalConfigId 自增碰撞误挂设备
                 var fanucRules = await (
                     from rule in dbContext.TriggerRules.AsNoTracking()
                     join signal in dbContext.SignalFanucConfigs.AsNoTracking() on rule.SignalConfigId equals signal.Id
                     join device in dbContext.DeviceConfigs.AsNoTracking() on signal.DeviceConfigId equals device.Id
                     where rule.EnableTrigger
+                          && (rule.DeviceType == null
+                              || rule.DeviceType == ""
+                              || rule.DeviceType == "FANUC"
+                              || rule.DeviceType == "Fanuc"
+                              || rule.DeviceType == "fanuc")
                     select new
                     {
                         rule,
@@ -243,11 +414,21 @@ namespace FanucDataCollector.Services.Events
                     }
                 ).ToListAsync();
 
+                // DeviceType 以规则字段为准；同时接受空值（靠西门子信号表 join 保证归属），
+                // 避免前端漏写 DeviceType 导致规则永不进内存、写入/采集均无 InstantEvent。
+                // 注意：已标明 FANUC 的规则不会进本查询（第一段 OR 不含 FANUC）。
                 var siemensRules = await (
                     from rule in dbContext.TriggerRules.AsNoTracking()
                     join signal in dbContext.SignalSiemensConfigs.AsNoTracking() on rule.SignalConfigId equals signal.Id
                     join device in dbContext.DeviceConfigs.AsNoTracking() on signal.DeviceConfigId equals device.Id
                     where rule.EnableTrigger
+                          && (rule.DeviceType == null
+                              || rule.DeviceType == ""
+                              || rule.DeviceType == "SIEMENS_S7"
+                              || rule.DeviceType == "SIEMENS"
+                              || rule.DeviceType == "Siemens"
+                              || rule.DeviceType == "S7"
+                              || rule.DeviceType == "s7")
                     select new
                     {
                         rule,
@@ -292,7 +473,8 @@ namespace FanucDataCollector.Services.Events
                         ProductAcquisitionStrategy = item.rule.ProductAcquisitionStrategy,
                         ParameterMapping = item.rule.ParameterMapping,
                         AlarmConfig = item.rule.AlarmConfig,
-                        Actions = item.rule.Actions
+                        Actions = item.rule.Actions,
+                        ActionFlowId = item.rule.ActionFlowId
                     };
 
                     // RecordingWindowAlarm 不进触发字典，避免覆盖同信号的 MainSession/RecordingWindow
@@ -542,9 +724,11 @@ namespace FanucDataCollector.Services.Events
             // 同信号可并存多条不同 Purpose 的规则（热重载后全部生效）
             foreach (var rule in rules)
             {
-            // 数值型触发条件判断（仅用于启动，不用于关闭）
+            // 数值型规则必须按数值评估：Convert.ToBoolean 对任意非 0 数字都为 true，
+            // 若仍走「布尔上升沿」会导致 Equals(1) 在值=2、3… 时也误触发。
             bool numericTriggered = false;
-            if (!isBoolSignal && signalEvent.Value != null)
+            var ruleIsNumeric = IsNumericTriggerRule(rule);
+            if (signalEvent.Value != null && (ruleIsNumeric || !isBoolSignal))
             {
                 numericTriggered = EvaluateTriggerCondition(rule, signalEvent.Value, lastBoolValue);
             }
@@ -554,13 +738,15 @@ namespace FanucDataCollector.Services.Events
             if (rule.RulePurpose == "MainSession")
             {
                 // --- 3.1 启动条件 ---
-                bool shouldStart = rule.TriggerCondition switch
-                {
-                    "RisingEdge" => isRisingEdge,
-                    "FallingEdge" => isFallingEdge,
-                    "ValueChanged" => isBoolSignal && (lastBoolValue != currentBoolValue),
-                    _ => numericTriggered   // 数值型：GreaterThan / LessThan 等
-                };
+                bool shouldStart = ruleIsNumeric
+                    ? numericTriggered
+                    : rule.TriggerCondition switch
+                    {
+                        "RisingEdge" => isRisingEdge,
+                        "FallingEdge" => isFallingEdge,
+                        "ValueChanged" => isBoolSignal && (lastBoolValue != currentBoolValue),
+                        _ => numericTriggered
+                    };
 
                 if (shouldStart)
                 {
@@ -621,13 +807,15 @@ namespace FanucDataCollector.Services.Events
                     signalEvent.DeviceName, signalEvent.SignalName, isRisingEdge, isFallingEdge);
 
                 // --- 4.1 启动条件 ---
-                bool shouldStartWindow = rule.TriggerCondition switch
-                {
-                    "RisingEdge" => isRisingEdge,
-                    "FallingEdge" => isFallingEdge,
-                    "ValueChanged" => isBoolSignal && (lastBoolValue != currentBoolValue),
-                    _ => numericTriggered
-                };
+                bool shouldStartWindow = ruleIsNumeric
+                    ? numericTriggered
+                    : rule.TriggerCondition switch
+                    {
+                        "RisingEdge" => isRisingEdge,
+                        "FallingEdge" => isFallingEdge,
+                        "ValueChanged" => isBoolSignal && (lastBoolValue != currentBoolValue),
+                        _ => numericTriggered
+                    };
 
                 if (shouldStartWindow)
                 {
@@ -662,7 +850,16 @@ namespace FanucDataCollector.Services.Events
             if (string.Equals(rule.RulePurpose, "InstantEvent", StringComparison.OrdinalIgnoreCase))
             {
                 bool shouldFireInstant = false;
-                if (isBoolSignal)
+                if (ruleIsNumeric)
+                {
+                    // 数值条件：仅在「未满足 → 满足」边沿触发一次（按规则 Id 去重）
+                    // 不可再走「_ => isRisingEdge」：Equals 等条件名会落入 default，任意非 0 上升沿都误触发
+                    var numericKey = $"{key}#{rule.Id}";
+                    var wasActive = _lastInstantNumericActive.GetOrAdd(numericKey, false);
+                    shouldFireInstant = numericTriggered && !wasActive;
+                    _lastInstantNumericActive[numericKey] = numericTriggered;
+                }
+                else if (isBoolSignal)
                 {
                     shouldFireInstant = rule.TriggerCondition switch
                     {
@@ -674,7 +871,6 @@ namespace FanucDataCollector.Services.Events
                 }
                 else
                 {
-                    // 数值条件：仅在「未满足 → 满足」边沿触发一次（按规则 Id 去重）
                     var numericKey = $"{key}#{rule.Id}";
                     var wasActive = _lastInstantNumericActive.GetOrAdd(numericKey, false);
                     shouldFireInstant = numericTriggered && !wasActive;
@@ -697,7 +893,9 @@ namespace FanucDataCollector.Services.Events
             long? productId,
             string? sessionId)
         {
-            if (string.IsNullOrWhiteSpace(rule.Actions)) return;
+            var hasFlow = rule.ActionFlowId.HasValue && rule.ActionFlowId.Value > 0;
+            var hasInline = !string.IsNullOrWhiteSpace(rule.Actions);
+            if (!hasFlow && !hasInline) return;
             try
             {
                 var ctx = new TriggerActionContext
@@ -709,7 +907,21 @@ namespace FanucDataCollector.Services.Events
                     ProductId = productId,
                     SessionId = sessionId
                 };
-                await _actionExecutor.ExecuteAsync(ctx);
+
+                if (hasFlow)
+                {
+                    var flowResult = await _actionFlowExecutor.ExecuteByIdAsync(rule.ActionFlowId!.Value, ctx);
+                    if (!flowResult.Success)
+                    {
+                        _logger.LogWarning(
+                            "【规则动作流】执行未完全成功 RuleId={RuleId} FlowId={FlowId} Msg={Msg}",
+                            rule.Id, rule.ActionFlowId, flowResult.Message);
+                    }
+                }
+                else
+                {
+                    await _actionExecutor.ExecuteAsync(ctx);
+                }
 
                 // 动作链产出的工单/产品回写会话（S4）
                 if (!string.IsNullOrWhiteSpace(sessionId))
@@ -1766,6 +1978,24 @@ from(bucket: ""robot_data"")
 
 
 
+        /// <summary>规则是否按数值条件触发（运算符或 Condition 名为 GreaterThan/Equals 等）。</summary>
+        private static bool IsNumericTriggerRule(TriggerRule rule)
+        {
+            if (IsNumericOperatorName(rule.TriggerOperator))
+                return true;
+            // 前端 InstantEvent 数值模式会把运算符写入 TriggerCondition
+            return IsNumericOperatorName(rule.TriggerCondition);
+        }
+
+        private static bool IsNumericOperatorName(string? name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return false;
+            return name.Equals("GreaterThan", StringComparison.OrdinalIgnoreCase)
+                   || name.Equals("LessThan", StringComparison.OrdinalIgnoreCase)
+                   || name.Equals("Equals", StringComparison.OrdinalIgnoreCase)
+                   || name.Equals("Between", StringComparison.OrdinalIgnoreCase);
+        }
+
         /// <summary>
         /// 评估触发条件（支持布尔型和数值型）
         /// </summary>
@@ -1778,12 +2008,16 @@ from(bucket: ""robot_data"")
             if (currentValue == null) return false;
 
             // ==================== 数值型触发（GreaterThan / LessThan / Equals / Between） ====================
-            if (rule.TriggerOperator != null && double.TryParse(currentValue?.ToString(), out double numericValue))
+            var op = rule.TriggerOperator;
+            if (string.IsNullOrWhiteSpace(op) && IsNumericOperatorName(rule.TriggerCondition))
+                op = rule.TriggerCondition;
+
+            if (!string.IsNullOrWhiteSpace(op) && double.TryParse(currentValue?.ToString(), out double numericValue))
             {
                 _logger.LogDebug("【触发评估-数值型】Signal={Signal}, Operator={Operator}, Value={Value}, Threshold={Threshold}",
-                    rule.SignalName, rule.TriggerOperator, numericValue, rule.TriggerThreshold);
+                    rule.SignalName, op, numericValue, rule.TriggerThreshold);
 
-                switch (rule.TriggerOperator.ToUpper())
+                switch (op.ToUpperInvariant())
                 {
                     case "GREATERTHAN":
                         if (double.TryParse(rule.TriggerThreshold, out var gtThreshold))
@@ -1800,7 +2034,11 @@ from(bucket: ""robot_data"")
                         break;
 
                     case "EQUALS":
-                        if (double.TryParse(rule.TriggerValue, out var eqValue))
+                        // 前端「数值阈值」写在 TriggerThreshold；旧数据可能在 TriggerValue
+                        var eqRaw = !string.IsNullOrWhiteSpace(rule.TriggerThreshold)
+                            ? rule.TriggerThreshold
+                            : rule.TriggerValue;
+                        if (double.TryParse(eqRaw, out var eqValue))
                         {
                             return Math.Abs(numericValue - eqValue) < 0.0001; // 浮点数比较容差
                         }
@@ -1822,7 +2060,7 @@ from(bucket: ""robot_data"")
                 }
 
                 _logger.LogWarning("数值型触发条件配置错误，Operator={Operator}, Threshold={Threshold}",
-                    rule.TriggerOperator, rule.TriggerThreshold);
+                    op, rule.TriggerThreshold);
                 return false;
             }
 
@@ -2545,6 +2783,31 @@ from(bucket: ""robot_data"")
             {
                 _cts?.Cancel();
 
+                // 结束各设备分片写入，促使 worker 退出
+                foreach (var shard in _deviceShards.Values)
+                    shard.Complete();
+
+                // 等待分发环 + 分片 worker + 超时检查（最多几秒）
+                var bg = new List<Task>();
+                if (_listenTask != null) bg.Add(_listenTask);
+                if (_timeoutTask != null) bg.Add(_timeoutTask);
+                foreach (var shard in _deviceShards.Values)
+                {
+                    if (shard.Worker != null) bg.Add(shard.Worker);
+                }
+
+                if (bg.Count > 0)
+                {
+                    try
+                    {
+                        await Task.WhenAny(Task.WhenAll(bg), Task.Delay(3000)).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        /* 取消引发的异常忽略 */
+                    }
+                }
+
                 // ==================== 步骤 1：先结束所有 Recording Window（数据归档优先） ====================
                 _logger.LogInformation("【停止步骤 1/2】正在结束 {Count} 个 Recording Window...", _activeRecordingWindows.Count);
 
@@ -2593,10 +2856,14 @@ from(bucket: ""robot_data"")
                     }
                 }
 
-                _logger.LogInformation(LogEvents.ServiceStopped, "EventTriggerEngine 已停止");
+                Status = TriggerEngineStatus.Stopped;
+                LastError = null;
+                _logger.LogInformation(LogEvents.ServiceStopped, "EventTriggerEngine 已停止，Status=Stopped");
             }
             catch (Exception ex)
             {
+                Status = TriggerEngineStatus.Failed;
+                LastError = ex.Message;
                 _logger.LogError(LogEvents.CriticalException, ex, "EventTriggerEngine 停止过程中发生异常");
                 throw;
             }

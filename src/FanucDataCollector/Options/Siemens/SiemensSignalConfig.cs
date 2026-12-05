@@ -13,7 +13,7 @@ namespace FanucDataCollector.Options.Siemens
         public int StartByte { get; set; }
         /// <summary>Bool 位号 0-7</summary>
         public int? Bit { get; set; }
-        /// <summary>Bool / Int / DInt / Real / String / WString</summary>
+        /// <summary>Bool / Byte / Int / UInt / DInt / UDInt / Real / LReal / String / WString</summary>
         public string DataType { get; set; } = "Bool";
         /// <summary>展示用，如 DB1.DBX0.0；String/WString 为 DB1.DBB0 (String[n])</summary>
         public string? AddressRaw { get; set; }

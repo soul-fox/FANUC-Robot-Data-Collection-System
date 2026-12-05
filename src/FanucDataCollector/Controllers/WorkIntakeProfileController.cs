@@ -128,19 +128,47 @@ namespace FanucDataCollector.Controllers
             }
         }
 
-        /// <summary>立即按 Pull 配置拉取上游并收单；body 可覆盖 path/query（子前端输入参数等）</summary>
+        /// <summary>DeviceSignal：按入口信号映射读设备并收单（无需导入映射）；可反写生成信号</summary>
+        [HttpPost("{id:long}/receive-from-signals")]
+        public async Task<IActionResult> ReceiveFromSignals(
+            long id, [FromBody] WorkIntakeReceiveFromSignalsBody? body, CancellationToken ct)
+        {
+            try
+            {
+                var result = await _intake.ReceiveFromDeviceSignalsAsync(new WorkIntakeReceiveFromSignalsRequest
+                {
+                    IntakeProfileId = id,
+                    AutoDownloadRecipe = body?.AutoDownloadRecipe,
+                    AutoStart = body?.AutoStart,
+                    Operator = body?.Operator ?? "api",
+                    FailureStrategy = body?.FailureStrategy ?? "AlarmOnly",
+                    TriggerWriteBack = body?.TriggerWriteBack,
+                    TriggerRawValue = body?.TriggerRawValue
+                }, ct);
+                return Ok(ApiResponse<object>.Ok(result, result.Message));
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(ApiResponse.Fail(ex.Message, ErrorCodes.InvalidParameter));
+            }
+        }
+
+        /// <summary>立即按 Pull 配置拉取上游并收单；body 可覆盖 path/query/body/method（子前端输入参数等）</summary>
         [HttpPost("{id:long}/pull-now")]
         public async Task<IActionResult> PullNow(long id, [FromBody] WorkIntakePullNowBody? body, CancellationToken ct)
         {
             try
             {
                 WorkIntakePullOverride? overrides = null;
-                if (body != null && (body.Query != null || !string.IsNullOrWhiteSpace(body.Path)))
+                if (body != null && (body.Query != null || body.Body != null
+                    || !string.IsNullOrWhiteSpace(body.Path) || !string.IsNullOrWhiteSpace(body.Method)))
                 {
                     overrides = new WorkIntakePullOverride
                     {
                         Path = body.Path,
-                        Query = body.Query
+                        Query = body.Query,
+                        Body = body.Body,
+                        Method = body.Method
                     };
                 }
                 var result = await _intake.PullOnceAsync(id, overrides, ct);
@@ -171,11 +199,14 @@ namespace FanucDataCollector.Controllers
             p.Enable,
             p.ImportMappingId,
             p.SignalConfigId,
+            p.SignalMappingJson,
+            signalMapping = WorkIntakeSignalMappingParser.Parse(p.SignalMappingJson),
             p.ProductMatchProfileId,
             p.RecipeMatchProfileId,
             p.PullConfigJson,
             pullConfig = WorkIntakePullConfigParser.Parse(p.PullConfigJson),
             p.DownloadOnMatch,
+            p.ClearUnstartedOnReceive,
             p.TraceMode,
             p.Description,
             p.CreatedAt,
@@ -205,11 +236,25 @@ namespace FanucDataCollector.Controllers
         public string? RawValue { get; set; }
     }
 
+    public class WorkIntakeReceiveFromSignalsBody
+    {
+        public bool? AutoDownloadRecipe { get; set; }
+        public bool? AutoStart { get; set; }
+        public string? Operator { get; set; }
+        public string? FailureStrategy { get; set; }
+        public bool? TriggerWriteBack { get; set; }
+        public string? TriggerRawValue { get; set; }
+    }
+
     public class WorkIntakePullNowBody
     {
         /// <summary>覆盖 pullConfig.path</summary>
         public string? Path { get; set; }
-        /// <summary>合并到 pullConfig.query（同名覆盖）</summary>
+        /// <summary>合并到 pullConfig.query（同名覆盖）。GET→URL；POST→并入 JSON Body</summary>
         public Dictionary<string, string>? Query { get; set; }
+        /// <summary>合并到 POST Body（同名覆盖 Query）</summary>
+        public Dictionary<string, string>? Body { get; set; }
+        /// <summary>可选覆盖 Method：GET / POST</summary>
+        public string? Method { get; set; }
     }
 }

@@ -5,6 +5,7 @@ using FanucDataCollector.Controllers.Models;
 using FanucDataCollector.Data;
 using FanucDataCollector.Options;
 using FanucDataCollector.Options.Fanuc;
+using FanucDataCollector.Services.Events;
 using FanucDataCollector.Services.Fanuc;
 using FanucDataCollector.Services.Siemens;
 using FanucDataCollector.Services.Monitoring;
@@ -32,13 +33,16 @@ namespace FanucDataCollector.Services.Write
 
         public static readonly string[] SupportedSiemensDataTypes =
         {
-            "Bool", "Int", "DInt", "Real", "String", "WString"
+            "Bool", "Byte", "Int", "UInt", "DInt", "UDInt", "Real", "LReal", "String", "WString",
+            // 兼容别名（读写层已识别）
+            "Word", "DWord", "Float", "Double"
         };
 
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly FanucRobotManager _robotManager;
         private readonly SiemensPlcManager _siemensManager;
         private readonly HealthMetricsService _healthMetrics;
+        private readonly IEventPublisher _eventPublisher;
         private readonly RobotWriteOptions _options;
         private readonly ILogger<RobotWriteService> _logger;
         private readonly ConcurrentDictionary<string, DeviceWriteGate> _gates = new(StringComparer.OrdinalIgnoreCase);
@@ -48,6 +52,7 @@ namespace FanucDataCollector.Services.Write
             FanucRobotManager robotManager,
             SiemensPlcManager siemensManager,
             HealthMetricsService healthMetrics,
+            IEventPublisher eventPublisher,
             IOptions<RobotWriteOptions> options,
             ILogger<RobotWriteService> logger)
         {
@@ -55,6 +60,7 @@ namespace FanucDataCollector.Services.Write
             _robotManager = robotManager;
             _siemensManager = siemensManager;
             _healthMetrics = healthMetrics;
+            _eventPublisher = eventPublisher;
             _options = options.Value;
             _logger = logger;
         }
@@ -203,20 +209,29 @@ namespace FanucDataCollector.Services.Write
 
                 try
                 {
-                    var signals = await LoadSignalsAsync(device.Id, ct).ConfigureAwait(false);
+                    var signals = IsLightweightHeartbeat(request)
+                        ? EmptyFanucSignals
+                        : await LoadSignalsAsync(device.Id, ct).ConfigureAwait(false);
                     var commands = new List<FanucWriteCommand>(request.Commands.Count);
+                    var commandMeta = new List<(string? SignalName, object? Value)>(request.Commands.Count);
                     var preFailures = new List<RobotWriteItemResultDto>();
 
                     for (int i = 0; i < request.Commands.Count; i++)
                     {
                         var item = request.Commands[i];
-                        var built = TryBuildCommand(item, signals, request.AllowUnconfiguredAddresses, out var fail);
+                        var built = TryBuildCommand(item, signals, request.AllowUnconfiguredAddresses, out var fail, out var signalName);
                         if (built == null)
                         {
                             preFailures.Add(fail!);
                             continue;
                         }
                         commands.Add(built);
+                        object? written = built.BoolValue.HasValue
+                            ? built.BoolValue.Value
+                            : built.NumericValue.HasValue
+                                ? (object)built.NumericValue.Value
+                                : null;
+                        commandMeta.Add((signalName, written));
                     }
 
                     // 校验阶段全部失败：直接返回，不进 STA
@@ -249,8 +264,9 @@ namespace FanucDataCollector.Services.Write
 
                     var results = new List<RobotWriteItemResultDto>(preFailures.Count + writeResults.Count);
                     results.AddRange(preFailures);
-                    foreach (var r in writeResults)
+                    for (var i = 0; i < writeResults.Count; i++)
                     {
+                        var r = writeResults[i];
                         results.Add(new RobotWriteItemResultDto
                         {
                             AddressType = r.AddressType,
@@ -260,6 +276,17 @@ namespace FanucDataCollector.Services.Write
                             ClientTag = r.ClientTag,
                             ErrorCode = r.Success ? null : ErrorCodes.WriteFailed
                         });
+
+                        if (r.Success && i < commandMeta.Count && !string.IsNullOrWhiteSpace(commandMeta[i].SignalName))
+                        {
+                            await PublishWriteAsSignalChangedAsync(
+                                deviceName,
+                                commandMeta[i].SignalName!,
+                                r.AddressType,
+                                r.Address,
+                                commandMeta[i].Value,
+                                ct).ConfigureAwait(false);
+                        }
                     }
 
                     var succeeded = results.Count(x => x.Success);
@@ -288,9 +315,11 @@ namespace FanucDataCollector.Services.Write
             RobotWriteItemRequest item,
             IReadOnlyDictionary<(string Type, int Addr), FanucSignalConfig> signals,
             bool allowUnconfigured,
-            out RobotWriteItemResultDto? fail)
+            out RobotWriteItemResultDto? fail,
+            out string? signalName)
         {
             fail = null;
+            signalName = null;
             var type = (item.AddressType ?? string.Empty).Trim().ToUpperInvariant();
 
             if (string.IsNullOrEmpty(type) || item.Address < 1)
@@ -327,6 +356,8 @@ namespace FanucDataCollector.Services.Write
             {
                 signals.TryGetValue((type, item.Address), out signal);
             }
+
+            signalName = signal?.SignalName;
 
             try
             {
@@ -435,7 +466,9 @@ namespace FanucDataCollector.Services.Write
 
                 try
                 {
-                    var signals = await LoadSiemensSignalsAsync(device.Id, ct).ConfigureAwait(false);
+                    var signals = IsLightweightHeartbeat(request)
+                        ? EmptySiemensSignals
+                        : await LoadSiemensSignalsAsync(device.Id, ct).ConfigureAwait(false);
                     var results = new List<RobotWriteItemResultDto>();
 
                     foreach (var item in request.Commands)
@@ -471,6 +504,17 @@ namespace FanucDataCollector.Services.Write
                                 Message = "OK",
                                 ClientTag = item.ClientTag
                             });
+
+                            if (!string.IsNullOrWhiteSpace(built.SignalName))
+                            {
+                                await PublishWriteAsSignalChangedAsync(
+                                    deviceName,
+                                    built.SignalName!,
+                                    built.AddressType,
+                                    built.StartByte,
+                                    built.Value,
+                                    ct).ConfigureAwait(false);
+                            }
                         }
                         catch (Exception ex)
                         {
@@ -518,6 +562,43 @@ namespace FanucDataCollector.Services.Write
             public string DataType { get; init; } = "Bool";
             public int Length { get; init; } = 1;
             public object Value { get; init; } = false;
+            public string? SignalName { get; init; }
+        }
+
+        /// <summary>
+        /// 仪表盘/调试写入成功后补发 SignalChanged，使 InstantEvent 等规则能立即边沿判定
+        /// （原先仅靠采集回读，write-debug 只有审计日志、看不到触发）。
+        /// </summary>
+        private async Task PublishWriteAsSignalChangedAsync(
+            string deviceName,
+            string signalName,
+            string addressType,
+            int address,
+            object? value,
+            CancellationToken ct)
+        {
+            try
+            {
+                await _eventPublisher.PublishAsync(new SignalChangedEvent
+                {
+                    DeviceName = deviceName,
+                    SignalName = signalName,
+                    AddressType = addressType,
+                    Address = address,
+                    Value = value,
+                    Timestamp = DateTime.UtcNow
+                }, ct).ConfigureAwait(false);
+
+                _logger.LogInformation(
+                    "【写入触发】已发布 SignalChanged Device={Device} Signal={Signal} Value={Value}",
+                    deviceName, signalName, value);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "【写入触发】发布 SignalChanged 失败 Device={Device} Signal={Signal}",
+                    deviceName, signalName);
+            }
         }
 
         private SiemensWriteTarget? TryBuildSiemensWrite(
@@ -544,25 +625,64 @@ namespace FanucDataCollector.Services.Write
             SiemensSignalConfig? matched = null;
             var requireConfigured = _options.RequireConfiguredSignal && !allowUnconfigured;
 
-            // 优先按完整地址匹配，其次按区+字节(+DB/+位)匹配
-            if (!string.IsNullOrEmpty(addressRaw))
+            // 1) ClientTag 常被前端填成信号名（调试页选信号）；同字节多信号时必须优先按名匹配，
+            //    否则 FirstOrDefault 会误命中「管段编号」等，导致 SignalChanged 发错信号、报工规则不触发。
+            var tag = item.ClientTag?.Trim();
+            if (!string.IsNullOrEmpty(tag))
+            {
+                matched = signals.FirstOrDefault(s =>
+                    string.Equals(s.SignalName, tag, StringComparison.OrdinalIgnoreCase));
+            }
+
+            // 2) 完整地址字符串
+            if (matched == null && !string.IsNullOrEmpty(addressRaw))
             {
                 matched = signals.FirstOrDefault(s =>
                     string.Equals(DeviceSignalMapper.BuildSiemensAddressRaw(s), addressRaw, StringComparison.OrdinalIgnoreCase));
             }
+
+            // 3) 区+字节(+DB/+位/+数据类型) —— 多候选时打分，避免 Bool 报工位撞上同 StartByte 的 Int
             if (matched == null)
             {
-                matched = signals.FirstOrDefault(s =>
-                {
-                    var at = (s.AddressType ?? "").Trim().ToUpperInvariant();
-                    if (at != type) return false;
-                    if (s.StartByte != startByte) return false;
-                    if (type == "DB" && (s.DbNumber ?? 1) != (dbNumber ?? s.DbNumber ?? 1)) return false;
-                    if (string.Equals(s.DataType, "Bool", StringComparison.OrdinalIgnoreCase)
-                        && bit.HasValue && s.Bit.HasValue && s.Bit != bit)
-                        return false;
-                    return true;
-                });
+                var wantDataType = dataType;
+                matched = signals
+                    .Select(s =>
+                    {
+                        var at = (s.AddressType ?? "").Trim().ToUpperInvariant();
+                        if (at != type) return (s, score: -1);
+                        if (s.StartByte != startByte) return (s, score: -1);
+                        if (type == "DB" && (s.DbNumber ?? 1) != (dbNumber ?? s.DbNumber ?? 1))
+                            return (s, score: -1);
+
+                        var score = 0;
+                        if (!string.IsNullOrWhiteSpace(wantDataType)
+                            && string.Equals(s.DataType, wantDataType, StringComparison.OrdinalIgnoreCase))
+                            score += 10;
+                        else if (!string.IsNullOrWhiteSpace(wantDataType)
+                                 && !string.IsNullOrWhiteSpace(s.DataType)
+                                 && !string.Equals(s.DataType, wantDataType, StringComparison.OrdinalIgnoreCase))
+                            return (s, score: -1); // 请求已带数据类型则拒绝跨类型误配
+
+                        if (bit.HasValue && s.Bit.HasValue)
+                        {
+                            if (s.Bit.Value == bit.Value) score += 5;
+                            else if (string.Equals(s.DataType, "Bool", StringComparison.OrdinalIgnoreCase))
+                                return (s, score: -1);
+                        }
+                        else if (bit.HasValue
+                                 && string.Equals(s.DataType, "Bool", StringComparison.OrdinalIgnoreCase)
+                                 && !s.Bit.HasValue)
+                        {
+                            // 信号未配位号，弱匹配
+                            score += 1;
+                        }
+
+                        return (s, score);
+                    })
+                    .Where(x => x.score >= 0)
+                    .OrderByDescending(x => x.score)
+                    .Select(x => x.s)
+                    .FirstOrDefault();
             }
 
             if (requireConfigured && matched == null)
@@ -641,7 +761,8 @@ namespace FanucDataCollector.Services.Write
                 AddressRaw = addressRaw!,
                 DataType = dataType!,
                 Length = length,
-                Value = value
+                Value = value,
+                SignalName = matched?.SignalName
             };
         }
 
@@ -695,15 +816,26 @@ namespace FanucDataCollector.Services.Write
             List<RobotWriteItemResultDto> results,
             double elapsedMs)
         {
+            // 设备心跳每秒写一次：Information 审计会把磁盘/日志拖垮，仅 Debug；失败仍限频 Warning
+            var isHeartbeat = IsLightweightHeartbeat(request);
             foreach (var r in results)
             {
                 if (r.Success)
                 {
-                    _logger.LogInformation(
-                        "【机器人写入审计】OK Device={Device} Type={Type} Addr={Addr} Tag={Tag} Operator={Operator} Reason={Reason} ElapsedMs={Elapsed}",
-                        deviceName, r.AddressType, r.Address, r.ClientTag, request.Operator, request.Reason, elapsedMs);
+                    if (isHeartbeat)
+                    {
+                        _logger.LogDebug(
+                            "【机器人写入审计】OK Device={Device} Type={Type} Addr={Addr} Tag={Tag} Operator={Operator} Reason={Reason} ElapsedMs={Elapsed}",
+                            deviceName, r.AddressType, r.Address, r.ClientTag, request.Operator, request.Reason, elapsedMs);
+                    }
+                    else
+                    {
+                        _logger.LogInformation(
+                            "【机器人写入审计】OK Device={Device} Type={Type} Addr={Addr} Tag={Tag} Operator={Operator} Reason={Reason} ElapsedMs={Elapsed}",
+                            deviceName, r.AddressType, r.Address, r.ClientTag, request.Operator, request.Reason, elapsedMs);
+                    }
                 }
-                else
+                else if (!isHeartbeat)
                 {
                     _logger.LogWarning(
                         "【机器人写入审计】FAIL Device={Device} Type={Type} Addr={Addr} Tag={Tag} Operator={Operator} Reason={Reason} Msg={Msg}",
@@ -711,6 +843,17 @@ namespace FanucDataCollector.Services.Write
                 }
             }
         }
+
+        private static readonly IReadOnlyDictionary<(string Type, int Addr), FanucSignalConfig> EmptyFanucSignals =
+            new Dictionary<(string, int), FanucSignalConfig>();
+
+        private static readonly IReadOnlyList<SiemensSignalConfig> EmptySiemensSignals =
+            Array.Empty<SiemensSignalConfig>();
+
+        /// <summary>心跳写入：已解析地址，勿每次打全量信号表与 Information 审计。</summary>
+        private static bool IsLightweightHeartbeat(RobotWriteBatchRequest request)
+            => string.Equals(request.Operator, "device_heartbeat", StringComparison.OrdinalIgnoreCase)
+               && request.AllowUnconfiguredAddresses;
 
         private async Task<DeviceConfigDto?> LoadDeviceAsync(string deviceName, CancellationToken ct)
         {

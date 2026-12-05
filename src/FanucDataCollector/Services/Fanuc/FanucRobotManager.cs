@@ -15,6 +15,8 @@ namespace FanucDataCollector.Services.Fanuc
     {
         private readonly ILogger<FanucRobotManager> _logger;
         private readonly ConcurrentDictionary<string, FanucCommunication> _robots = new();
+        /// <summary>心跳专用连接（独立 STA 队列，不与采集读写抢同一队列）。</summary>
+        private readonly ConcurrentDictionary<string, FanucCommunication> _heartbeatRobots = new();
         private readonly IConfiguration _configuration;   // 新增
         private readonly ILogger<FanucCommunication> _communicationLogger;
 
@@ -42,12 +44,31 @@ namespace FanucDataCollector.Services.Fanuc
             });
         }
 
+        /// <summary>心跳专用第二连接（独立 STA 线程/队列）。</summary>
+        public FanucCommunication GetOrCreateHeartbeat(FanucConfig config)
+        {
+            return _heartbeatRobots.GetOrAdd(config.DeviceName, _ =>
+            {
+                var communication = new FanucCommunication(
+                    _communicationLogger,
+                    _configuration);
+                _logger.LogInformation("已创建机器人心跳通道 → {DeviceName} ({IP})", config.DeviceName, config.Ip);
+                return communication;
+            });
+        }
+
         /// <summary>
         /// 获取指定机器人的通信对象
         /// </summary>
         public FanucCommunication? Get(string deviceName)
         {
             _robots.TryGetValue(deviceName, out var communication);
+            return communication;
+        }
+
+        public FanucCommunication? GetHeartbeat(string deviceName)
+        {
+            _heartbeatRobots.TryGetValue(deviceName, out var communication);
             return communication;
         }
 
@@ -76,6 +97,21 @@ namespace FanucDataCollector.Services.Fanuc
             return connected;
         }
 
+        public async Task<bool> EnsureHeartbeatConnectedAsync(FanucConfig config)
+        {
+            var communication = GetOrCreateHeartbeat(config);
+            if (communication.IsConnected)
+                return true;
+
+            _logger.LogInformation("正在连接机器人心跳通道 → {DeviceName} ({IP})", config.DeviceName, config.Ip);
+            var connected = await communication.ConnectAsync(config.Ip);
+            if (connected)
+                _logger.LogInformation("机器人心跳通道连接成功 → {DeviceName}", config.DeviceName);
+            else
+                _logger.LogWarning("机器人心跳通道连接失败 → {DeviceName} ({IP})", config.DeviceName, config.Ip);
+            return connected;
+        }
+
         /// <summary>
         /// 断开指定机器人连接并移除缓存
         /// </summary>
@@ -100,6 +136,25 @@ namespace FanucDataCollector.Services.Fanuc
             }
         }
 
+        public void DisconnectHeartbeat(string deviceName)
+        {
+            if (string.IsNullOrWhiteSpace(deviceName))
+                return;
+
+            if (_heartbeatRobots.TryRemove(deviceName, out var communication))
+            {
+                try
+                {
+                    communication.Disconnect();
+                    communication.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "断开机器人心跳通道时异常 → {DeviceName}", deviceName);
+                }
+            }
+        }
+
         /// <summary>
         /// 断开所有机器人连接
         /// </summary>
@@ -118,7 +173,21 @@ namespace FanucDataCollector.Services.Fanuc
                 }
             }
             _robots.Clear();
-            _logger.LogInformation("已断开所有机器人连接");
+
+            foreach (var kv in _heartbeatRobots)
+            {
+                try
+                {
+                    kv.Value.Disconnect();
+                    kv.Value.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "断开机器人心跳通道时异常 → {DeviceName}", kv.Key);
+                }
+            }
+            _heartbeatRobots.Clear();
+            _logger.LogInformation("已断开所有机器人连接（含心跳通道）");
         }
     }
 }

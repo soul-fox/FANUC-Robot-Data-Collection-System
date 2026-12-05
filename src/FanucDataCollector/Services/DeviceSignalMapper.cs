@@ -25,6 +25,9 @@ namespace FanucDataCollector.Services
                 if (string.Equals(dt, "Bool", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(dt, "Boolean", StringComparison.OrdinalIgnoreCase))
                     return $"DB{db}.DBX{s.StartByte}.{s.Bit ?? 0}";
+                if (string.Equals(dt, "LReal", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(dt, "Double", StringComparison.OrdinalIgnoreCase))
+                    return $"DB{db}.DBD{s.StartByte} (LReal)";
                 if (string.Equals(dt, "Real", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(dt, "Float", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(dt, "DInt", StringComparison.OrdinalIgnoreCase)
@@ -33,6 +36,7 @@ namespace FanucDataCollector.Services
                     return $"DB{db}.DBD{s.StartByte}";
                 if (string.Equals(dt, "Byte", StringComparison.OrdinalIgnoreCase))
                     return $"DB{db}.DBB{s.StartByte}";
+                // Int / UInt / Word
                 return $"DB{db}.DBW{s.StartByte}";
             }
             if (isString)

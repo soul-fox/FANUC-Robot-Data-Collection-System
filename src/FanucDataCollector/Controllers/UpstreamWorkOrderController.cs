@@ -1,4 +1,5 @@
 using FanucDataCollector.Controllers.Models;
+using FanucDataCollector.Helpers;
 using FanucDataCollector.Options;
 using FanucDataCollector.Services.Upstream;
 using FanucDataCollector.Services.WorkIntake;
@@ -18,6 +19,7 @@ namespace FanucDataCollector.Controllers
         private readonly IWorkOrderReceiveService _receive;
         private readonly IWorkOrderImportMappingService _mapping;
         private readonly IWorkIntakeService _intake;
+        private readonly IWorkOrderQueueCleanupService _queueCleanup;
         private readonly ModulesOptions _modules;
         private readonly ILogger<UpstreamWorkOrderController> _logger;
 
@@ -25,12 +27,14 @@ namespace FanucDataCollector.Controllers
             IWorkOrderReceiveService receive,
             IWorkOrderImportMappingService mapping,
             IWorkIntakeService intake,
+            IWorkOrderQueueCleanupService queueCleanup,
             IOptions<ModulesOptions> modules,
             ILogger<UpstreamWorkOrderController> logger)
         {
             _receive = receive;
             _mapping = mapping;
             _intake = intake;
+            _queueCleanup = queueCleanup;
             _modules = modules.Value;
             _logger = logger;
         }
@@ -50,7 +54,8 @@ namespace FanucDataCollector.Controllers
             catch (Exception ex)
             {
                 _logger.LogError(ex, "上游收单失败");
-                return StatusCode(500, ApiResponse.Fail(ex.Message, ErrorCodes.InternalError));
+                return StatusCode(500, ApiResponse.Fail(
+                    WorkOrderReceiveService.FormatSaveError(ex), ErrorCodes.InternalError));
             }
         }
 
@@ -86,11 +91,18 @@ namespace FanucDataCollector.Controllers
                         Items = mappedItems
                     }, ct);
 
+                    var batchMsg = $"批次 {batch.BatchId}: 成功 {batch.Succeeded}/{batch.Total}";
+                    if (batch.Failed == 0)
+                    {
+                        var cleared = await TryClearAfterMappedAsync(req.ProfileId, batch.Results, req.Operator, ct);
+                        if (cleared > 0) batchMsg += $"；已作废未开工 {cleared} 条";
+                    }
+
                     return Ok(new
                     {
                         success = batch.Failed == 0,
                         data = batch,
-                        message = $"批次 {batch.BatchId}: 成功 {batch.Succeeded}/{batch.Total}"
+                        message = batchMsg
                     });
                 }
 
@@ -102,11 +114,17 @@ namespace FanucDataCollector.Controllers
                 if (req.UpdateIfExists.HasValue) mapped.UpdateIfExists = req.UpdateIfExists.Value;
 
                 var result = await _receive.ReceiveAsync(mapped, ct);
+                var singleMsg = result.Message;
+                if (result.Success)
+                {
+                    var cleared = await TryClearAfterMappedAsync(req.ProfileId, new[] { result }, req.Operator, ct);
+                    if (cleared > 0) singleMsg += $"；已作废未开工 {cleared} 条";
+                }
                 return Ok(new
                 {
                     success = result.Success,
                     data = new { mapped, result },
-                    message = result.Message
+                    message = singleMsg
                 });
             }
             catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
@@ -116,7 +134,8 @@ namespace FanucDataCollector.Controllers
             catch (Exception ex)
             {
                 _logger.LogError(ex, "映射收单失败");
-                return StatusCode(500, ApiResponse.Fail(ex.Message, ErrorCodes.InternalError));
+                return StatusCode(500, ApiResponse.Fail(
+                    WorkOrderReceiveService.FormatSaveError(ex), ErrorCodes.InternalError));
             }
         }
 
@@ -166,11 +185,18 @@ namespace FanucDataCollector.Controllers
                     Items = mappedItems
                 }, ct);
 
+                var batchMsg = $"批次 {batch.BatchId}: 成功 {batch.Succeeded}/{batch.Total}";
+                if (batch.Failed == 0)
+                {
+                    var cleared = await TryClearAfterMappedAsync(req.ProfileId, batch.Results, req.Operator, ct);
+                    if (cleared > 0) batchMsg += $"；已作废未开工 {cleared} 条";
+                }
+
                 return Ok(new
                 {
                     success = batch.Failed == 0,
                     data = batch,
-                    message = $"批次 {batch.BatchId}: 成功 {batch.Succeeded}/{batch.Total}"
+                    message = batchMsg
                 });
             }
             catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
@@ -180,7 +206,8 @@ namespace FanucDataCollector.Controllers
             catch (Exception ex)
             {
                 _logger.LogError(ex, "映射批量收单失败");
-                return StatusCode(500, ApiResponse.Fail(ex.Message, ErrorCodes.InternalError));
+                return StatusCode(500, ApiResponse.Fail(
+                    WorkOrderReceiveService.FormatSaveError(ex), ErrorCodes.InternalError));
             }
         }
 
@@ -204,11 +231,21 @@ namespace FanucDataCollector.Controllers
                     UpdateIfExists = req.UpdateIfExists,
                     RawValue = req.RawValue
                 }, ct);
+                var msg = result.Message;
+                if (result.Success && result.Receive?.WorkOrderId is > 0)
+                {
+                    var cleared = await _intake.ClearUnstartedIfConfiguredAsync(
+                        req.IntakeProfileId,
+                        new[] { result.Receive.WorkOrderId.Value },
+                        req.Operator,
+                        ct);
+                    if (cleared > 0) msg += $"；已作废未开工 {cleared} 条";
+                }
                 return Ok(new
                 {
                     success = result.Success,
                     data = result,
-                    message = result.Message
+                    message = msg
                 });
             }
             catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
@@ -251,11 +288,24 @@ namespace FanucDataCollector.Controllers
                     else fail++;
                 }
 
+                var msg = $"入口批次：成功 {ok}/{results.Count}";
+                if (fail == 0)
+                {
+                    var keepIds = results
+                        .Where(r => r.Success && r.Receive?.WorkOrderId is > 0)
+                        .Select(r => r.Receive!.WorkOrderId!.Value)
+                        .Distinct()
+                        .ToList();
+                    var cleared = await _intake.ClearUnstartedIfConfiguredAsync(
+                        req.IntakeProfileId, keepIds, req.Operator, ct);
+                    if (cleared > 0) msg += $"；已作废未开工 {cleared} 条";
+                }
+
                 return Ok(new
                 {
                     success = fail == 0,
                     data = new { total = results.Count, succeeded = ok, failed = fail, results },
-                    message = $"入口批次：成功 {ok}/{results.Count}"
+                    message = msg
                 });
             }
             catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
@@ -301,7 +351,38 @@ namespace FanucDataCollector.Controllers
                 return StatusCode(403, ApiResponse.Fail("Upstream/WorkOrder 模块未启用", ErrorCodes.ModuleDisabled));
 
             var (total, items) = await _receive.ListLogsAsync(limit, offset, ct);
+            foreach (var log in items)
+                log.CreatedAt = DateTimeUtc.AssumeUtc(log.CreatedAt);
             return Ok(new { success = true, data = new { total, items }, message = "ok" });
+        }
+
+        /// <summary>仅映射路径：整批成功且映射开启 ClearUnstartedOnReceive 时作废同范围未开工。</summary>
+        private async Task<int> TryClearAfterMappedAsync(
+            long profileId,
+            IEnumerable<WorkOrderReceiveResult> results,
+            string? @operator,
+            CancellationToken ct)
+        {
+            var profile = await _mapping.GetAsync(profileId, ct);
+            if (profile == null || !profile.ClearUnstartedOnReceive)
+                return 0;
+
+            var keepIds = results
+                .Where(r => r.Success && r.WorkOrderId is > 0)
+                .Select(r => r.WorkOrderId!.Value)
+                .Distinct()
+                .ToList();
+            if (keepIds.Count == 0)
+                return 0;
+
+            // 映射配置无产线/工位字段：按本批保留工单的产线/工位分组清理
+            return await _queueCleanup.CancelUnstartedAsync(
+                productionLineId: null,
+                stationId: null,
+                keepWorkOrderIds: keepIds,
+                @operator: @operator,
+                reason: $"import_mapping:{profileId}",
+                ct);
         }
     }
 }

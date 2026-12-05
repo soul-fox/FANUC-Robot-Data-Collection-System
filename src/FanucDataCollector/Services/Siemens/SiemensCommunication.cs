@@ -350,6 +350,12 @@ namespace FanucDataCollector.Services.Siemens
                 item.VarType = VarType.Bit;
                 item.BitAdr = (byte)Math.Clamp(signal.Bit ?? 0, 0, 7);
             }
+            else if (string.Equals(dt, "LReal", StringComparison.OrdinalIgnoreCase)
+                     || string.Equals(dt, "Double", StringComparison.OrdinalIgnoreCase))
+            {
+                // 64-bit IEEE；起始字节建议按 PLC 对齐（通常偶对齐/8 字节边界）
+                item.VarType = VarType.LReal;
+            }
             else if (string.Equals(dt, "Real", StringComparison.OrdinalIgnoreCase)
                      || string.Equals(dt, "Float", StringComparison.OrdinalIgnoreCase))
             {
@@ -469,6 +475,16 @@ namespace FanucDataCollector.Services.Siemens
                 return Convert.ToInt32(raw, CultureInfo.InvariantCulture) != 0;
             }
 
+            if (string.Equals(dt, "LReal", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(dt, "Double", StringComparison.OrdinalIgnoreCase))
+            {
+                if (raw is double ld) return ld;
+                if (raw is float lf) return (double)lf;
+                if (raw is ulong ul) return BitConverter.Int64BitsToDouble(unchecked((long)ul));
+                if (raw is long ll) return BitConverter.Int64BitsToDouble(ll);
+                return Convert.ToDouble(raw, CultureInfo.InvariantCulture);
+            }
+
             if (string.Equals(dt, "Real", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(dt, "Float", StringComparison.OrdinalIgnoreCase))
             {
@@ -527,6 +543,10 @@ namespace FanucDataCollector.Services.Siemens
                 return Convert.ToDouble(value, CultureInfo.InvariantCulture) != 0;
             }
 
+            if (string.Equals(dt, "LReal", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(dt, "Double", StringComparison.OrdinalIgnoreCase))
+                return Convert.ToDouble(value, CultureInfo.InvariantCulture);
+
             if (string.Equals(dt, "Real", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(dt, "Float", StringComparison.OrdinalIgnoreCase))
                 return Convert.ToSingle(value, CultureInfo.InvariantCulture);
@@ -549,10 +569,12 @@ namespace FanucDataCollector.Services.Siemens
         }
     }
 
-    /// <summary>多台西门子 PLC 连接池。</summary>
+    /// <summary>多台西门子 PLC 连接池（采集连接与心跳连接分离，互不抢同一 _sync）。</summary>
     public sealed class SiemensPlcManager
     {
         private readonly ConcurrentDictionary<string, SiemensCommunication> _map =
+            new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, SiemensCommunication> _heartbeatMap =
             new(StringComparer.OrdinalIgnoreCase);
         private readonly ILoggerFactory _loggerFactory;
         private readonly ILogger<SiemensPlcManager> _logger;
@@ -575,15 +597,41 @@ namespace FanucDataCollector.Services.Siemens
             });
         }
 
+        /// <summary>心跳专用第二连接，与采集连接隔离。</summary>
+        public SiemensCommunication GetOrCreateHeartbeat(SiemensConfig config)
+        {
+            return _heartbeatMap.GetOrAdd(config.DeviceName, _ =>
+            {
+                var comm = new SiemensCommunication(
+                    _loggerFactory.CreateLogger<SiemensCommunication>());
+                comm.BindConfig(config);
+                _logger.LogInformation("已创建西门子心跳通道 → {Device} ({Ip})", config.DeviceName, config.Ip);
+                return comm;
+            });
+        }
+
         public SiemensCommunication? Get(string deviceName)
         {
             _map.TryGetValue(deviceName, out var c);
             return c;
         }
 
+        public SiemensCommunication? GetHeartbeat(string deviceName)
+        {
+            _heartbeatMap.TryGetValue(deviceName, out var c);
+            return c;
+        }
+
         public async Task<bool> EnsureConnectedAsync(SiemensConfig config)
         {
             var comm = GetOrCreate(config);
+            if (comm.IsConnected) return true;
+            return await comm.ConnectAsync(config).ConfigureAwait(false);
+        }
+
+        public async Task<bool> EnsureHeartbeatConnectedAsync(SiemensConfig config)
+        {
+            var comm = GetOrCreateHeartbeat(config);
             if (comm.IsConnected) return true;
             return await comm.ConnectAsync(config).ConfigureAwait(false);
         }
@@ -601,6 +649,19 @@ namespace FanucDataCollector.Services.Siemens
             }
         }
 
+        public void DisconnectHeartbeat(string deviceName)
+        {
+            if (string.IsNullOrWhiteSpace(deviceName)) return;
+            if (_heartbeatMap.TryRemove(deviceName, out var comm))
+            {
+                try { comm.Dispose(); }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "断开西门子心跳通道时异常 → {Device}", deviceName);
+                }
+            }
+        }
+
         public void DisconnectAll()
         {
             foreach (var kv in _map)
@@ -608,6 +669,11 @@ namespace FanucDataCollector.Services.Siemens
                 try { kv.Value.Dispose(); } catch { /* ignore */ }
             }
             _map.Clear();
+            foreach (var kv in _heartbeatMap)
+            {
+                try { kv.Value.Dispose(); } catch { /* ignore */ }
+            }
+            _heartbeatMap.Clear();
         }
     }
 }

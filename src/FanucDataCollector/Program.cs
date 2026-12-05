@@ -1,7 +1,9 @@
 ﻿using FanucDataCollector.Data;
+using FanucDataCollector.Hosting;
 using FanucDataCollector.Options;
 using FanucDataCollector.Services;
 using FanucDataCollector.Services.Events;
+using FanucDataCollector.Services.Events.ActionFlows;
 using FanucDataCollector.Services.Events.Actions;
 using FanucDataCollector.Services.Events.Actions.Handlers;
 using FanucDataCollector.Services.Fanuc;
@@ -22,6 +24,7 @@ using FanucDataCollector.Services.SubFrontendNs;
 using FanucDataCollector.Services.BigScreenNs;
 using FanucDataCollector.Services.Files;
 using FanucDataCollector.Services.Upstream;
+using FanucDataCollector.Services.AdminAuth;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -38,6 +41,22 @@ namespace FanucDataCollector
             // 使用WebApplication.CreateBuilder创建应用程序构建器
             var builder = WebApplication.CreateBuilder(args);
 
+            // Windows 服务：对接 SCM 生命周期，并把工作目录设为 BaseDirectory（Serilog 相对路径才稳）。
+            // 控制台 / dotnet run 下为无操作，不影响现有开发调试。
+            builder.Host.UseWindowsService();
+
+            // 关键 BackgroundService（Worker/采集/队列等）未捕获异常时：停止整个宿主。
+            // 不要配 Ignore（假活）+ 全局 Environment.Exit(1)（误杀）这一对矛盾策略；
+            // 停机后由 Windows 服务 failure 策略 / 看门狗拉起即可。
+            builder.Services.Configure<HostOptions>(options =>
+            {
+                options.BackgroundServiceExceptionBehavior =
+                    BackgroundServiceExceptionBehavior.StopHost;
+            });
+
+            // StopHost 时 RunAsync 往往正常返回且默认 ExitCode=0，SCM failure 不触发；
+            // 用 Host 故障日志把 ExitCode 标为 1（正常停机不会打该日志）。
+            builder.Logging.AddProvider(new BackgroundServiceFaultExitCodeLoggerProvider());
 
             // ==================== Serilog 配置 ====================
             // 从 appsettings.json 读取 Serilog 配置
@@ -99,11 +118,13 @@ namespace FanucDataCollector
                     builder.Services.AddSingleton(influxClient);   // 注册为 Singleton，供查询使用
                     builder.Services.AddSingleton(influxOptions);  //把InfluxDBOptions注册为单例，供其他服务使用
 
+                    builder.Services.AddHostedService<InfluxDbRetentionEnsureService>();
                     builder.Services.AddHostedService<InfluxDbCleanupService>();
                 }
 
-                // 注册时序数据写入：底层同步写 + 异步队列装饰，采集环不阻塞在 Influx
+                // 注册时序数据写入：底层写 + 异步队列（失败重入队/熔断降采样）+ 本地 spool 回灌
                 builder.Services.AddSingleton<InfluxDbWriter>();
+                builder.Services.AddSingleton<InfluxWriteSpool>();
                 builder.Services.AddSingleton<QueuedTimeSeriesWriter>();
                 builder.Services.AddSingleton<ITimeSeriesWriter>(sp => sp.GetRequiredService<QueuedTimeSeriesWriter>());
                 builder.Services.AddHostedService(sp => sp.GetRequiredService<QueuedTimeSeriesWriter>());
@@ -162,6 +183,12 @@ namespace FanucDataCollector
                 builder.Services.Configure<RobotWriteOptions>(
                     builder.Configuration.GetSection(RobotWriteOptions.SectionName));
                 builder.Services.AddSingleton<IRobotWriteService, RobotWriteService>();
+
+                // 工艺表/分段库：期望侧为空/0/9999 等占位则跳过该条件；实际侧 null/空不整列放行
+                var matchPlaceholders = builder.Configuration
+                    .GetSection("MatchIgnore:Placeholders")
+                    .Get<string[]>();
+                FanucDataCollector.Services.Sheets.MatchPlaceholder.Configure(matchPlaceholders);
                 // ================================================================
 
                 // ==================== 可选模块开关（阶段 0） ====================
@@ -180,22 +207,35 @@ namespace FanucDataCollector
                 builder.Services.AddScoped<IWorkOrderReceiveService, WorkOrderReceiveService>();
                 builder.Services.AddScoped<IWorkOrderPlanService, WorkOrderPlanService>();
                 builder.Services.AddScoped<IWorkOrderImportMappingService, WorkOrderImportMappingService>();
+                builder.Services.AddScoped<IWorkOrderQueueCleanupService, WorkOrderQueueCleanupService>();
                 builder.Services.AddScoped<IProductMatchService, ProductMatchService>();
                 builder.Services.AddScoped<IWorkIntakeService, WorkIntakeService>();
+
+                // 总后台登录（默认 EnforceAllApi=false，不影响线边/大屏/上游）
+                builder.Services.Configure<AdminAuthOptions>(builder.Configuration.GetSection(AdminAuthOptions.SectionName));
+                builder.Services.AddScoped<IAdminAuthService, AdminAuthService>();
                 builder.Services.AddHttpClient("WorkIntakePull", client =>
                 {
                     client.Timeout = TimeSpan.FromSeconds(60);
                 });
                 builder.Services.AddHostedService<WorkOrderPullHostedService>();
+                builder.Services.AddSingleton<DeviceHeartbeatChannelService>();
+                builder.Services.AddHostedService<DeviceHeartbeatHostedService>();
 
                 // 规则联动：Dispatcher + 可插拔 Handlers（新模块只注册 Handler）
                 builder.Services.AddSingleton<ITriggerActionHandler, UpdateEntityActionHandler>();
                 builder.Services.AddSingleton<ITriggerActionHandler, NotifyUiActionHandler>();
                 builder.Services.AddSingleton<ITriggerActionHandler, WriteSignalActionHandler>();
+                builder.Services.AddSingleton<ITriggerActionHandler, WriteSignalRangeActionHandler>();
                 builder.Services.AddSingleton<ITriggerActionHandler, WriteWorkOrderInfoActionHandler>();
+                builder.Services.AddSingleton<ITriggerActionHandler, WriteContextToDeviceActionHandler>();
                 builder.Services.AddSingleton<ITriggerActionHandler, ReadSignalsActionHandler>();
                 builder.Services.AddSingleton<ITriggerActionHandler, ComposeMatchAttributesActionHandler>();
                 builder.Services.AddSingleton<ITriggerActionHandler, LookupEnrichActionHandler>();
+                builder.Services.AddSingleton<ITriggerActionHandler, StringSplitActionHandler>();
+                builder.Services.AddSingleton<HttpNotifyActionQueue>();
+                builder.Services.AddHostedService(sp => sp.GetRequiredService<HttpNotifyActionQueue>());
+                builder.Services.AddSingleton<ITriggerActionHandler, HttpNotifyUpstreamActionHandler>();
                 builder.Services.AddSingleton<ITriggerActionHandler, RaiseAlarmActionHandler>();
                 builder.Services.AddSingleton<ITriggerActionHandler, DownloadProcessSheetActionHandler>();
                 builder.Services.AddSingleton<ITriggerActionHandler, CollectSegmentGapsActionHandler>();
@@ -205,11 +245,18 @@ namespace FanucDataCollector
                 builder.Services.AddSingleton<ITriggerActionHandler, ReportWorkActionHandler>();
                 builder.Services.AddSingleton<ITriggerActionHandler, ResolveWorkIntakeActionHandler>();
                 builder.Services.AddSingleton<ITriggerRuleActionExecutor, TriggerActionDispatcher>();
+                builder.Services.AddSingleton<IActionFlowExecutor, ActionFlowExecutor>();
+                builder.Services.AddSingleton<FanucDataCollector.Services.Events.Attributes.IStagedFilterStore,
+                    FanucDataCollector.Services.Events.Attributes.StagedFilterStore>();
+                builder.Services.AddScoped<IActionFlowService, ActionFlowService>();
                 // ================================================================
 
                 // ==================== 阶段2：工艺配方与下发 ====================
                 builder.Services.AddScoped<IRecipeManagementService, RecipeManagementService>();
                 builder.Services.AddScoped<IRecipeDownloadService, RecipeDownloadService>();
+                builder.Services.AddMemoryCache();
+                builder.Services.AddSingleton<FanucDataCollector.Services.Caching.IProcessDataMatchCache,
+                    FanucDataCollector.Services.Caching.ProcessDataMatchCache>();
                 builder.Services.AddScoped<IProcessSheetService, ProcessSheetService>();
                 builder.Services.AddScoped<ISegmentProcessService, SegmentProcessService>();
                 builder.Services.AddScoped<ILookupTableService, LookupTableService>();
@@ -256,14 +303,35 @@ namespace FanucDataCollector
                 builder.Services.AddHostedService<Worker>();
 
                 var host = builder.Build();
-
-                // ==================== 启动事件触发引擎 ====================
-                var triggerEngine = host.Services.GetRequiredService<EventTriggerEngine>();
                 var lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
-                _ = triggerEngine.StartAsync(lifetime.ApplicationStopping);
+
+                // ==================== 等待 MySQL 就绪（开机慢几秒不至于 fail-fast 整站退出）====================
+                await WaitForDatabaseReadyAsync(
+                        host.Services,
+                        lifetime.ApplicationStopping,
+                        TimeSpan.FromSeconds(60))
+                    .ConfigureAwait(false);
+
+                // ==================== 启动事件触发引擎（fail-fast）====================
+                var triggerEngine = host.Services.GetRequiredService<EventTriggerEngine>();
+                try
+                {
+                    // 必须 await 启动阶段（加载规则/恢复会话）；失败则整站不进入 Run
+                    await triggerEngine.StartAsync(lifetime.ApplicationStopping).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Log.Fatal(
+                        ex,
+                        "事件触发引擎启动失败（Status={Status}，LastError={LastError}），fail-fast 退出",
+                        triggerEngine.Status,
+                        triggerEngine.LastError);
+                    Environment.ExitCode = 1;
+                    throw;
+                }
 
                 //注册停止时的清理逻辑
-                lifetime.ApplicationStopping.Register(async () =>
+                lifetime.ApplicationStopping.Register(() =>
                 {
                     Log.Warning("应用程序正在停止，触发事件引擎清理...");
                     // 同步等待（Register 只接受 Action，不接受 Func<Task>）
@@ -281,6 +349,7 @@ namespace FanucDataCollector
 
                 host.UseRouting();
                 host.UseMiddleware<FanucDataCollector.Middleware.UpstreamApiKeyMiddleware>();
+                host.UseMiddleware<FanucDataCollector.Middleware.AdminAuthMiddleware>();
 
                 // 本地媒体文件（点检示意图等）
                 var fileStorageOpt = host.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<FileStorageOptions>>().Value;
@@ -304,11 +373,69 @@ namespace FanucDataCollector
             catch (Exception ex)
             {
                 Log.Fatal(ex, "服务发生致命错误并终止");
+                // 设置退出码供服务管理器/看门狗重启；勿在此处 Environment.Exit(1)，
+                // 否则会跳过 finally 里的日志刷盘与优雅清理。
+                Environment.ExitCode = 1;
             }
             finally
             {
                 Log.CloseAndFlush(); // 确保日志全部写入
             }
+        }
+
+        /// <summary>
+        /// 开机时 MySQL/依赖服务可能晚几秒就绪；在触发引擎 fail-fast 之前重试探测。
+        /// </summary>
+        private static async Task WaitForDatabaseReadyAsync(
+            IServiceProvider services,
+            CancellationToken cancellationToken,
+            TimeSpan timeout)
+        {
+            var deadline = DateTime.UtcNow + timeout;
+            Exception? last = null;
+            var attempt = 0;
+
+            Log.Information("等待 MySQL 就绪（最长 {Seconds}s）…", timeout.TotalSeconds);
+
+            while (DateTime.UtcNow < deadline)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                attempt++;
+                try
+                {
+                    using var scope = services.CreateScope();
+                    var db = scope.ServiceProvider.GetRequiredService<DeviceCollectionDbContext>();
+                    if (await db.Database.CanConnectAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        Log.Information("MySQL 已就绪（第 {Attempt} 次探测）", attempt);
+                        return;
+                    }
+
+                    last = new InvalidOperationException("Database.CanConnectAsync 返回 false");
+                    Log.Warning("MySQL 尚未可连接（第 {Attempt} 次），2s 后重试", attempt);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    last = ex;
+                    Log.Warning(ex, "等待 MySQL 就绪失败（第 {Attempt} 次），2s 后重试", attempt);
+                }
+
+                var remain = deadline - DateTime.UtcNow;
+                if (remain <= TimeSpan.Zero)
+                    break;
+
+                var delay = remain < TimeSpan.FromSeconds(2) ? remain : TimeSpan.FromSeconds(2);
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            }
+
+            throw new TimeoutException(
+                $"等待 MySQL 就绪超时（{timeout.TotalSeconds:0}s，共探测 {attempt} 次）。" +
+                "请确认数据库已启动，或配置 Windows 服务依赖（sc config depend=）。",
+                last);
         }
     }
 }

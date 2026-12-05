@@ -4,6 +4,7 @@ using FanucDataCollector.Options;
 using FanucDataCollector.Options.Fanuc;
 using FanucDataCollector.Options.Siemens;
 using FanucDataCollector.Services;
+using FanucDataCollector.Services.Common;
 using FanucDataCollector.Services.Events;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -20,17 +21,20 @@ namespace FanucDataCollector.Controllers
         private readonly DeviceCollectionDbContext _dbContext;
         private readonly EventTriggerEngine _eventTriggerEngine;
         private readonly DeviceCollectionOrchestrator _collectionOrchestrator;
+        private readonly IMySqlAutoIncrementReseedService _reseed;
         private readonly ILogger<ConfigController> _logger;
 
         public ConfigController(
             DeviceCollectionDbContext dbContext,
             EventTriggerEngine eventTriggerEngine,
             DeviceCollectionOrchestrator collectionOrchestrator,
+            IMySqlAutoIncrementReseedService reseed,
             ILogger<ConfigController> logger)
         {
             _dbContext = dbContext;
             _eventTriggerEngine = eventTriggerEngine;
             _collectionOrchestrator = collectionOrchestrator;
+            _reseed = reseed;
             _logger = logger;
         }
 
@@ -78,6 +82,12 @@ namespace FanucDataCollector.Controllers
                     d.Port,
                     d.Rack,
                     d.Slot,
+                    d.HeartbeatEnable,
+                    d.HeartbeatIntervalMs,
+                    d.HeartbeatSignalConfigId,
+                    d.HeartbeatMode,
+                    d.HeartbeatValue,
+                    d.HeartbeatValueAlt,
                     isCollecting = running.Contains(d.DeviceName)
                 }).ToList();
 
@@ -156,6 +166,7 @@ namespace FanucDataCollector.Controllers
                     });
                 }
 
+                NormalizeHeartbeatFields(device);
                 await _dbContext.DeviceConfigs.AddAsync(device);
                 await _dbContext.SaveChangesAsync();
 
@@ -218,6 +229,13 @@ namespace FanucDataCollector.Controllers
                 existing.Port = device.Port;
                 existing.Rack = device.Rack;
                 existing.Slot = device.Slot;
+                existing.HeartbeatEnable = device.HeartbeatEnable;
+                existing.HeartbeatIntervalMs = device.HeartbeatIntervalMs;
+                existing.HeartbeatSignalConfigId = device.HeartbeatSignalConfigId;
+                existing.HeartbeatMode = device.HeartbeatMode;
+                existing.HeartbeatValue = device.HeartbeatValue;
+                existing.HeartbeatValueAlt = device.HeartbeatValueAlt;
+                NormalizeHeartbeatFields(existing);
 
                 await _dbContext.SaveChangesAsync();
 
@@ -449,7 +467,9 @@ namespace FanucDataCollector.Controllers
             }
         }
 
-        /// <summary>更新信号（先查 Fanuc 表，再查 Siemens 表）</summary>
+        /// <summary>
+        /// 更新信号。Fanuc / Siemens 分表自增 ID 可能重叠，必须按 deviceType（或 deviceConfigId）路由，禁止先 Fanuc 后 Siemens 盲查。
+        /// </summary>
         [HttpPut("signals/{id}")]
         public async Task<IActionResult> UpdateSignal(long id, [FromBody] DeviceSignalDto signal)
         {
@@ -458,22 +478,22 @@ namespace FanucDataCollector.Controllers
                 if (signal == null || string.IsNullOrWhiteSpace(signal.SignalName))
                     return BadRequest(new { success = false, message = "信号名称不能为空" });
 
-                var fanuc = await _dbContext.SignalFanucConfigs.FindAsync(id);
-                if (fanuc != null)
-                {
-                    DeviceSignalMapper.ApplyToFanuc(fanuc, signal);
-                    await _dbContext.SaveChangesAsync();
-                    return Ok(new
+                var tableType = await ResolveSignalTableTypeAsync(id, signal.DeviceType, signal.DeviceConfigId);
+                if (tableType == null)
+                    return NotFound(new { success = false, message = $"信号 ID {id} 不存在" });
+                if (tableType == AmbiguousSignalTable)
+                    return BadRequest(new
                     {
-                        success = true,
-                        data = DeviceSignalMapper.FromFanuc(fanuc),
-                        message = "信号更新成功"
+                        success = false,
+                        message = $"信号 ID {id} 在 FANUC 与 SIEMENS 信号表中均存在，请传 deviceType 或 deviceConfigId"
                     });
-                }
 
-                var s7 = await _dbContext.SignalSiemensConfigs.FindAsync(id);
-                if (s7 != null)
+                if (tableType == "SIEMENS_S7")
                 {
+                    var s7 = await _dbContext.SignalSiemensConfigs.FindAsync(id);
+                    if (s7 == null)
+                        return NotFound(new { success = false, message = $"西门子信号 ID {id} 不存在" });
+
                     DeviceSignalMapper.ApplyToSiemens(s7, signal);
                     await _dbContext.SaveChangesAsync();
                     return Ok(new
@@ -484,7 +504,23 @@ namespace FanucDataCollector.Controllers
                     });
                 }
 
-                return NotFound(new { success = false, message = $"信号 ID {id} 不存在" });
+                if (tableType == "FANUC")
+                {
+                    var fanuc = await _dbContext.SignalFanucConfigs.FindAsync(id);
+                    if (fanuc == null)
+                        return NotFound(new { success = false, message = $"FANUC 信号 ID {id} 不存在" });
+
+                    DeviceSignalMapper.ApplyToFanuc(fanuc, signal);
+                    await _dbContext.SaveChangesAsync();
+                    return Ok(new
+                    {
+                        success = true,
+                        data = DeviceSignalMapper.FromFanuc(fanuc),
+                        message = "信号更新成功"
+                    });
+                }
+
+                return BadRequest(new { success = false, message = $"设备类型 {tableType} 暂不支持信号更新" });
             }
             catch (Exception ex)
             {
@@ -493,34 +529,162 @@ namespace FanucDataCollector.Controllers
             }
         }
 
-        /// <summary>删除信号</summary>
+        /// <summary>删除信号（同上，按 deviceType 路由，避免跨表误删）</summary>
         [HttpDelete("signals/{id}")]
-        public async Task<IActionResult> DeleteSignal(long id)
+        public async Task<IActionResult> DeleteSignal(long id, [FromQuery] string? deviceType = null, [FromQuery] long? deviceConfigId = null)
         {
             try
             {
-                var fanuc = await _dbContext.SignalFanucConfigs.FindAsync(id);
-                if (fanuc != null)
-                {
-                    _dbContext.SignalFanucConfigs.Remove(fanuc);
-                    await _dbContext.SaveChangesAsync();
-                    return Ok(new { success = true, message = "信号删除成功" });
-                }
+                var tableType = await ResolveSignalTableTypeAsync(id, deviceType, deviceConfigId ?? 0);
+                if (tableType == null)
+                    return NotFound(new { success = false, message = $"信号 ID {id} 不存在" });
+                if (tableType == AmbiguousSignalTable)
+                    return BadRequest(new
+                    {
+                        success = false,
+                        message = $"信号 ID {id} 在 FANUC 与 SIEMENS 信号表中均存在，请传 deviceType 或 deviceConfigId"
+                    });
 
-                var s7 = await _dbContext.SignalSiemensConfigs.FindAsync(id);
-                if (s7 != null)
+                if (tableType == "SIEMENS_S7")
                 {
+                    var s7 = await _dbContext.SignalSiemensConfigs.FindAsync(id);
+                    if (s7 == null)
+                        return NotFound(new { success = false, message = $"西门子信号 ID {id} 不存在" });
                     _dbContext.SignalSiemensConfigs.Remove(s7);
                     await _dbContext.SaveChangesAsync();
-                    return Ok(new { success = true, message = "信号删除成功" });
+                    return Ok(new { success = true, message = "信号删除成功", deviceType = "SIEMENS_S7" });
                 }
 
-                return NotFound(new { success = false, message = $"信号 ID {id} 不存在" });
+                if (tableType == "FANUC")
+                {
+                    var fanuc = await _dbContext.SignalFanucConfigs.FindAsync(id);
+                    if (fanuc == null)
+                        return NotFound(new { success = false, message = $"FANUC 信号 ID {id} 不存在" });
+                    _dbContext.SignalFanucConfigs.Remove(fanuc);
+                    await _dbContext.SaveChangesAsync();
+                    return Ok(new { success = true, message = "信号删除成功", deviceType = "FANUC" });
+                }
+
+                return BadRequest(new { success = false, message = $"设备类型 {tableType} 暂不支持信号删除" });
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "删除信号失败, ID={Id}", id);
                 return StatusCode(500, new { success = false, message = $"删除信号失败: {ex.Message}" });
+            }
+        }
+
+        /// <summary>
+        /// 删除指定设备的全部信号（不重置自增；需归零请另调 reset-auto-increment）。
+        /// 触发规则/工艺/动作流等若仍引用这些信号 ID，需人工检查。
+        /// </summary>
+        [HttpDelete("devices/{deviceId}/signals")]
+        public async Task<IActionResult> DeleteAllDeviceSignals(long deviceId)
+        {
+            try
+            {
+                var device = await _dbContext.DeviceConfigs.FindAsync(deviceId);
+                if (device == null)
+                    return NotFound(new { success = false, message = $"设备 ID {deviceId} 不存在" });
+
+                var deviceType = NormalizeDeviceType(device.DeviceType);
+                int deleted;
+
+                if (deviceType == "FANUC")
+                {
+                    var old = await _dbContext.SignalFanucConfigs
+                        .Where(s => s.DeviceConfigId == deviceId)
+                        .ToListAsync();
+                    deleted = old.Count;
+                    if (deleted > 0)
+                    {
+                        _dbContext.SignalFanucConfigs.RemoveRange(old);
+                        await _dbContext.SaveChangesAsync();
+                    }
+                }
+                else if (deviceType == "SIEMENS_S7")
+                {
+                    var old = await _dbContext.SignalSiemensConfigs
+                        .Where(s => s.DeviceConfigId == deviceId)
+                        .ToListAsync();
+                    deleted = old.Count;
+                    if (deleted > 0)
+                    {
+                        _dbContext.SignalSiemensConfigs.RemoveRange(old);
+                        await _dbContext.SaveChangesAsync();
+                    }
+                }
+                else
+                {
+                    return BadRequest(new
+                    {
+                        success = false,
+                        message = $"设备类型 {device.DeviceType} 暂不支持信号配置"
+                    });
+                }
+
+                _logger.LogInformation(
+                    "设备 {DeviceId}({DeviceName}) 已全部删除信号 Count={Count} Type={Type}",
+                    deviceId, device.DeviceName, deleted, deviceType);
+
+                return Ok(new
+                {
+                    success = true,
+                    data = new { deleted, deviceType },
+                    message = deleted == 0
+                        ? "该设备当前无信号"
+                        : $"已删除本设备全部 {deleted} 条信号（自增序号未回退，需要时请点「信号ID归零」）"
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "全部删除设备信号失败, DeviceId={DeviceId}", deviceId);
+                return StatusCode(500, new { success = false, message = $"全部删除失败: {ex.Message}" });
+            }
+        }
+
+        /// <summary>
+        /// 按当前设备类型对应信号表重置 AUTO_INCREMENT（空表从 1；有数据则为 MAX(id)+1）。
+        /// 注意：FANUC / 西门子各自一张共享表，归零影响同类型全部设备的后续新建 ID。
+        /// </summary>
+        [HttpPost("devices/{deviceId}/signals/reset-auto-increment")]
+        public async Task<IActionResult> ResetDeviceSignalAutoIncrement(long deviceId, CancellationToken ct)
+        {
+            try
+            {
+                var device = await _dbContext.DeviceConfigs.FindAsync(deviceId);
+                if (device == null)
+                    return NotFound(new { success = false, message = $"设备 ID {deviceId} 不存在" });
+
+                var deviceType = NormalizeDeviceType(device.DeviceType);
+                string[] tables;
+                if (deviceType == "FANUC")
+                    tables = ConfigTableIdentityGroups.SignalFanuc;
+                else if (deviceType == "SIEMENS_S7")
+                    tables = ConfigTableIdentityGroups.SignalSiemens;
+                else
+                    return BadRequest(new
+                    {
+                        success = false,
+                        message = $"设备类型 {device.DeviceType} 暂不支持信号配置"
+                    });
+
+                var data = await _reseed.ReseedAsync(tables, ct);
+                var item = data.FirstOrDefault();
+                return Ok(new
+                {
+                    success = true,
+                    data,
+                    deviceType,
+                    message = item == null
+                        ? "已重置自增序号"
+                        : $"已重置「{item.TableName}」自增：下一 ID = {item.NextAutoIncrement}（当前 MAX={item.MaxId}）"
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "重置信号表自增序号失败 DeviceId={DeviceId}", deviceId);
+                return BadRequest(new { success = false, message = ex.Message });
             }
         }
 
@@ -549,8 +713,9 @@ namespace FanucDataCollector.Controllers
                         return BadRequest(new { success = false, message = $"信号「{s.SignalName}」地址类型为空" });
                 }
 
+                // 信号名区分大小写：端1T 与 端1t 视为两个不同信号
                 var names = list.Select(s => s.SignalName.Trim()).ToList();
-                var dup = names.GroupBy(n => n, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1);
+                var dup = names.GroupBy(n => n, StringComparer.Ordinal).FirstOrDefault(g => g.Count() > 1);
                 if (dup != null)
                     return BadRequest(new { success = false, message = $"信号名称重复：{dup.Key}" });
 
@@ -558,71 +723,70 @@ namespace FanucDataCollector.Controllers
                 if (deviceType is not ("FANUC" or "SIEMENS_S7"))
                     return BadRequest(new { success = false, message = $"设备类型 {device.DeviceType} 暂不支持信号导入" });
 
-                await using var tx = await _dbContext.Database.BeginTransactionAsync();
-                try
+                // MySqlRetryingExecutionStrategy 不支持直接 BeginTransaction，需包在执行策略内
+                var strategy = _dbContext.Database.CreateExecutionStrategy();
+                var created = await strategy.ExecuteAsync(async () =>
                 {
-                    if (deviceType == "FANUC")
+                    await using var tx = await _dbContext.Database.BeginTransactionAsync();
+                    try
                     {
-                        var old = await _dbContext.SignalFanucConfigs
-                            .Where(s => s.DeviceConfigId == deviceId).ToListAsync();
-                        _dbContext.SignalFanucConfigs.RemoveRange(old);
-                        await _dbContext.SaveChangesAsync();
-
-                        var created = new List<DeviceSignalDto>();
-                        foreach (var dto in list)
+                        List<DeviceSignalDto> result;
+                        if (deviceType == "FANUC")
                         {
-                            dto.DeviceConfigId = deviceId;
-                            dto.DeviceType = "FANUC";
-                            var entity = new FanucSignalConfig { DeviceConfigId = deviceId };
-                            DeviceSignalMapper.ApplyToFanuc(entity, dto);
-                            await _dbContext.SignalFanucConfigs.AddAsync(entity);
+                            var old = await _dbContext.SignalFanucConfigs
+                                .Where(s => s.DeviceConfigId == deviceId).ToListAsync();
+                            _dbContext.SignalFanucConfigs.RemoveRange(old);
                             await _dbContext.SaveChangesAsync();
-                            created.Add(DeviceSignalMapper.FromFanuc(entity));
+
+                            result = new List<DeviceSignalDto>(list.Count);
+                            foreach (var dto in list)
+                            {
+                                dto.DeviceConfigId = deviceId;
+                                dto.DeviceType = "FANUC";
+                                var entity = new FanucSignalConfig { DeviceConfigId = deviceId };
+                                DeviceSignalMapper.ApplyToFanuc(entity, dto);
+                                await _dbContext.SignalFanucConfigs.AddAsync(entity);
+                                await _dbContext.SaveChangesAsync();
+                                result.Add(DeviceSignalMapper.FromFanuc(entity));
+                            }
+                        }
+                        else
+                        {
+                            var old = await _dbContext.SignalSiemensConfigs
+                                .Where(s => s.DeviceConfigId == deviceId).ToListAsync();
+                            _dbContext.SignalSiemensConfigs.RemoveRange(old);
+                            await _dbContext.SaveChangesAsync();
+
+                            result = new List<DeviceSignalDto>(list.Count);
+                            foreach (var dto in list)
+                            {
+                                dto.DeviceConfigId = deviceId;
+                                dto.DeviceType = "SIEMENS_S7";
+                                var entity = new SiemensSignalConfig { DeviceConfigId = deviceId };
+                                DeviceSignalMapper.ApplyToSiemens(entity, dto);
+                                await _dbContext.SignalSiemensConfigs.AddAsync(entity);
+                                await _dbContext.SaveChangesAsync();
+                                result.Add(DeviceSignalMapper.FromSiemens(entity));
+                            }
                         }
 
                         await tx.CommitAsync();
-                        _logger.LogInformation("设备 {DeviceId} 信号整表替换完成，共 {Count} 条", deviceId, created.Count);
-                        return Ok(new
-                        {
-                            success = true,
-                            data = created,
-                            message = $"已删除原信号并用模板重建，共 {created.Count} 条（ID 已变更，请检查触发规则等引用）"
-                        });
+                        return result;
                     }
-                    else
+                    catch
                     {
-                        var old = await _dbContext.SignalSiemensConfigs
-                            .Where(s => s.DeviceConfigId == deviceId).ToListAsync();
-                        _dbContext.SignalSiemensConfigs.RemoveRange(old);
-                        await _dbContext.SaveChangesAsync();
-
-                        var created = new List<DeviceSignalDto>();
-                        foreach (var dto in list)
-                        {
-                            dto.DeviceConfigId = deviceId;
-                            dto.DeviceType = "SIEMENS_S7";
-                            var entity = new SiemensSignalConfig { DeviceConfigId = deviceId };
-                            DeviceSignalMapper.ApplyToSiemens(entity, dto);
-                            await _dbContext.SignalSiemensConfigs.AddAsync(entity);
-                            await _dbContext.SaveChangesAsync();
-                            created.Add(DeviceSignalMapper.FromSiemens(entity));
-                        }
-
-                        await tx.CommitAsync();
-                        _logger.LogInformation("设备 {DeviceId} 信号整表替换完成，共 {Count} 条", deviceId, created.Count);
-                        return Ok(new
-                        {
-                            success = true,
-                            data = created,
-                            message = $"已删除原信号并用模板重建，共 {created.Count} 条（ID 已变更，请检查触发规则等引用）"
-                        });
+                        await tx.RollbackAsync();
+                        throw;
                     }
-                }
-                catch
+                });
+
+                _logger.LogInformation("设备 {DeviceId} 信号整表替换完成，共 {Count} 条", deviceId, created.Count);
+                return Ok(new
                 {
-                    await tx.RollbackAsync();
-                    throw;
-                }
+                    success = true,
+                    data = created,
+                    message = $"已删除原信号并用模板重建，共 {created.Count} 条（ID 已变更，请检查触发规则等引用）"
+                });
             }
             catch (Exception ex)
             {
@@ -706,10 +870,68 @@ namespace FanucDataCollector.Controllers
             });
         }
 
+        private static void NormalizeHeartbeatFields(DeviceConfigDto device)
+        {
+            device.HeartbeatIntervalMs = device.HeartbeatIntervalMs > 0
+                ? Math.Max(200, device.HeartbeatIntervalMs)
+                : 1000;
+            if (!(device.HeartbeatSignalConfigId is > 0))
+                device.HeartbeatSignalConfigId = null;
+
+            var mode = (device.HeartbeatMode ?? "").Trim().ToLowerInvariant();
+            device.HeartbeatMode = mode is "fixed" or "toggle" ? mode : "toggle";
+
+            device.HeartbeatValue = string.IsNullOrWhiteSpace(device.HeartbeatValue)
+                ? "1"
+                : device.HeartbeatValue.Trim();
+            if (device.HeartbeatValue.Length > 64)
+                device.HeartbeatValue = device.HeartbeatValue[..64];
+
+            device.HeartbeatValueAlt = string.IsNullOrWhiteSpace(device.HeartbeatValueAlt)
+                ? "0"
+                : device.HeartbeatValueAlt.Trim();
+            if (device.HeartbeatValueAlt.Length > 64)
+                device.HeartbeatValueAlt = device.HeartbeatValueAlt[..64];
+        }
+
+        private const string AmbiguousSignalTable = "AMBIGUOUS";
+
         private static string NormalizeDeviceType(string? deviceType)
         {
             var t = (deviceType ?? string.Empty).Trim().ToUpperInvariant();
+            if (t is "SIEMENS" or "S7") return "SIEMENS_S7";
             return string.IsNullOrEmpty(t) ? "FANUC" : t;
+        }
+
+        /// <summary>
+        /// 解析信号所在分表。优先 body/query 的 deviceType，其次 deviceConfigId 对应设备类型；
+        /// 都没有时再按 ID 查表，两表都有则返回 AMBIGUOUS。
+        /// </summary>
+        private async Task<string?> ResolveSignalTableTypeAsync(long signalId, string? deviceTypeHint, long deviceConfigId)
+        {
+            var hint = (deviceTypeHint ?? string.Empty).Trim().ToUpperInvariant();
+            if (hint is "SIEMENS" or "S7") hint = "SIEMENS_S7";
+            if (hint is "FANUC" or "SIEMENS_S7")
+                return hint;
+
+            if (deviceConfigId > 0)
+            {
+                var device = await _dbContext.DeviceConfigs.AsNoTracking()
+                    .FirstOrDefaultAsync(d => d.Id == deviceConfigId);
+                if (device != null)
+                {
+                    var fromDevice = NormalizeDeviceType(device.DeviceType);
+                    if (fromDevice is "FANUC" or "SIEMENS_S7")
+                        return fromDevice;
+                }
+            }
+
+            var fanucExists = await _dbContext.SignalFanucConfigs.AsNoTracking().AnyAsync(s => s.Id == signalId);
+            var s7Exists = await _dbContext.SignalSiemensConfigs.AsNoTracking().AnyAsync(s => s.Id == signalId);
+            if (fanucExists && s7Exists) return AmbiguousSignalTable;
+            if (s7Exists) return "SIEMENS_S7";
+            if (fanucExists) return "FANUC";
+            return null;
         }
 
         // ==================== 触发规则 CRUD ====================
@@ -802,9 +1024,8 @@ namespace FanucDataCollector.Controllers
                     return BadRequest(new { success = false, message = "信号配置 ID 无效" });
                 }
 
-                // 当前 FANUC 信号表校验；后续按多设备类型扩展
-                var deviceType = rule.DeviceType.Trim().ToUpperInvariant();
-                if (deviceType is "FANUC" or "")
+                var deviceType = NormalizeDeviceType(rule.DeviceType);
+                if (deviceType == "FANUC")
                 {
                     var signalExists = await _dbContext.SignalFanucConfigs
                         .AnyAsync(s => s.Id == rule.SignalConfigId);
@@ -813,14 +1034,35 @@ namespace FanucDataCollector.Controllers
                         return BadRequest(new
                         {
                             success = false,
-                            message = $"信号配置 ID {rule.SignalConfigId} 不存在"
+                            message = $"FANUC 信号配置 ID {rule.SignalConfigId} 不存在"
                         });
                     }
+                }
+                else if (deviceType == "SIEMENS_S7")
+                {
+                    var signalExists = await _dbContext.SignalSiemensConfigs
+                        .AnyAsync(s => s.Id == rule.SignalConfigId);
+                    if (!signalExists)
+                    {
+                        return BadRequest(new
+                        {
+                            success = false,
+                            message = $"西门子信号配置 ID {rule.SignalConfigId} 不存在"
+                        });
+                    }
+                }
+                else
+                {
+                    return BadRequest(new
+                    {
+                        success = false,
+                        message = $"不支持的设备类型: {rule.DeviceType}（触发规则需 FANUC / SIEMENS_S7）"
+                    });
                 }
 
                 var now = DateTime.UtcNow;
                 rule.Id = 0;
-                rule.DeviceType = rule.DeviceType.Trim();
+                rule.DeviceType = deviceType;
                 rule.RulePurpose = string.IsNullOrWhiteSpace(rule.RulePurpose)
                     ? "MainSession"
                     : rule.RulePurpose;
@@ -835,6 +1077,8 @@ namespace FanucDataCollector.Controllers
                 rule.ParameterMapping = NormalizeJsonColumn(rule.ParameterMapping);
                 rule.RecordSignals = NormalizeJsonColumn(rule.RecordSignals);
                 rule.Actions = NormalizeJsonColumn(rule.Actions);
+                if (rule.ActionFlowId.HasValue && rule.ActionFlowId.Value <= 0)
+                    rule.ActionFlowId = null;
                 rule.CreatedAt = now;
                 rule.UpdatedAt = now;
 
@@ -927,6 +1171,11 @@ namespace FanucDataCollector.Controllers
                 if (rule.Actions != null)
                 {
                     existing.Actions = NormalizeJsonColumn(rule.Actions);
+                }
+                // null=不改；0=清空绑定；>0=绑定动作流
+                if (rule.ActionFlowId.HasValue)
+                {
+                    existing.ActionFlowId = rule.ActionFlowId.Value > 0 ? rule.ActionFlowId : null;
                 }
                 existing.UpdatedAt = DateTime.UtcNow;
 
