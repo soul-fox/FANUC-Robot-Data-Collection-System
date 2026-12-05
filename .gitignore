@@ -31,3 +31,8 @@ packages/
 # Others
 *.pidb
 *.svclog
+
+# Agent / local compile-check outputs (never commit)
+_build_tmp*/
+_diag_build/
+**/compile-check-*/

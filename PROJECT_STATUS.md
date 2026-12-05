@@ -1,131 +1,113 @@
-﻿# FANUC 机器人数据采集系统 - 项目状态
+# FANUC 机器人数据采集系统 - 项目状态
 
-## 1. 最终架构决策（已锁定）
-- 单机 Windows 工控机
-- 操作系统：Windows 10/11 IoT Enterprise LTSC（正版）
-- 数据库：MySQL 8.0 Community
-- 机器人通信：FRRJIF.DLL（需购买正版授权）
-- 后端：.NET 8 Windows Service + ASP.NET Core 8 + SignalR
-- 前端：Vue 3 + Element Plus + ECharts（本地 Kiosk 模式）
-- 数据存储：原始数据短期保留 + 聚合数据长期保存（≥6 个月）
-- **新增**：支持前端界面动态修改采集配置
-- **新增**：系统需支持多种设备类型（FANUC 机器人 + PLC 等）
+> 阅读说明：第 1~8 节是"当前状态"，随代码同步更新；第 9 节起是历史开发日志，按时间累积，保留当时的决策与结论，**不代表当前实现**。最近一次全局对账见第 27 节。
 
-## 2. 核心功能
-- 两台 FANUC 机器人数据采集（PR、R、DO、DI 等）
-- ~~工件批号-型号-焊缝号全流程关联~~
-- **新增**：设计产品管理模块，支持批号、型号、焊缝号的管理
-- **新增**：支持按「批号 + 型号 + 焊缝号」维度，为每条焊缝独立配置采集参数的安全范围（Min/Max值）
-- 每类信号安全范围超限报警 + 归档
-- 数据保存半年以上
-- 本地 Web Dashboard（实时趋势、报警、工件历史）
-- 系统长时间在线、零丢包
-- **新增**：支持前端界面动态修改采集参数
-- **新增**：系统具备良好扩展性，支持多种设备类型（FANUC 机器人 + PLC 等）
+## 1. 架构决策（已锁定）
 
-## 3. 模块拆分计划
-1. 项目基础 + Windows Service 骨架 + 代码结构优化（已完成）
-2. ~~配置系统设计（Options 模式 + JSON 配置）~~
-3. ~~可扩展设备采集架构设计~~
-4. FRRJIF 集成 + STA 线程 + FANUC 机器人采集
-5. PLC 采集模块开发
-6. MySQL 数据库 Schema + 数据访问层
-7. 业务逻辑层（报警引擎 + 工件状态机）
-8. Web API + SignalR 实时推送 + 前端配置界面
-9. 部署、Kiosk 自启动、健康检查
-10. 测试与健壮性
+- 单机 Windows 工控机（Windows 10/11 IoT Enterprise LTSC），一个进程同时承担 Web API 与采集宿主。
+- 后端：.NET 8（`Microsoft.NET.Sdk.Web`），两种运行形态——开发用 `dotnet run`，生产装成 Windows 服务（`builder.Host.UseWindowsService()`）。
+- 前端：Vue 3 + Vite，独立仓库 `fanuc-dashboard`，单独静态托管并反代 `/api`、`/hubs`、`/media`；**后端不托管 SPA**。
+- 存储分工：MySQL 8.0 存配置、事件、工单、工艺与人员；InfluxDB 2.x 存时序（measurement `robot_signal`，bucket `robot_data`）。
+- 机器人通信：FANUC 走 FRRJIF（`Lib/RobotInterfaceDotNet.dll`，STA 线程串行），西门子走 S7netplus。
+- 实时通道：SignalR `/hubs/datacollection`，按 `device:{设备名大写}` 分组推送。
+- 鉴权：管理端 JWT（`admin_users`），上游接口 `Upstream.ApiKey`，`AdminAuth.EnforceAllApi` 默认 `false`，仅 `/api/admin/**` 强制。
+- 多设备优先：禁止把界面、API、表、采集逻辑写死成 FANUC，约束见 `.cursor/rules/multi-device-architecture.mdc`。
 
-## 4. 当前状态（2026-06-30）
-- ~~代码结构优化已完成（引入 IDeviceCollector 和 RobotDataCollector）~~
-- Worker 与数据采集逻辑已解耦
-- Serilog 日志系统已通过 appsettings.json 配置
-- 基础 Worker Service 已可正常运行
-- ~~`CollectorOptions` 已扩展并在 `FanucRobotCollector` 中使用~~
-- ~~`appsettings.json` 中 Collector 配置已正确放在根节点~~
-- 数据库配置已完成（`device_configs` + 设备独立信号表 `signal_fanucconfigs`）
-- `DeviceCollectionDbContext` + Entity Type Configuration 方式已实施
-- `IDeviceConfigurationService` + `DeviceConfigurationService` 已完成
-- `Worker` 通过 `IServiceScopeFactory` 使用 Scoped 服务
+## 2. 进程模型与后台任务
 
-## 5. 开放问题 / 待办
-- FRRJIF 正版授权是否已购买？
-- 具体要采集的信号清单还未提供
-- 工件批号-焊缝号获取方式需确认
+`Program.cs` 的启动顺序：构建宿主 → 注册依赖 → `WaitForDatabaseReadyAsync`（最长 60s 探 MySQL）→ `await triggerEngine.StartAsync`（失败 fail-fast，退出码 1）→ 启动 HTTP 管道。
 
-## 6. 最近决策记录
-- 2026-06-28：重新整理项目结构，删除旧仓库后重建
-- 2026-06-28：完成代码结构优化（引入 IDeviceCollector 和 RobotDataCollector）
-- 2026-06-29：完成 Serilog 配置迁移到 appsettings.json
-- 2026-06-29：新增需求 - 支持前端动态修改采集配置、系统需支持多种设备类型
-- **2026-06-30**：完成数据库设计（按设备独立信号表 `signal_fanucconfigs`）
-- **2026-06-30**：完成 `DeviceCollectionDbContext` + Configuration 类重构
-- **2026-06-30**：完成 `IDeviceConfigurationService` 和 `DeviceConfigurationService`
-- **2026-06-30**：`Worker` 改为使用 `IServiceScopeFactory` 模式
+| 后台任务 | 职责 |
+|----------|------|
+| `Worker` | 保活循环；每 30s 对比"启用设备"与"运行中设备"做差异补启 |
+| `DeviceCollectionOrchestrator` | 每设备一个采集任务，热启停；异常退出后 5s 重建，连续 10 次失败标记放弃 |
+| `QueuedTimeSeriesWriter` | 有界队列落 Influx；失败重入队、熔断、降采样、spool 落盘与回灌；停机排空 |
+| `InfluxDbRetentionEnsureService` | 按配置校准 bucket 保留期（`RetentionApply=false` 时只告警不改桶） |
+| `InfluxDbCleanupService` | 停机时释放 Influx 客户端 |
+| `HealthMetricsService` | 30s 汇总一次设备与系统指标 |
+| `DeviceHeartbeatHostedService` | 按设备写心跳信号（墙钟对齐、跳拍、独立连接通道） |
+| `WorkOrderPullHostedService` | 定时从上游拉工单 |
+| `HttpNotifyActionQueue` | 规则动作里的 HTTP 通知异步队列 |
+| `BigScreenRecordEngine` / `BigScreenProductionEngine` | 大屏记录采样、产量统计与日结 |
 
-## 7. 开发路线规划
+故障语义：关键后台任务抛未捕获异常 → `HostOptions.BackgroundServiceExceptionBehavior=StopHost` → 宿主停止；`BackgroundServiceFaultExitCodeLoggerProvider` 依据 Host 的故障日志把退出码置 1，供 SCM 的 failure 策略拉起（`sc failure ... actions= restart/5000/restart/30000/restart/60000`，装服务脚本已内置）。
 
-### 阶段 1：配置系统与可扩展架构（已完成）
-- ~~采用 `CollectorOptions` + JSON 配置~~
-- 采用 `DeviceConfigDto` + 设备独立信号表
-- `DeviceCollectionDbContext` + `IEntityTypeConfiguration<T>` 方式
-- `IDeviceConfigurationService` 支持按设备获取配置
+## 3. 模块清单
 
-### 阶段 2：FANUC 机器人采集实现（当前主要工作）
-- FRRJIF.DLL 集成
-- 实现真实数据采集逻辑
+| 域 | 控制器（`/api/...`） | 关键服务 | 主要表 |
+|----|----------------------|----------|--------|
+| 设备与信号 | `config` | `DeviceConfigurationService`、`DeviceCollectionOrchestrator`、`DeviceSignalMapper` | `device_configs`、`signal_fanucconfigs`、`signal_siemens_configs` |
+| 采集 | —（无 HTTP） | `FanucCollector`、`FanucCommunication`、`SiemensCollector` | —（读配置写 Influx） |
+| 事件与联动 | `config/trigger-rules`、`config/action-flows` | `EventTriggerEngine`、`TriggerActionDispatcher`、19 个 `ITriggerActionHandler`、`ActionFlowExecutor` | `trigger_rules`、`action_flows` |
+| 会话与快照 | —（由引擎写入） | `EventTriggerEngine`、`AlarmService` | `production_cycle_sessions`、`event_snapshots` |
+| 产品与追溯 | `products`、`traceability/products`、`config/product-match-profiles` | `ProductManagementService`、`ProductBindingService`、`ProductMatchService`、`ProductTraceabilityService` | `product_types`、`product_attribute_definitions`、`products`、`product_attribute_values`、`product_match_profiles`、`product_match_rules` |
+| 工单 | `work-orders`、`upstream/work-orders`、`config/work-order-*` | `WorkOrderManagementService`、`WorkExecutionService`、`WorkOrderReceiveService`、`WorkOrderPlanService`、`WorkOrderImportMappingService`、`WorkIntakeService`、`WorkOrderAttributeCompute` | `work_orders`、`work_order_attribute_values`、`work_order_reports`、`work_order_types`、`stations`、`production_lines`、`work_order_plan_*`、`work_intake_profiles`、`work_order_import_profiles` |
+| 工艺 | `config/process-sheets`、`config/segment-process-libraries`、`config/lookup-tables` | `ProcessSheetService`、`SegmentProcessService`、`LookupTableService`、`MatchPlaceholder` | `process_sheets`、`process_sheet_*`、`segment_process_*`、`lookup_tables`、`lookup_*` |
+| 机器人写入 | `devices/{deviceName}/write` | `RobotWriteService` | —（审计走日志） |
+| 报警 | `alarms` | `AlarmService` | `event_snapshots`（`is_alarm` 标记） |
+| 大屏 | `config/big-screens`、`big-screen/*` | `BigScreenConfigService`、`BigScreenRecordQueryService`、`BigScreenInspectionService`、`BigScreenMaintenanceService`、`ProductionStatService`、`BigScreenProductionCycleService` | `big_screens`、`big_screen_widget_states`、`big_screen_record_sessions`、`big_screen_record_samples`、`big_screen_inspection_records`、`big_screen_maintenance_records`、`big_screen_action_logs`、`big_screen_production_cycles`、`production_stat_dailies`、`big_screen_widget_value_dailies` |
+| 子前端 / 线边 | `config/sub-frontends`、`sub-frontends/*` | `SubFrontendService`、`SubFrontendWidgetStateService` | `sub_frontends`、`sub_frontend_widget_states` |
+| 人员与运维 | `auth`、`admin/users`、`health`、`modules`、`files` | `AdminAuthService`、`HealthMetricsService`、`FileStorageService` | `admin_users`；配置与结果见接口 |
 
-### 阶段 2.1：FRRJIF 集成分阶段计划（新增）
+## 4. 配置与数据库
 
-针对系统稳定性和零丢包的高要求的系统，FRRJIF 集成采用分阶段实施：
+- 建库脚本：`src/FanucDataCollector/SQL/DB.sql`（核心表）+ 47 个 `20*.sql` 增量脚本，由 `deploy/db-migrate.ps1` 按 `schema_version` 顺序执行；首次接管既有库用 `-BaselineExisting`。
+- 根目录 `SQL/` 另存若干历史脚本（大屏相关），**不在迁移扫描路径内**，新库请以 `src/FanucDataCollector/SQL` 为准。
+- `op_log`（操作审计）、`admin_users.capabilities_json`、`admin_users.allowed_device_names_json` 已建表/建列，**代码尚未接线**，属预留。
 
-| 阶段 | 内容 | 目标 | 优先级 |
-|--------|----------|----------|----------|
-| **A1** | FRRJIF 基础集成 | 添加引用、处理 STA 线程、实现机器人连接/断开/重连 | 高 |
-| **A2** | 基于信号列表的读取 | 根据数据库 Signals 动态读取 PR/R/DI/DO | 高 |
-| **A3** | 数据处理与报警 | 安全范围判断、报警记录、入库 | 中 |
-| **A4** | 稳定性优化 | 心跳保活、异常恢复、采集周期控制 | 高 |
+## 5. 完成度（2026-12-05）
 
-### 阶段 3：新设备扩展支持
-- 按下面指南添加 Siemens / Modbus 等设备
+| 模块 | 状态 |
+|------|------|
+| 采集（FANUC / S7）、断线重连、热启停、心跳、看门狗 | ✅ 完成 |
+| 时序写入可靠性（队列/重入队/熔断/降采样/spool/停机排空） | ✅ 完成 |
+| 事件触发（三类用途 + 报警阈值 + 动作流 + 按设备分片） | ✅ 完成 |
+| 产品 EAV、匹配、追溯、`traceMode` | ✅ 完成（产品类型编辑/删除为前端空实现） |
+| 工艺参数表、分段工艺、中间表、暂存筛选 | ✅ 完成 |
+| 工单、收单四通道、报工、计划、导入映射 | ✅ 完成（开工不下发工艺、报工无并发控制，见第 27 节） |
+| 大屏、子前端、线边操作台 | ✅ 完成 |
+| 管理端登录与页面权限 | ✅ 完成（接口级权限位未接线） |
+| Windows 服务化与自愈 | ✅ 完成（新增包 + failure 策略 + 退出码） |
+| 可观测性 | 🟡 接口齐全（`/api/health/system` 已含 writer 与引擎状态），无外发告警 |
+| 全局 API 鉴权 | ⚠️ 默认关闭（`EnforceAllApi=false`），业务 API 内网可匿名调用 |
+| 多品牌扩展 | 🟡 FANUC + SIEMENS_S7 已落地；Modbus 未实现 |
 
-## 8. 如何添加新设备（强烈建读）
+## 6. 开放问题
 
-以添加 **Siemens S7** 为例，步骤如下：
+- FRRJIF 正版授权、现场信号清单、批号/焊缝号来源仍按项目逐台确认。
+- 内网匿名可写：`EnforceAllApi=false` 时 `/api/devices/{name}/write` 无鉴权，需按现场网络策略决定是否开启。
+- 信号 ID 无外键：整表替换与自增归零会静默打断触发规则/工艺表引用。
+- 无进程级 hang 探测：`sc failure` 只在进程退出时触发，采集线程卡死需外部探针配合 `/api/health/quick-check`。
 
-### 步骤 1：新建配置模型
-- `Options/Siemens/SiemensConfig.cs` （继承 `DeviceConfigDto`）
-- `Options/Siemens/SiemensSignalConfig.cs`
+## 7. 新设备扩展原则
 
-### 步骤 2：新建 Entity Framework Configuration
-- `Data/Configurations/SiemensSignalConfigConfiguration.cs`
+新增设备类型（已在西门子 S7 上验证过一遍完整路径），要动的地方固定为：
 
-### 步骤 3：更新 DbContext
-```csharp
-public DbSet<SiemensSignalConfig> SignalSiemensConfigs { get; set; }
-```
+1. `Options/<类型>/<类型>Config.cs` 与 `<类型>SignalConfig.cs`（设备主表复用 `device_configs`，信号单独建表）。
+2. `Data/Configurations/` 补 EF 配置，`DeviceCollectionDbContext` 补 `DbSet`。
+3. `Services/DeviceSignalMapper.cs` 补 `From*` / `ApplyTo*` 两个方向。
+4. `Services/<类型>/` 实现通信与 `IDeviceCollector`，在 `DeviceCollectorFactory` 分支。
+5. `ConfigController` 的设备/信号 CRUD 按 `DeviceType` 路由到对应 DbSet，不支持的类型返回明确错误。
+6. 前端 `src/constants/deviceAddressTypes.ts` 补地址类型、数据类型、端口默认值与写入白名单。
+7. `SQL/` 补建表脚本；日志与 API 响应标注设备类型。
 
-### 步骤 4：扩展配置服务
-```csharp
-Task<SiemensConfig?> GetSiemensConfigAsync(string deviceName);
-```
+## 8. 如何添加新设备（西门子 S7 为参照实现）
 
-### 步骤 5：新建采集器
-- `Services/Siemens/SiemensCollector.cs` （实现 `IDeviceCollector`）
+西门子 S7 的落地顺序就是标准模板，照抄即可：
 
-### 步骤 6：注册到工厂
-```csharp
-"SIEMENS_S7" => _serviceProvider.GetRequiredService<SiemensCollector>(),
-```
+| 步骤 | 落点 | 说明 |
+|------|------|------|
+| 1 | `Options/Siemens/SiemensConfig.cs`、`SiemensSignalConfig.cs` | 设备继承 `DeviceConfigDto`，信号含 `DbNumber/StartByte/BitIndex/DataType/Length/Enable` |
+| 2 | `Data/Configurations/SiemensSignalConfigConfiguration.cs` | `ToTable("signal_siemens_configs")`，列名与实体一一对应 |
+| 3 | `DeviceCollectionDbContext` | 加 `DbSet<SignalSiemensConfig>` |
+| 4 | `Services/DeviceSignalMapper.cs` | `FromSiemens` / `ApplyToSiemens`（`Enable` 在西门子侧是真字段） |
+| 5 | `Services/Siemens/SiemensCommunication.cs` + `SiemensCollector.cs` | 连接、批量读、写入、超时与重连 |
+| 6 | `Services/DeviceCollectorFactory.cs` | 按 `DeviceType` 返回对应 Collector |
+| 7 | `ConfigController` | 信号 CRUD 按设备类型分流；单条删改要求带 `deviceType` |
+| 8 | 前端 | `deviceAddressTypes.ts` 补枚举，信号编辑弹窗补字段 |
+| 9 | `SQL/` | 建表脚本 + 必要索引 |
 
-### 步骤 7：在 Orchestrator 中处理
-```csharp
-else if (device.DeviceType == "SIEMENS_S7")
-{
-    configToUse = await configService.GetSiemensConfigAsync(device.DeviceName);
-}
-```
-
-**Modbus TCP** 等其他设备参照此流程即可。
+约定：不在 FANUC 信号实体上堆其它品牌专用字段；触发规则、会话、产品通过设备名与信号 ID 关联，不感知品牌。
 
 ### 8.1 西门子 S7 落地说明（2026-08-11 MVP 已完成）
 
@@ -162,6 +144,12 @@ else if (device.DeviceType == "SIEMENS_S7")
 | 子前端 | `sub_frontends` + 配置页；运行 `/shopfloor/console/{code}`（text/signal/writeButton） |
 
 **下一步：** 图纸本地上传；拉取 URL 参数模板可视化。
+
+
+---
+
+> **以下第 9~26 节为历史开发日志**：按时间顺序累积，保留当时的规划、试错与结论。
+> 其中提到的"待办/未完成"多数已落地，当前实现以第 1~8 节与第 27 节为准。
 
 ## 9. 开发原则
 - 优先保证核心接口稳定性
@@ -2503,3 +2491,81 @@ DownloadTaskId, Status
 
 ---
 
+---
+
+## 27. 2026-09-05 → 2026-12-05 增量对账（以代码为准）
+
+本章是最近一次"代码 vs 文档"的对账，补齐第 26 节之后的落地项，并记录代码审查发现的现存缺陷。
+
+### 27.1 自愈链（进程级）
+
+| 项 | 落点 | 现状 |
+|----|------|------|
+| Windows 服务托管 | `Program.cs:46` `builder.Host.UseWindowsService()`；csproj 引入 `Microsoft.Extensions.Hosting.WindowsServices 8.0.1` | 对接 SCM 生命周期，工作目录固定为程序目录 |
+| 后台任务故障语义 | `HostOptions.BackgroundServiceExceptionBehavior = StopHost`（`Program.cs:51-55`） | 关键后台任务抛未捕获异常即停宿主 |
+| 退出码 | `Hosting/BackgroundServiceFaultExitCodeLoggerProvider.cs`（`EventId` 命中 `BackgroundServiceFaulted` / `BackgroundServiceStoppingHost` 即置 `Environment.ExitCode=1`），顶层 catch 同样置 1 | SCM 才会触发 failure 重启 |
+| 服务恢复策略 | `deploy/install-service.ps1`：`sc failure reset= 3600 actions= restart/5000/restart/30000/restart/60000` + `failureflag 1`；`upgrade-service.ps1` 升级时补齐 | 需管理员执行 |
+| 依赖与启动等待 | `install-service.ps1 -DependOn "MySQL80"`；`Program.cs` `WaitForDatabaseReadyAsync`（60s，2s 一次重试） | 开机 MySQL 慢不再导致整站自杀 |
+| 设备级看门狗 | `DeviceCollectionOrchestrator`：`RestartDelay=5s`、`MaxRestartAttempts=10`、`ScheduleAutoRestart`、`IsAbandoned`；`Worker` 每 30s `ReconcileEnabledDevicesAsync` 补差集 | 采集任务异常退出自动重建，连续失败标记放弃 |
+
+### 27.2 时序写入链路（重做）
+
+`Services/TimeSeries/`：
+
+- `QueuedTimeSeriesWriter`：有界 channel（`QueueCapacity=256` 批、`MaxPendingPoints=150000` 点双重限制）；写入失败**有限重入队**（`MaxRequeueAttempts=3`）；连续 5 次失败熔断 30s 并**降采样**（`DownsampleEveryN=5`）；队列满或熔断期间落本地 spool；空闲与写通后回灌。
+- `InfluxWriteSpool`：单批一个 JSON 文件，tmp + move 原子写，上限 5000 文件 / 512MB，超限删最旧。
+- `InfluxDbWriter`：底层 3 次重试，退避 1s/2s/4s。
+- 停机：`StopAsync` → 完成写入 → 排空 channel → 等 worker ≤10s → `DrainRemainingToSpool()`，不再丢最后一批。
+- 保留期：`InfluxDbRetentionEnsureService` 按 `RetentionHours=720` 校准 bucket；**`RetentionApply` 默认 `false`，只告警不改桶**（避免静默删历史数据）。
+- 指标：`/api/health/system` 暴露 `writer{pendingBatches,pendingPoints,queueCapacity,maxPendingPoints,spoolFiles,spoolEnabled,dropped,spooled,downsampled,circuitOpen}`。
+
+### 27.3 事件引擎
+
+- 单读者 → **按设备分片**：`DispatchToDeviceShard` 为每台设备建独立 channel + worker，`RunDeviceShardAsync` 内 FIFO 串行；一台设备的慢动作不再阻塞其它设备。
+- 状态可观测：`TriggerEngineStatus`（Starting/Running/Failed）+ `LastError`，`StartAsync` 失败 fail-fast，`ObserveBackgroundTask` 用 `ContinueWith(OnlyOnFaulted)` 标记 Failed，`/api/health/system` 的 `triggerEngine` 字段可读。
+- 启动：`Program.cs` 改为 `await triggerEngine.StartAsync(...)`，规则加载/会话恢复失败直接退出且退出码 1。
+
+### 27.4 采集侧
+
+- `DeviceHeartbeatHostedService` + `DeviceHeartbeatChannelService`：设备心跳写值（`交替翻转`/`固定值`），墙钟对齐、错拍跳过、在途跳拍，独立连接通道与采集隔离；配置 3s 同步，周期/信号变化热更新。
+- 采集参数：`FanucRegistration` 的 R/PR 注册范围从配置读取（R 200~1099、PR 1~100）；`RegisterSignalsAsync` 为空实现并返回 true（日志"注册成功"并不代表真的注册，超出范围无数据）。
+- 采集守护与重启见 27.1；周期仍为"读完一周期后固定延时"，不补偿采集耗时。
+
+### 27.5 业务增量
+
+| 功能 | 落点 |
+|------|------|
+| 工单属性计算规则 | `work_order_attribute_definitions.compute_rule_json` + `Services/WorkOrder/WorkOrderAttributeCompute.cs`（拓扑排序、依赖求值、`Enabled` 开关） |
+| 暂存筛选（staged filters） | `Services/Events/Attributes/StagedFilterStore.cs`、`AttributeMappingEngine` 注册暂存名；`GET /api/config/action-flows/staged-filters` 提供下拉目录；工艺下发/读缝隙动作可指定 `stagedFilterNames` |
+| 异步 HTTP 通知 | `HttpNotifyActionQueue`（后台队列 + `HttpNotifyUpstreamActionHandler`） |
+| 媒体文件 | `FileStorageService`，`/api/files/upload`、`/media/*` 静态目录，单文件 8MB，扩展名白名单 |
+| 管理端权限 | `admin_users.allowed_pages_json` 驱动前端菜单与配置子页；`capabilities_json`、`allowed_device_names_json` 已建列但代码未接线 |
+| 操作审计 | `op_log` 表已建，代码未写入，属预留 |
+
+### 27.6 部署与迁移
+
+- `deploy/db-migrate.ps1`：按 `schema_version` 增量执行 `src/FanucDataCollector/SQL/20*.sql`；`-BaselineExisting` 用于接管已有库；`-FromScript` 可从指定脚本续跑。
+- 根目录 `SQL/` 下的大屏历史脚本（`20261002_*`、`20261005_*`）不在扫描范围内，新环境需手工执行。
+- 服务脚本：`install-service.ps1`（`-ExePath` 必填、`-DependOn` 可选、内置 failure 策略）、`upgrade-service.ps1`、`uninstall-service.ps1`。
+- 日志：Serilog 写 `../../Logs/log-.txt` 与 `log-json-.json`，按天滚动、保留 7 天、单文件 100MB。生产若改目录，需同步改 `appsettings.Production.json`。
+
+### 27.7 已知缺陷（静态审查，未修复）
+
+按影响排序，均为"界面能配、运行不报错、结果不对"的静默类：
+
+1. **R 寄存器数值触发失效**：`EventTriggerEngine.ProcessSignalChangedEventAsync` 用 `Convert.ToBoolean(double)` 判定信号类型，非 0 值得到 `true` 而不抛异常，`isBoolSignal` 恒为真，`numericTriggered` 分支（`!isBoolSignal`）永不进入 → 数值条件（GreaterThan/LessThan/Equals/Between）规则全部不触发，且无日志。
+2. **报工无上限、无并发控制**：`WorkExecutionService.ReportAsync` 只挡负数，`wo.CompletedQty += req.Qty` 读改写，无并发令牌；`ReportWorkActionHandler` 默认数量 1 且不校验结果。
+3. **工艺条件列 "0" 被当占位符**：`ProcessSheetService` 保存时空单元格写 `"0"`，而 `MatchPlaceholder` 把 `"0"` 当忽略值 → 条件列为 0 的行整列不参与匹配，命中错行。
+4. **分段工艺布尔列解析过窄**：`SegmentProcessService` 只认 `1/true/True/TRUE/ON/on`，其余（`Y`、`是`、空）静默写 `false`。
+5. **FANUC 信号的"启用"是死字段**：`DeviceSignalDto.Enable` 在 FANUC 实体与表里都不存在，`DeviceSignalMapper.FromFanuc` 硬编码 `Enable=true`；Excel 导入的"启用=否"对 FANUC 无效，而 `EnableAlarm` 又被采集循环当作"参与采集"的开关。
+6. **信号 ID 无外键**：`signal_config_id` 在 `trigger_rules`、工艺表、分段工艺、收单入口等表都是裸列；`replace` 整表替换与自增归零会让规则指向死 ID 或错绑到别的信号。
+7. **开工不下发工艺**：页面开工弹窗不传 `deviceScope`，`WorkExecutionService` 仅在 DeviceScope 非空时下发工艺，且无论成败都把工单置 Active。
+8. **写入超时不可取消**：`FanucCommunication` 的写入委托在 STA 线程执行，超时只取消 Task，机器人仍会被写入，前端重试即重复写。
+9. **工艺下发无回读校验**：`RobotWriteService` 拆批后中途异常，已写批次结果丢失，工单仍可能置 Active。
+10. **产品类型编辑/删除为空实现**：前端 `ProductTypeConfig.vue` 编辑与删除仅 `// TODO`。
+
+### 27.8 后续待办
+
+- P0：修 27.7 的 1、2、3、5、6、7 六条；对 8、9 增加"写入前预检 + 幂等键 + 失败回滚/补偿"。
+- P1：`EnforceAllApi` 按现场启用；`op_log` 接线并记录配置变更、写入、登录；信号 ID 增加引用校验（删除/替换前提示影响面）。
+- P2：`capabilities_json` / `allowed_device_names_json` 落地为接口级权限与设备范围；采集周期补偿；hang 探针（计划任务每 3 分钟探 `/api/health/quick-check`，`connectedDeviceCount < totalDeviceCount` 连续 3 次即重启服务）。
